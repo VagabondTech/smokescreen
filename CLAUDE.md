@@ -38,7 +38,7 @@ cargo fmt --all                             # rustfmt.toml: max_width = 120
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 cargo bench -p smokescreen                  # fill and query timings: the README's performance tables
 cargo run --release -p smokescreen --example server
-cargo run --example presets                 # every preset and look; also minimal, demo, units, viewmodel
+cargo run --example presets                 # every preset and look; also basic, minimal, demo, units, viewmodel
 ```
 
 - Bevy 0.20 needs Rust 1.97.1 (`rust-version` in `Cargo.toml`).
@@ -180,7 +180,7 @@ cargo run --example presets                 # every preset and look; also minima
 | `src/quality.rs` | The dial, the budget controller, and the march's resolution by distance (`march_resolution`, kept in `SmokeQuality`) |
 | `src/setup.rs` | Warnings for setup mistakes: `SetupWarnings` logs each once per app (the plugin tests read it); the checks sit in the systems that already see each mistake, so none costs a frame anything |
 | `src/shaders/` | WGSL (`.wesl`); `smoke_common.wesl` mirrors the `Gpu*` structs and limits in `render.rs` |
-| `examples/` | `minimal`, `presets`, `demo` (also scripted captures and the README's clips), `viewmodel`, `units` |
+| `examples/` | `basic` (the README's quick start without the bot: keep the two alike), `minimal`, `presets`, `demo` (also scripted captures and the README's clips), `viewmodel`, `units` |
 | `tools/` | `agreement.py`, `fairness.py`: reports from the demo's captures |
 | `web/` | The page that hosts the browser build of the demo |
 | `docs/design.md` | How it works, measurements; keep it in step with the code |

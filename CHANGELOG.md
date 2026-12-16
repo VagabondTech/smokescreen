@@ -17,6 +17,9 @@ later ones. Crystal puffs are ordinary meshes, which Bevy still compiles
 for when the first one comes into view: the README's Performance section
 says how to get that over with behind a loading screen. No results change.
 
+- A `basic` example to start from: `cargo run --example basic` pops one
+  smoke grenade in an empty scene. The README's quick start sets up the same
+  scene, now with HDR and a darker floor that the smoke stands out against.
 - The browser demo leaves the experimental faceted look out of F and the
   Style button: it costs 20–40 times what a volumetric smoke costs to
   draw. `?style=faceted` still starts in it; the native demo is unchanged.
