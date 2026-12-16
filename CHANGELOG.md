@@ -3,7 +3,7 @@
 Changes that alter simulation results (and so break lockstep with older
 versions) are marked **results**.
 
-## 0.2.1 (2026-12-16)
+## 0.2.1 (2026-12-17)
 
 A release of the plugin alone: `smokescreen` hasn't changed and stays at
 0.2.0. No public API changes, and simulation results are unchanged, so
