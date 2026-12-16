@@ -3,7 +3,11 @@
 Changes that alter simulation results (and so break lockstep with older
 versions) are marked **results**.
 
-## Unreleased
+## 0.2.1 (2026-12-16)
+
+A release of the plugin alone: `smokescreen` hasn't changed and stays at
+0.2.0. No public API changes, and simulation results are unchanged, so
+0.2.0 and 0.2.1 stay in lockstep.
 
 **The first smoke comes into view without a hitch.** The passes that draw
 volumetric and faceted smoke over the scene were compiled only once a
@@ -15,7 +19,7 @@ camera with `SmokeCamera`, so have it active while your game loads. That
 adds about 0.6 s to a game's very first launch on the M4, and 0.01 s to
 later ones. Crystal puffs are ordinary meshes, which Bevy still compiles
 for when the first one comes into view: the README's Performance section
-says how to get that over with behind a loading screen. No results change.
+says how to get that over with behind a loading screen.
 
 - A `basic` example to start from: `cargo run --example basic` pops one
   smoke grenade in an empty scene. The README's quick start sets up the same

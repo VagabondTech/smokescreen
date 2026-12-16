@@ -52,8 +52,10 @@ both).
   0.1.1 (2026-10-18, the performance work of two reviews) and 0.2.0
   (2026-10-29: volumetric smoke up to 86 % cheaper to draw on an Apple M4,
   a smaller API with serde and Reflect, and new simulation results, not in
-  lockstep with 0.1; tags `v0.1.0`, `v0.1.1` and `v0.2.0`), with their API
-  docs on docs.rs.
+  lockstep with 0.1), then `bevy_smokescreen` alone at 0.2.1 (2026-12-16:
+  the first volumetric or faceted smoke comes into view without a hitch,
+  and a `basic` example). Tags `v0.1.0`, `v0.1.1`, `v0.2.0` and `v0.2.1`;
+  API docs on docs.rs.
 - **Touch controls** for the browser demo: drag to look, a thumb stick to
   move, tap to shoot. Checked on an iPhone 15 Pro (Safari 26).
 
