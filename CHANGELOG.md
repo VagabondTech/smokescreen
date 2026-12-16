@@ -5,6 +5,18 @@ versions) are marked **results**.
 
 ## Unreleased
 
+**The first smoke comes into view without a hitch.** The passes that draw
+volumetric and faceted smoke over the scene were compiled only once a
+smoke was in view. The first time a game ran, on an Apple M4, that held
+the frame up by 0.1 s for volumetric smoke and 0.4 s for faceted; where
+Bevy compiles in the background (Windows and Linux), the smoke in view was
+missing for as long instead. They are now compiled on the first frame of a
+camera with `SmokeCamera`, so have it active while your game loads. That
+adds about 0.6 s to a game's very first launch on the M4, and 0.01 s to
+later ones. Crystal puffs are ordinary meshes, which Bevy still compiles
+for when the first one comes into view: the README's Performance section
+says how to get that over with behind a loading screen. No results change.
+
 - The browser demo leaves the experimental faceted look out of F and the
   Style button: it costs 20–40 times what a volumetric smoke costs to
   draw. `?style=faceted` still starts in it; the native demo is unchanged.

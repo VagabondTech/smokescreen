@@ -734,6 +734,9 @@ pub struct SmokeExplosion {
 /// only perspective ones; the plugin warns if no active camera has it, or if
 /// one is orthographic. Crystal smoke is plain meshes, drawn by any camera.
 ///
+/// Have it active while your game loads: its first frame compiles what draws
+/// volumetric and faceted smoke.
+///
 /// ```no_run
 /// # use bevy_smokescreen::prelude::*;
 /// // Fixed quality, 0 (cheapest) ..= 1 (best), in six steps:

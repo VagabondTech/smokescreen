@@ -201,6 +201,14 @@ cargo run --example presets                 # every preset and look; also minima
   Apple M4. So each overlay pipeline exists for both sample counts
   (`OverlayPipelines`). Bevy's render internals change every release:
   expect this file to need work on each Bevy upgrade.
+- `prepare_smoke_views` asks for every overlay pipeline on a camera's first
+  frame, smoke or no smoke, and a new one must be asked for there too.
+  Nothing stands in for an overlay that isn't compiled, as the general
+  march does for its kernels: the smoke isn't drawn. Asked for once a smoke
+  was in view, as they were in 0.2.0, they held that frame up on macOS
+  (Bevy compiles there on the spot) and left the smoke missing for a while
+  elsewhere (it compiles in the background). The unit test
+  `the_first_smoke_in_view_finds_its_pipelines_made` catches that.
 - `gather_point_lights` reads `ViewVisibility`, which Bevy clears in
   `VisibilitySystems::VisibilityPropagate` and sets again in
   `CheckVisibility`: keep it ordered after `CheckVisibility`. Read before
@@ -319,7 +327,11 @@ cargo run --example presets                 # every preset and look; also minima
   `SmokeUploads` drops what it is given unless a render world drains it:
   kept, the queue held every cloud's grid. The plugin tests' headless app
   keeps `RenderPlugin` with no GPU backend, so the drawing systems run
-  there; `server_app` builds a server's app.
+  there; `server_app` builds a server's app. Neither has a render world:
+  `noop_app` in `render.rs`'s tests has one, on wgpu's no-op backend, where
+  wgpu checks every shader, pipeline and pass without a GPU, and what it
+  refuses fails the test. That takes `wgpu` as a dev-dependency: keep it at
+  the version Bevy uses.
 - `SmokePopped` and `SmokeEnded` are triggered by `announce_smokes` in
   `PostUpdate` before `TransformSystems::Propagate`, so what observers
   spawn is placed that frame. Spawned after propagation (inside

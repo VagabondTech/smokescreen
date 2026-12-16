@@ -1716,9 +1716,18 @@ fn prepare_smoke_views(
         let prepared = (|| {
             let pipelines = pipelines.as_ref()?;
             let specializer = specializer.as_ref()?;
+            // Orthographic cameras are not supported.
+            if view.clip_from_view.w_axis.w == 1.0 {
+                return None;
+            }
+            // Every pipeline this camera's smoke can need is queued on its
+            // first frame, smoke or no smoke (later calls look them up).
+            // Nothing stands in for an overlay that isn't ready: queued only
+            // once a smoke came into view, it would hold that frame up on
+            // macOS, where Bevy compiles on the spot, and leave the smoke
+            // undrawn for a while elsewhere.
             let msaa_on = msaa.samples() > 1;
-            // The march kernels for this camera's noise mode and MSAA, queued
-            // on the first frame (later calls look them up), by
+            // The march kernels for the camera's noise mode and MSAA, by
             // `[kernel][lights]`.
             let rule = frame.settings.noise_within_rule;
             let kernel = |march_specialized: &mut SpecializedComputePipelines<MarchSpecializer>, kernel, lights| {
@@ -1733,15 +1742,13 @@ fn prepare_smoke_views(
             };
             let kernels = [MarchKernel::Single, MarchKernel::Overlap8]
                 .map(|k| [false, true].map(|lights| kernel(&mut march_specialized, k, lights)));
-            if frame.slots.is_empty() {
-                return None;
-            }
-            // Orthographic cameras are not supported.
-            if view.clip_from_view.w_axis.w == 1.0 {
-                return None;
-            }
             // Each overlay for both of its targets (`OverlayPipelines`).
-            let overlay = |specialized: &mut SpecializedRenderPipelines<OverlaySpecializer>, kind| {
+            let [composite, facet_trace, facet_composite] = [
+                OverlayKind::Composite,
+                OverlayKind::FacetTrace,
+                OverlayKind::FacetComposite,
+            ]
+            .map(|kind| {
                 [msaa.samples(), 1].map(|samples| {
                     specialized.specialize(
                         &pipeline_cache,
@@ -1755,7 +1762,10 @@ fn prepare_smoke_views(
                         },
                     )
                 })
-            };
+            });
+            if frame.slots.is_empty() {
+                return None;
+            }
             let tier = quality.map_or_else(|| crate::quality::tier_from_quality(settings.quality), |q| q.tier);
             let vol_q = settings.volumetric_quality(tier);
             let facet_q = settings.facet_quality(tier);
@@ -1896,7 +1906,7 @@ fn prepare_smoke_views(
                     TextureFormat::Rgba16Float,
                 ),
                 marches,
-                composite: overlay(&mut specialized, OverlayKind::Composite),
+                composite,
                 scissors,
                 depth: None,
             });
@@ -1970,9 +1980,7 @@ fn prepare_smoke_views(
                 let (lo, hi) = (rect.0.as_uvec2(), rect.1.as_uvec2());
                 facet_px = UVec4::new(lo.x, lo.y, hi.x, hi.y);
                 let passes = if facet_divisor == 1 {
-                    FacetPasses::Full {
-                        trace: overlay(&mut specialized, OverlayKind::FacetTrace),
-                    }
+                    FacetPasses::Full { trace: facet_trace }
                 } else {
                     let coarse_size = (size + facet_divisor - 1) / facet_divisor;
                     // One texel of margin: every pixel reads its 2×2 neighbours.
@@ -1999,7 +2007,7 @@ fn prepare_smoke_views(
                         coarse: pipelines.facet_coarse[m],
                         classify: pipelines.facet_classify[m],
                         retrace: pipelines.facet_retrace[m],
-                        composite: overlay(&mut specialized, OverlayKind::FacetComposite),
+                        composite: facet_composite,
                         coarse_dispatch: (cmax - cmin + MARCH_WORKGROUP - 1) / MARCH_WORKGROUP,
                         classify_dispatch: (hi - lo + MARCH_WORKGROUP - 1) / MARCH_WORKGROUP,
                     }
@@ -2535,7 +2543,176 @@ fn read_back_depths(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
+
+    /// An app that draws on wgpu's no-op backend: every render system runs, and
+    /// wgpu checks every shader, pipeline and pass, without a GPU. Its camera,
+    /// also returned, looks at open ground and draws into an image. A frame is
+    /// 50 ms.
+    fn noop_app(msaa: Msaa, hdr: bool) -> (App, Entity) {
+        use bevy::{
+            camera::{Hdr, RenderTarget},
+            log::LogPlugin,
+            render::{
+                RenderPlugin,
+                error_handler::RenderErrorHandler,
+                pipelined_rendering::PipelinedRenderingPlugin,
+                renderer::{RenderAdapterInfo, RenderInstance},
+                settings::RenderCreation,
+            },
+            tasks::block_on,
+            time::TimeUpdateStrategy,
+            window::ExitCondition,
+            winit::WinitPlugin,
+        };
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::NOOP,
+            flags: default(),
+            memory_budget_thresholds: default(),
+            display: None,
+            backend_options: wgpu::BackendOptions {
+                noop: wgpu::NoopBackendOptions {
+                    enable: true,
+                    // WebGPU's: the backend's own alignments are smaller than
+                    // wgpu and Bevy take.
+                    limits: Some(wgpu::Limits::default()),
+                    ..default()
+                },
+                ..default()
+            },
+        });
+        let adapter = block_on(instance.request_adapter(&default())).unwrap();
+        let (device, queue) = block_on(adapter.request_device(&default())).unwrap();
+        let mut app = App::new();
+        app.add_plugins((
+            DefaultPlugins
+                .build()
+                .disable::<WinitPlugin>()
+                .disable::<LogPlugin>()
+                // It moves the render app to a thread, out of a test's reach.
+                .disable::<PipelinedRenderingPlugin>()
+                .set(RenderPlugin {
+                    render_creation: RenderCreation::manual(
+                        device.into(),
+                        RenderQueue::new(queue),
+                        RenderAdapterInfo::new(adapter.get_info()),
+                        RenderAdapter::new(adapter),
+                        RenderInstance::new(instance),
+                    ),
+                    synchronous_pipeline_compilation: true,
+                    ..default()
+                })
+                .set(WindowPlugin {
+                    primary_window: None,
+                    exit_condition: ExitCondition::DontExit,
+                    ..default()
+                }),
+            crate::SmokePlugin::default(),
+        ))
+        // Bevy logs what wgpu refuses and stops drawing.
+        .insert_resource(RenderErrorHandler(|error, _, _| panic!("{}", error.description)))
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(50)))
+        .insert_resource(crate::SmokeLevel::new(smokescreen::FlatGround::default()));
+        app.finish();
+        app.cleanup();
+        let image = Image::new_target_texture(1920, 1080, TextureFormat::Rgba8UnormSrgb, None);
+        let image = app.world_mut().resource_mut::<Assets<Image>>().add(image);
+        let mut camera = app.world_mut().spawn((
+            Camera3d::default(),
+            RenderTarget::Image(image.into()),
+            SmokeCamera::HIGH,
+            msaa,
+            Transform::from_xyz(0.0, 1.7, -10.0).looking_at(Vec3::Y, Vec3::Y),
+        ));
+        if hdr {
+            camera.insert(Hdr);
+        }
+        let camera = camera.id();
+        (app, camera)
+    }
+
+    /// Runs frames until every smoke pipeline asked for so far is made (their
+    /// shaders load in the background), and lists them: label, and colour
+    /// samples (0 for a compute pipeline).
+    fn smoke_pipelines(app: &mut App) -> Vec<(String, u32)> {
+        let mut unmade = Vec::new();
+        for _ in 0..1000 {
+            app.update();
+            let cache = app.sub_app(RenderApp).world().resource::<PipelineCache>();
+            let mut made = Vec::new();
+            unmade.clear();
+            for pipeline in cache.pipelines() {
+                let (label, samples) = match &pipeline.descriptor {
+                    PipelineDescriptor::RenderPipelineDescriptor(d) => (&d.label, d.multisample.count),
+                    PipelineDescriptor::ComputePipelineDescriptor(d) => (&d.label, 0),
+                    _ => continue,
+                };
+                let Some(label) = label.as_ref().filter(|l| l.starts_with("smoke_")) else {
+                    continue;
+                };
+                match &pipeline.state {
+                    CachedPipelineState::Ok(_) => made.push((label.to_string(), samples)),
+                    state => unmade.push(format!("{label}: {state:?}")),
+                }
+            }
+            if unmade.is_empty() && !made.is_empty() {
+                return made;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("not made: {unmade:#?}");
+    }
+
+    /// The first smoke a camera sees finds its pipelines made. One made only
+    /// then would hold up that frame, or leave the smoke undrawn for a while.
+    #[test]
+    fn the_first_smoke_in_view_finds_its_pipelines_made() {
+        use smokescreen::Style;
+        type InView = fn(&ViewSmoke) -> bool;
+
+        // Each look, and both ways the faceted one is drawn: in one pass at
+        // the dial's best step, in several at the cheaper ones.
+        let looks: [(Style, SmokeCamera, InView); 3] = [
+            (Style::Volumetric, SmokeCamera::HIGH, |v| v.volumetric.is_some()),
+            (Style::Faceted, SmokeCamera::ULTRA, |v| {
+                v.facets
+                    .as_ref()
+                    .is_some_and(|f| matches!(f.passes, FacetPasses::Full { .. }))
+            }),
+            (Style::Faceted, SmokeCamera::LOW, |v| {
+                v.facets
+                    .as_ref()
+                    .is_some_and(|f| matches!(f.passes, FacetPasses::Reduced { .. }))
+            }),
+        ];
+        for (msaa, hdr) in [(Msaa::Sample4, true), (Msaa::Off, false)] {
+            let (mut app, camera) = noop_app(msaa, hdr);
+            let before = smoke_pipelines(&mut app).len();
+            for (style, dial, in_view) in looks {
+                let world = app.world_mut();
+                world.entity_mut(camera).insert(dial);
+                let smoke = world
+                    .spawn((crate::Smoke::grenade().with_style(style), Transform::default()))
+                    .id();
+                let seen = (0..200).any(|_| {
+                    app.update();
+                    let world = app.sub_app_mut(RenderApp).world_mut();
+                    world.query::<&ViewSmoke>().iter(world).any(in_view)
+                });
+                let case = format!("{style:?} at quality {}, {msaa:?}", dial.quality);
+                assert!(seen, "{case}: never in view");
+                let late = smoke_pipelines(&mut app).split_off(before);
+                assert!(late.is_empty(), "{case}: made only once in view: {late:?}");
+                // What wgpu refuses in one frame comes up in the next.
+                for _ in 0..5 {
+                    app.update();
+                }
+                app.world_mut().despawn(smoke);
+            }
+        }
+    }
 
     #[test]
     fn webgl2_has_no_compute_for_smoke() {

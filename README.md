@@ -278,6 +278,8 @@ These come from the demo's tier sweep (`SMOKE_DEMO_SCRIPT=tiers`): frame time wi
 
 Point lights near volumetric smoke cost extra, as every sample within a light's range adds its light: close up at the best step, one muzzle flash inside a grown cloud costs about 12 % more (0.83 against 0.74 ms), and eight cost 1.8 times as much (1.33 ms). Faceted smoke, lit once per pixel, costs about the same with eight lights as with none.
 
+**Compiling.** The pipelines that draw volumetric and faceted smoke are compiled at start-up and on the first frame of a camera with `SmokeCamera`, smoke or no smoke: about 3.6 s on an Apple M4 the very first time a game runs, and 0.1 s from then on. On macOS the game waits for that. On Windows and Linux Bevy does it in the background, and a smoke isn't drawn until its pipelines are ready. So have that camera active while your game loads. Crystal puffs are ordinary meshes: Bevy compiles for them when the first one comes into view (0.3 s the first time, 0.05 s from then on). To get that over with too, pop a crystal smoke in front of the same camera, behind the loading screen.
+
 ## Tuning
 
 ### The rules (`Tuning`, the same on every machine)
