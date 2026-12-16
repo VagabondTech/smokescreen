@@ -1,6 +1,5 @@
-//! The smallest integration: a grenade (G), bullets (F), an explosion (H)
-//! and a bot's line of sight, in a level made of boxes. The README's quick
-//! start is a shorter version of this, with a mesh level instead.
+//! The next step after `basic`: a grenade (G), bullets (F), an explosion (H)
+//! and a bot's line of sight, in a level made of boxes instead of meshes.
 //!
 //! `cargo run --release --example minimal`
 

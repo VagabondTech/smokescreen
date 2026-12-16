@@ -46,6 +46,8 @@ Smoke that fills rooms, pours through doorways, stops at walls and blocks sight.
 
 ## Quick start
 
+To see a smoke first, clone the repository and run `cargo run --example basic`: one grenade in an empty scene ([`examples/basic.rs`](https://github.com/VagabondTech/smokescreen/blob/main/examples/basic.rs)). In your own project:
+
 ```toml
 [dependencies]
 bevy = "0.20"
@@ -56,6 +58,8 @@ bevy_smokescreen = "0.2"
 |---|---|---|
 | 0.2 | 0.20 | 1.97.1 |
 | 0.1 | 0.20 | 1.97.1 |
+
+The table is for the plugin. The simulation underneath, the `smokescreen` crate, has no Bevy in it: see [Multiplayer and servers](#multiplayer-and-servers).
 
 Smoke needs compute shaders: native (Vulkan, Metal, DX12) or WebGPU, not WebGL2. On WebGL2 the game still runs, with crystal smoke only, and the log says why.
 
@@ -74,19 +78,20 @@ fn main() {
 fn setup(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>) {
     commands.spawn((
         Camera3d::default(),
-        SmokeCamera::HIGH, // the performance dial
-        Transform::from_xyz(0.0, 1.7, -10.0).looking_at(Vec3::new(0.0, 1.0, 0.0), Vec3::Y),
+        bevy::camera::Hdr, // recommended: smoke's edges blend best in HDR
+        SmokeCamera::HIGH, // draws the smoke, and sets its performance dial
+        Transform::from_xyz(-4.0, 2.5, -9.0).looking_at(Vec3::new(0.0, 1.4, 0.0), Vec3::Y),
     ));
     commands.spawn((
         DirectionalLight::default(),
         SmokeSun, // the light that lights the smoke
-        Transform::from_xyz(-4.0, 10.0, -6.0).looking_at(Vec3::ZERO, Vec3::Y),
+        Transform::from_xyz(-8.0, 10.0, 1.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
 
     // Level geometry smoke flows around: just mark it.
     commands.spawn((
-        Mesh3d(meshes.add(Plane3d::default().mesh().size(50.0, 50.0))),
-        MeshMaterial3d(materials.add(Color::srgb(0.6, 0.6, 0.6))),
+        Mesh3d(meshes.add(Plane3d::default().mesh().size(200.0, 200.0))),
+        MeshMaterial3d(materials.add(Color::srgb(0.3, 0.3, 0.3))),
         SmokeObstacle,
     ));
 
@@ -101,7 +106,7 @@ fn bot_vision(vision: SmokeVision) {
 }
 ```
 
-`examples/minimal.rs` is the same with bullets, explosions and a level made of boxes instead of meshes.
+`examples/minimal.rs` is the next step, with bullets, explosions and a level made of boxes instead of meshes.
 
 If a setup step is missing, the plugin says so in the log, once, with the fix: no camera with `SmokeCamera`, no level, `SmokeObstacle` on an entity without a mesh (a glTF scene's root: put it on the scene's meshes), several directional lights and no `SmokeSun`, an orthographic camera, more smokes than `Tuning::max_clouds`, a source bigger than the fill grid, a server without `TransformPlugin`, and a few more.
 
@@ -182,6 +187,8 @@ A bullet or explosion lands on the current tick, or on its own `tick`: the shot'
 For sounds, effects and UI, the plugin triggers `SmokePopped` on a smoke's entity when its cloud pops, and `SmokeEnded` when the cloud is gone, before the entity despawns. Observe them for every smoke (`app.add_observer(|popped: On<SmokePopped>| …)`) or for one (`.observe(…)` on its entity); each carries the entity, the cloud and the tick. They come in `PostUpdate` before Bevy propagates transforms, so what an observer spawns is placed that frame. A pop heard late is announced at once with its own tick, so a sound that would come too late can be left out.
 
 ## Multiplayer and servers
+
+**How clients stay in sync:** the server sends events, not smoke. It announces each pop (its `CloudSpec`, a couple of dozen bytes), each bullet and each explosion with its tick, and every machine works out the same clouds from them, bit for bit, so there is no smoke state to replicate. Every machine needs the same level and the same `Tuning`. A player who joins late is sent the clouds still alive and the impacts so far. The details are under *Networking* below.
 
 The simulation is its own crate, `smokescreen` (`smokescreen = "0.2"`, Rust 1.88 or newer), with no Bevy in it. A dedicated server links just that:
 
@@ -337,7 +344,8 @@ Nothing here changes what blocks, so it can differ from player to player (a grap
 
 | Example | What it shows |
 |---|---|
-| `minimal` | The smallest integration: a grenade, bullets, explosions, a bot's line of sight |
+| `basic` | Start here: one smoke grenade in an empty scene, popping again each time it clears |
+| `minimal` | The next step: a grenade, bullets, explosions, a bot's line of sight |
 | `presets` | Every preset and look, in a yard made of `SmokeObstacle` meshes |
 | `demo` | A playable test range, also [in your browser](https://vagabondtech.github.io/smokescreen/) with touch controls on a phone ([how it's built](https://github.com/VagabondTech/smokescreen/blob/main/web/README.md)): throw smoke and HE grenades (G, H), shoot, switch looks (F; the browser build leaves out the experimental faceted look), turn the dial (1–6), budget mode (B); GPU timings in the HUD; scripted captures, and the clips in this README |
 | `viewmodel` | A first-person weapon that stays visible inside smoke (a second camera) |

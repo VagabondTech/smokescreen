@@ -826,7 +826,8 @@ In `bevy_smokescreen::prelude` unless marked "root".
 
 - [README](https://github.com/VagabondTech/smokescreen/blob/main/README.md): the guide: looks, presets, gameplay, multiplayer and servers, performance, every setting, limitations.
 - [bevy_smokescreen on docs.rs](https://docs.rs/bevy_smokescreen/0.2) and [smokescreen on docs.rs](https://docs.rs/smokescreen/0.2): the API.
-- [examples/minimal.rs](https://github.com/VagabondTech/smokescreen/blob/main/examples/minimal.rs): the smallest integration, with bullets, explosions and a bot's line of sight.
+- [examples/basic.rs](https://github.com/VagabondTech/smokescreen/blob/main/examples/basic.rs): start here: one smoke grenade in an empty scene.
+- [examples/minimal.rs](https://github.com/VagabondTech/smokescreen/blob/main/examples/minimal.rs): the next step, with bullets, explosions and a bot's line of sight.
 - [examples/presets.rs](https://github.com/VagabondTech/smokescreen/blob/main/examples/presets.rs): every preset and look, in a yard of `SmokeObstacle` meshes.
 - [examples/viewmodel.rs](https://github.com/VagabondTech/smokescreen/blob/main/examples/viewmodel.rs): a first-person weapon that stays visible inside smoke.
 - [examples/units.rs](https://github.com/VagabondTech/smokescreen/blob/main/examples/units.rs): the same scene in Y-up metres and Z-up inches.
