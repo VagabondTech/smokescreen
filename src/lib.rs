@@ -1747,7 +1747,9 @@ fn build_frame(
     frame.time = noise_time(clock.drawn(), clock.draw_fraction, config.tick_rate);
     frame.frame = frame.frame.wrapping_add(1);
 
-    // Re-bake everything when lighting-relevant settings or the sun move.
+    // Re-bake everything when lighting-relevant settings change, or once the
+    // sun has moved a quarter of a degree since the last time (a slow sun
+    // never moves that far in one frame).
     let fingerprint = {
         let s = &settings;
         let bits = [s.extinction, s.multi_scattering, s.ambient_occlusion, s.indoor_ambient]
@@ -1759,7 +1761,9 @@ fn build_frame(
         Some((dir, bits)) => dir.dot(fingerprint.0) < 0.99999 || bits != fingerprint.1,
         None => true,
     };
-    *last = Some(fingerprint);
+    if global_rebake {
+        *last = Some(fingerprint);
+    }
 
     // Looks of clouds that came from a `Smoke` entity.
     let looks: HashMap<CloudId, (Vec3, f32)> = smokes
@@ -2604,6 +2608,47 @@ mod tests {
         assert_eq!(faults, Faults::default(), "over {counted} puff-frames the rule counted");
         let mut puffs = app.world_mut().query::<&CrystalPuff>();
         assert_eq!(puffs.iter(app.world()).count(), 0, "puffs left once the cloud is gone");
+    }
+
+    /// Smoke that stands is lit afresh as the sun moves, however little it
+    /// moves in any one frame, and not at all while the sun stands still.
+    #[test]
+    fn a_slow_sun_relights_standing_smoke() {
+        let mut app = headless_app();
+        app.insert_resource(SmokeLevel::new(smokescreen::FlatGround::default()));
+        let sun = app
+            .world_mut()
+            .spawn((
+                DirectionalLight::default(),
+                Transform::from_rotation(Quat::from_rotation_x(-0.5)),
+            ))
+            .id();
+        app.world_mut().spawn((
+            Smoke::fog_bank(Vec3::new(4.0, 1.5, 4.0)),
+            Transform::from_xyz(0.0, 1.5, 0.0),
+        ));
+        // Frames that bake the smoke while the sun turns by `degrees` in each.
+        let baked = |app: &mut App, frames: usize, degrees: f32| {
+            let bakes = |app: &mut App| {
+                let mut sun = app.world_mut().get_mut::<Transform>(sun).unwrap();
+                sun.rotate_x(-degrees.to_radians());
+                app.update();
+                !app.world().resource::<SmokeFrame>().bake.is_empty()
+            };
+            (0..frames).filter(|_| bakes(app)).count()
+        };
+        run_until_drawn(&mut app);
+        // It grows for 6 s, baked in every frame of 50 ms.
+        assert_eq!(baked(&mut app, 60, 0.0), 60);
+        baked(&mut app, 100, 0.0);
+        assert_eq!(baked(&mut app, 60, 0.0), 0);
+        // Every third of these steps passes a quarter of a degree.
+        assert_eq!(baked(&mut app, 60, 0.1), 20);
+        assert_eq!(baked(&mut app, 60, 0.0), 0);
+        // A jump, or a setting the lighting depends on.
+        assert_eq!(baked(&mut app, 1, 5.0), 1);
+        app.world_mut().resource_mut::<SmokeSettings>().ambient_occlusion *= 0.5;
+        assert_eq!(baked(&mut app, 60, 0.0), 1);
     }
 
     fn warned(app: &App, mistake: Mistake) -> bool {
