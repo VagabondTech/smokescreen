@@ -3,6 +3,18 @@
 Changes that alter simulation results (and so break lockstep with older
 versions) are marked **results**.
 
+## Unreleased
+
+**A smoke beside the player no longer costs a pass over the whole screen.**
+Volumetric and faceted smoke is drawn only over the screen rectangle its
+box covers, but a box that reached behind the camera counted as the whole
+screen, in view or not: a smoke you walk past, or one just behind your
+shoulder. It also kept the smokes in view from their cheaper one-smoke
+kernel, and filled the screen as far as budget mode knew. Its box is now
+cut off at the camera's plane, so it takes only the part of the screen it
+reaches into. Out of view, it takes nothing, and the smokes in view are
+drawn just as they are without it. No results change.
+
 ## 0.2.1 (2026-12-17)
 
 A release of the plugin alone: `smokescreen` hasn't changed and stays at

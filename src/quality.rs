@@ -430,9 +430,15 @@ impl BudgetController {
     }
 }
 
+/// How far in front of the camera's plane (clip-space w) [`screen_rect`] cuts
+/// a box off: far enough to project what is left.
+const CUT_W: f32 = 1e-4;
+
 /// Screen-space rectangle (viewport pixels, min..max) covered by a set of
-/// world-space boxes, or `None` if none is in view. Conservative: a box that
-/// straddles the camera plane, or contains the camera, counts as full screen.
+/// world-space boxes, or `None` if none is in view. A box that reaches behind
+/// the camera's plane is cut off there, so one beside the camera covers only
+/// the part of the screen it reaches into, or nothing. One around the camera
+/// covers the whole screen.
 pub(crate) fn screen_rect(
     clip_from_world: Mat4,
     camera: Vec3,
@@ -448,33 +454,36 @@ pub(crate) fn screen_rect(
         if camera.cmpge(bmin - pad).all() && camera.cmple(bmax + pad).all() {
             return Some((Vec2::ZERO, size));
         }
-        let mut lo = Vec2::splat(f32::MAX);
-        let mut hi = Vec2::splat(f32::MIN);
-        let mut behind = 0;
-        for i in 0..8 {
+        let corners: [Vec4; 8] = std::array::from_fn(|i| {
             let corner = Vec3::new(
                 if i & 1 == 0 { bmin.x } else { bmax.x },
                 if i & 2 == 0 { bmin.y } else { bmax.y },
                 if i & 4 == 0 { bmin.z } else { bmax.z },
             );
-            let clip = clip_from_world * corner.extend(1.0);
-            if clip.w <= 1e-4 {
-                behind += 1;
-                continue;
-            }
-            let ndc = clip.truncate().truncate() / clip.w;
+            clip_from_world * corner.extend(1.0)
+        });
+        let mut lo = Vec2::splat(f32::MAX);
+        let mut hi = Vec2::splat(f32::MIN);
+        let mut cover = |ndc: Vec2| {
             lo = lo.min(ndc);
             hi = hi.max(ndc);
-        }
-        if behind == 8 {
-            continue; // entirely behind the camera
-        }
-        if behind > 0 {
-            // Straddles the camera plane: its projection is unbounded.
-            return Some((Vec2::ZERO, size));
+        };
+        for (i, &corner) in corners.iter().enumerate() {
+            if corner.w > CUT_W {
+                cover(corner.truncate().truncate() / corner.w);
+                continue;
+            }
+            // Behind the cut: its edges count from where they come through.
+            for axis in [1, 2, 4] {
+                let other = corners[i ^ axis];
+                if other.w > CUT_W {
+                    let cut = corner.lerp(other, (CUT_W - corner.w) / (other.w - corner.w));
+                    cover(cut.truncate().truncate() / CUT_W);
+                }
+            }
         }
         if hi.x < -1.0 || hi.y < -1.0 || lo.x > 1.0 || lo.y > 1.0 {
-            continue; // outside the frustum
+            continue; // outside the frustum, or all of it behind the camera
         }
         // NDC y points up, pixels go down.
         let p0 = Vec2::new((lo.x * 0.5 + 0.5) * size.x, (0.5 - hi.y * 0.5) * size.y);
@@ -1074,25 +1083,28 @@ mod tests {
         }
     }
 
-    #[test]
-    fn screen_rect_covers_projected_box() {
-        use bevy::camera::CameraProjection;
-        // Bevy's perspective projection (reverse-Z, infinite far plane).
-        let proj = bevy::camera::PerspectiveProjection {
-            fov: 1.0,
+    /// `clip_from_world` of a camera with Bevy's perspective projection
+    /// (reverse-Z, infinite far plane) and a 16:9 view, `fov` high.
+    fn clip_from_world(eye: Vec3, at: Vec3, fov: f32) -> Mat4 {
+        use bevy::camera::{CameraProjection, PerspectiveProjection};
+        let projection = PerspectiveProjection {
+            fov,
             aspect_ratio: 16.0 / 9.0,
             near: 0.1,
-            ..Default::default()
-        }
-        .get_clip_from_view();
-        let view = Transform::from_xyz(0.0, 1.0, 10.0)
-            .looking_at(Vec3::new(0.0, 1.0, 0.0), Vec3::Y)
-            .to_matrix()
-            .inverse();
+            ..default()
+        };
+        let view = Transform::from_translation(eye).looking_at(at, Vec3::Y);
+        projection.get_clip_from_view() * view.to_matrix().inverse()
+    }
+
+    #[test]
+    fn screen_rect_covers_projected_box() {
+        let eye = Vec3::new(0.0, 1.0, 10.0);
+        let camera = clip_from_world(eye, Vec3::Y, 1.0);
         let size = Vec2::new(1920.0, 1080.0);
         let r = screen_rect(
-            proj * view,
-            Vec3::new(0.0, 1.0, 10.0),
+            camera,
+            eye,
             0.1,
             size,
             [(Vec3::new(-1.0, 0.0, -1.0), Vec3::new(1.0, 2.0, 1.0))],
@@ -1106,13 +1118,87 @@ mod tests {
         // Behind the camera: nothing.
         assert!(
             screen_rect(
-                proj * view,
-                Vec3::new(0.0, 1.0, 10.0),
+                camera,
+                eye,
                 0.1,
                 size,
                 [(Vec3::new(-1.0, 0.0, 20.0), Vec3::new(1.0, 2.0, 22.0))],
             )
             .is_none()
         );
+    }
+
+    /// A smoke level with the camera costs the part of the screen it reaches
+    /// into, not the whole screen.
+    #[test]
+    fn a_box_beside_the_camera_covers_what_it_reaches_into() {
+        let size = Vec2::new(1920.0, 1080.0);
+        // Looking along -Z: at 6 m the view is 5.8 m to each side, 3.3 m up
+        // and down.
+        let eye = Vec3::new(0.0, 1.7, 0.0);
+        let camera = clip_from_world(eye, eye - Vec3::Z, 1.0);
+        let rect = |x: [f32; 2], y: [f32; 2], z: [f32; 2]| {
+            let (min, max) = (Vec3::new(x[0], y[0], z[0]), Vec3::new(x[1], y[1], z[1]));
+            screen_rect(camera, eye, 0.1, size, [(min, max)])
+        };
+        // Out of view on either side, above and below.
+        assert_eq!(rect([7.0, 15.0], [0.0, 3.6], [-4.0, 4.0]), None);
+        assert_eq!(rect([-15.0, -7.0], [0.0, 3.6], [-4.0, 4.0]), None);
+        assert_eq!(rect([-4.0, 4.0], [5.0, 8.6], [-4.0, 4.0]), None);
+        assert_eq!(rect([-4.0, 4.0], [-5.6, -2.0], [-4.0, 4.0]), None);
+        // Reaching into view on the right, from halfway to the edge.
+        let (lo, hi) = rect([3.0, 11.0], [0.0, 3.6], [-6.0, 2.0]).unwrap();
+        assert_eq!((lo, hi), (Vec2::new(1454.0, 0.0), size));
+        // Around the camera, or as good as.
+        assert_eq!(rect([-1.0, 7.0], [0.0, 3.6], [-1.0, 7.0]), Some((Vec2::ZERO, size)));
+        assert_eq!(rect([0.2, 8.0], [0.0, 3.6], [-1.0, 7.0]), Some((Vec2::ZERO, size)));
+    }
+
+    /// Whatever of a box is on screen lies in its rectangle, wherever the
+    /// camera is around it, in narrow views and in very wide ones.
+    #[test]
+    fn nothing_on_screen_is_outside_its_screen_rect() {
+        let size = Vec2::new(1920.0, 1080.0);
+        let mut seed = 0;
+        let mut random = |lo: f32, hi: f32| {
+            seed += 1;
+            lo.lerp(hi, smokescreen::math::hash_u32(seed) as f32 / u32::MAX as f32)
+        };
+        let (mut on_screen, mut cut_off) = (0, 0);
+        for _ in 0..20_000 {
+            let half = Vec3::new(random(0.5, 7.0), random(0.5, 4.0), random(0.5, 7.0));
+            let eye = Vec3::new(random(-2.5, 2.5), random(-2.5, 2.5), random(-2.5, 2.5)) * half;
+            let towards = Vec3::new(random(-1.0, 1.0), random(-1.0, 1.0), random(-1.0, 1.0));
+            let fov = random(0.3, 2.9);
+            let camera = clip_from_world(eye, eye + towards, fov);
+            let rect = screen_rect(camera, eye, 0.1, size, [(-half, half)]);
+            let (mut ahead, mut behind) = (false, false);
+            for _ in 0..24 {
+                // Anywhere in the box, half the time on a face, an edge or a
+                // corner along each axis.
+                let p = Vec3::new(random(-2.0, 2.0), random(-2.0, 2.0), random(-2.0, 2.0));
+                let p = p.clamp(Vec3::NEG_ONE, Vec3::ONE) * half;
+                let clip = camera * p.extend(1.0);
+                if clip.w <= 0.0 {
+                    behind = true;
+                    continue;
+                }
+                ahead = true;
+                let ndc = clip.truncate().truncate() / clip.w;
+                if ndc.abs().max_element() > 1.0 {
+                    continue;
+                }
+                let px = Vec2::new(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) * size;
+                assert!(
+                    rect.is_some_and(|(lo, hi)| px.cmpge(lo - 0.01).all() && px.cmple(hi + 0.01).all()),
+                    "{p} is at {px}, outside {rect:?}: a box of ±{half} seen from {eye} towards {towards}, fov {fov}"
+                );
+                on_screen += 1;
+            }
+            let whole = rect == Some((Vec2::ZERO, size));
+            cut_off += (ahead && behind && !whole) as u32;
+        }
+        // Enough of both to mean something.
+        assert!(on_screen > 50_000 && cut_off > 5_000, "{on_screen} {cut_off}");
     }
 }
