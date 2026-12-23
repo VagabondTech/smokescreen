@@ -2714,6 +2714,37 @@ mod tests {
         }
     }
 
+    /// A smoke level with the camera but out of its view isn't marched, and
+    /// the one in view keeps its own rectangle and the single-smoke kernel.
+    #[test]
+    fn a_smoke_beside_the_camera_is_not_marched() {
+        // At (0, 1.7, -10), looking along +Z.
+        let (mut app, camera) = noop_app(Msaa::Off, false);
+        for at in [Vec3::ZERO, Vec3::new(9.0, 0.0, -10.0)] {
+            app.world_mut()
+                .spawn((crate::Smoke::grenade(), Transform::from_translation(at)));
+        }
+        for _ in 0..100 {
+            app.update();
+        }
+        let slots = &app.world().resource::<SmokeFrame>().slots;
+        assert_eq!(slots.len(), 2);
+        let seen = slots.iter().position(|s| s.drawn_max.z > 0.0).unwrap();
+        let beside = slots[1 - seen];
+        assert!(beside.drawn_min.z < -10.0 && beside.drawn_max.z > -10.0, "{beside:?}");
+        // What budget mode goes by.
+        let coverage = app.world().get::<SmokeQuality>(camera).unwrap().coverage;
+        assert!(coverage > 0.0 && coverage < 0.9, "{coverage}");
+
+        let world = app.sub_app_mut(RenderApp).world_mut();
+        let view = world.query::<&ViewSmoke>().single(world).unwrap();
+        let volumetric = view.volumetric.as_ref().unwrap();
+        let slots: Vec<_> = volumetric.marches.iter().map(|m| m.slot).collect();
+        assert_eq!(slots, [Some(seen as u32)]);
+        let [_, _, width, height] = volumetric.scissors[0].to_array();
+        assert!(width < 1920 && height < 1080, "{width}x{height}");
+    }
+
     #[test]
     fn webgl2_has_no_compute_for_smoke() {
         let all = DownlevelFlags::all();

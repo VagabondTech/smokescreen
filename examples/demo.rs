@@ -59,6 +59,10 @@
 //!   `overlap` shot puts one. The two overlap on screen in every view, so the
 //!   renderer marches them together. A third pops beside the building, apart
 //!   from them on screen in the far view, so it gets a march of its own.
+//! - `SMOKE_DEMO_SWEEP_BESIDE=1`, for the `agreement` and `tiers` scripts:
+//!   five more smokes pop with the first, in a row to the right of every view
+//!   and out of it, so that each view's camera has one level with it. They
+//!   draw nothing, and should cost next to nothing.
 //! - `SMOKE_DEMO_BUDGET_MS=<ms>` sets the budget for budget mode (default 2).
 //! - `SMOKE_DEMO_GPU_TIMINGS=1` / `0` turns GPU timestamp diagnostics on or
 //!   off (HUD timings, budget mode, the tier sweep). Default: on, except on
@@ -2075,19 +2079,33 @@ const OVERLAP_SMOKE: Vec3 = Vec3::new(3.2, 0.0, 2.6);
 /// Where `SMOKE_DEMO_SWEEP_SMOKES=3` pops a third smoke: beside the
 /// building, to the right as the views look, apart on screen from the other
 /// two in the far view and out of the close one, and in front of every
-/// view's camera (a box that straddles a camera's plane is marched over the
-/// whole screen).
+/// view's camera.
 const APART_SMOKE: Vec3 = Vec3::new(-16.0, 0.0, 10.0);
 
+/// Where `SMOKE_DEMO_SWEEP_BESIDE=1` pops five more: in a row to the right as
+/// the views look, out of them all. Each view's camera has one of them level
+/// with it, reaching from ahead of the camera to behind it; the others are
+/// all ahead or all behind.
+const BESIDE_SMOKES: [Vec3; 5] = [
+    Vec3::new(-25.0, 0.0, -24.0),
+    Vec3::new(-25.0, 0.0, -17.0),
+    Vec3::new(-25.0, 0.0, -10.0),
+    Vec3::new(-25.0, 0.0, -3.0),
+    Vec3::new(-25.0, 0.0, 4.0),
+];
+
 /// More smokes for the `tiers` and `agreement` scripts, popping with the
-/// first (`SMOKE_DEMO_SWEEP_SMOKES`): a second one overlapping it, and a
-/// third one apart.
+/// first: a second one overlapping it and a third one apart
+/// (`SMOKE_DEMO_SWEEP_SMOKES`), and a row beside the cameras
+/// (`SMOKE_DEMO_SWEEP_BESIDE`).
 fn spawn_more_smokes(commands: &mut Commands) {
     let smokes = setting("sweep_smokes").and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
-    for (seed, at) in [(11, OVERLAP_SMOKE), (13, APART_SMOKE)]
+    let more = [(11, OVERLAP_SMOKE), (13, APART_SMOKE)]
         .into_iter()
-        .take(smokes.saturating_sub(1) as usize)
-    {
+        .take(smokes.saturating_sub(1) as usize);
+    let beside = setting("sweep_beside").is_some_and(|s| s != "0");
+    let beside = (20..).zip(BESIDE_SMOKES).filter(|_| beside);
+    for (seed, at) in more.chain(beside) {
         commands.spawn((Smoke::default().with_seed(seed), Transform::from_translation(at)));
     }
 }
@@ -2121,9 +2139,7 @@ struct Tunnels {
 }
 
 /// Where the older smokes pop, all in one place: 40 m up, in mid-air, so
-/// they are above every view's frustum and in front of every camera. (A
-/// smoke whose box straddles a camera's plane is dispatched over the whole
-/// screen, which would add its cost to the smoke in view.)
+/// they are above every view's frustum and in front of every camera.
 const OLDER_SMOKES: Vec3 = Vec3::new(0.0, 40.0, 30.0);
 
 impl Tunnels {
