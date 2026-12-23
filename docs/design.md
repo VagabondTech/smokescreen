@@ -53,7 +53,7 @@ Faceted and crystal clouds add a halo, two distance transforms, puff seeding and
 
 ## 2. Lighting and upload (volumetric and faceted, once per grenade)
 
-Once a fill is done, `bevy_smokescreen` works out per voxel whether the level hides the sun (one ray) and the sky (six rays), casting from every second voxel and smoothing in between. That is what makes indoor smoke darker. It takes 1–2 ms on the async compute pool, and the cloud is drawn fully lit until the result arrives, usually a frame later.
+Once a fill is done, `bevy_smokescreen` works out per voxel whether the level hides the sun (one ray) and the sky (six rays), casting from every second voxel and smoothing in between. That is what makes indoor smoke darker. It takes 1–2 ms on the async compute pool, and the cloud is drawn fully lit until the result arrives, usually a frame later. It is worked out once per cloud, so a smoke that stands while the sun moves keeps the level's shade from when it popped; its own shading follows the sun (section 3).
 
 The grid is 48×24×48 RGBA8 (distance, sun visibility, sky visibility, wall clip), 221 KB, plus an R8 open mask (55 KB). They go into one slot of 3D texture atlases with up to 32 slots. Each slot keeps an empty border, so trilinear filtering never bleeds into the neighbouring slot.
 
@@ -71,7 +71,7 @@ The rule skips what can't hold smoke without changing an answer: the parts of a 
 
 Lighting therefore costs per **voxel**, not per **pixel × raymarch step × light step**. For a smoke covering a good part of a 1080p screen that is tens of times fewer samples than marching shadow rays from every pixel.
 
-A smoke that is fully grown and untouched (no holes, not fading, sun not moving) is skipped entirely, so steady smokes cost nothing here. In a smoke that is changing, a voxel whose neighbours all lie outside the box the smoke occupies at this tick (`CloudState::active`) is cleared instead of lit: no sample that reads it holds smoke, so its lighting is never seen. While a cloud blooms or fades that is most of its grid.
+A smoke that is fully grown and untouched (no holes, not fading, sun not moving) is skipped entirely, so steady smokes cost nothing here. While the sun moves, every smoke is baked again for each quarter of a degree of it: about once a second with a 20-minute day. In a smoke that is changing, a voxel whose neighbours all lie outside the box the smoke occupies at this tick (`CloudState::active`) is cleared instead of lit: no sample that reads it holds smoke, so its lighting is never seen. While a cloud blooms or fades that is most of its grid.
 
 ## 4. Raymarch (GPU compute, reduced resolution)
 

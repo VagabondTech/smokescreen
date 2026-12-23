@@ -15,6 +15,13 @@ cut off at the camera's plane, so it takes only the part of the screen it
 reaches into. Out of view, it takes nothing, and the smokes in view are
 drawn just as they are without it. No results change.
 
+- Smoke that stands for long, such as `Smoke::fog_bank`, is lit afresh as
+  the sun moves. That only happened when the sun moved by more than a
+  quarter of a degree within one frame, so under a slow sun a fog bank kept
+  the light it had when it finished growing. Now it happens for every
+  quarter of a degree: about once a second with a 20-minute day. The shade
+  the level casts is still worked out once, when the smoke pops.
+
 ## 0.2.1 (2026-12-17)
 
 A release of the plugin alone: `smokescreen` hasn't changed and stays at
