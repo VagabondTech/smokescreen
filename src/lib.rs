@@ -338,6 +338,8 @@ impl Plugin for SmokePlugin {
                     apply_impacts,
                     advance_world,
                     retire_smokes,
+                    (spread::set_off::<Fireball>, spread::set_off::<Shockwave>),
+                    (spread::retire_blasts::<Fireball>, spread::retire_blasts::<Shockwave>),
                     prepare_views,
                     warn_of_clouds,
                 )
@@ -365,9 +367,8 @@ impl Plugin for SmokePlugin {
                             .before(AssetEventSystems),
                         light_clouds,
                         build_frame,
-                        spread::spread::<Fireball>,
-                        spread::spread::<Shockwave>,
-                        ApplyDeferred,
+                        spread::find_ways::<Fireball>,
+                        spread::find_ways::<Shockwave>,
                         fire::build_fire_frame,
                         shockwave::build_wave_frame,
                         quality::update_smoke_quality,
@@ -2930,6 +2931,29 @@ mod tests {
         assert!(app.world().resource::<SmokeFrame>().slots.is_empty());
         assert_eq!(app.world().resource::<SmokeUploads>().len(), 0);
         assert!(app.world().resource::<SetupWarnings>().none());
+    }
+
+    /// A server draws no blasts, but code shared with the game may spawn them
+    /// there: they go when they're over all the same.
+    #[test]
+    fn a_server_takes_blasts_away_when_they_are_over() {
+        let mut app = server_app(true);
+        let place = Transform::from_xyz(5.0, 0.1, -3.0);
+        let fire = app.world_mut().spawn((Fireball::grenade(), place)).id();
+        let wave = app.world_mut().spawn((Shockwave::grenade(), place)).id();
+        let planted = app
+            .world_mut()
+            .spawn((Fireball::bomb().with_fuse(Fuse::Waiting), place))
+            .id();
+        // A second, a tick a frame.
+        for tick in 0..128 {
+            app.world_mut().resource_mut::<SmokeClock>().tick = tick;
+            app.update();
+            let there = |entity| app.world().get_entity(entity).is_ok();
+            // The fire is over after 96 ticks, the wave after 20.48.
+            assert_eq!((there(fire), there(wave)), (tick < 96, tick < 21), "tick {tick}");
+            assert!(there(planted), "tick {tick}");
+        }
     }
 
     /// On a server with Bevy's asset and mesh plugins, `SmokeObstacle`

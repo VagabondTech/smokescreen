@@ -22,7 +22,7 @@ use bevy::{
 };
 use smokescreen::{CloudSpec, Level, Units};
 
-use crate::{SharedLevel, SmokeClock, SmokeWorld};
+use crate::{SharedLevel, SmokeClock, SmokeConfig, SmokeWorld};
 
 /// When a [`Fireball`](crate::Fireball) or a [`Shockwave`](crate::Shockwave)
 /// goes off.
@@ -531,22 +531,23 @@ fn work_out(level: &SharedLevel, units: Units, level_voxel: f32, blast: Blast) -
     }
 }
 
-/// How far something that spreads has got: its way, and when it went off.
+/// Where and when something that spreads goes off, and its way.
 #[derive(Component)]
 pub(crate) struct Spread<T> {
-    pub way: Option<Arc<Way>>,
-    working: Option<Task<Way>>,
-    pub since: Option<u64>,
+    /// In world units.
+    origin: Vec3,
     pub seed: u32,
+    /// The tick it goes off on, once that's known.
+    pub since: Option<u64>,
+    working: Option<Task<Way>>,
+    pub way: Option<Arc<Way>>,
     of: PhantomData<fn() -> T>,
 }
 
-/// Works out the way of each new one, off the main thread, sets off those
-/// whose time has come, and takes away those that are over.
-pub(crate) fn spread<T: Spreads>(
+/// Notes where each new one goes off, and when, as soon as its fuse says so.
+pub(crate) fn set_off<T: Spreads>(
     mut commands: Commands,
     mut blasts: Query<(Entity, &T, &GlobalTransform, Option<&mut Spread<T>>)>,
-    world: Res<SmokeWorld>,
     clock: Res<SmokeClock>,
 ) {
     for (entity, blast, place, spread) in &mut blasts {
@@ -555,38 +556,60 @@ pub(crate) fn spread<T: Spreads>(
             Fuse::At(tick) => Some(tick),
             Fuse::Waiting => None,
         };
-        let Some(mut spread) = spread else {
-            let origin = place.translation();
-            let seed = blast.seed().unwrap_or_else(|| CloudSpec::seed_from_origin(origin));
-            let config = world.config();
-            let (units, level_voxel, level) = (config.units, config.tuning.voxel_size, world.level().clone());
-            let blast = Blast {
-                origin,
-                reach: units.length_to_internal(blast.reach()).max(0.01),
-                volume: blast.volume().map(|volume| units.volume_to_internal(volume).max(1e-6)),
-                corner_cost: blast.corner_cost(),
-                manner: T::MANNER,
-            };
-            let working = AsyncComputeTaskPool::get().spawn(async move { work_out(&level, units, level_voxel, blast) });
-            commands.entity(entity).insert(Spread::<T> {
-                way: None,
-                working: Some(working),
-                since,
-                seed,
-                of: PhantomData,
-            });
+        if let Some(mut spread) = spread {
+            if spread.since.is_none() && since.is_some() {
+                spread.since = since;
+            }
             continue;
+        }
+        let origin = place.translation();
+        commands.entity(entity).insert(Spread::<T> {
+            origin,
+            seed: blast.seed().unwrap_or_else(|| CloudSpec::seed_from_origin(origin)),
+            since,
+            working: None,
+            way: None,
+            of: PhantomData,
+        });
+    }
+}
+
+/// Works out the way of each new one, off the main thread. Only for drawing.
+pub(crate) fn find_ways<T: Spreads>(mut blasts: Query<(&T, &mut Spread<T>)>, world: Res<SmokeWorld>) {
+    for (blast, mut spread) in &mut blasts {
+        if spread.way.is_some() {
+            continue;
+        }
+        if let Some(working) = &mut spread.working {
+            if let Some(way) = check_ready(working) {
+                spread.way = Some(Arc::new(way));
+                spread.working = None;
+            }
+            continue;
+        }
+        let config = world.config();
+        let (units, level_voxel, level) = (config.units, config.tuning.voxel_size, world.level().clone());
+        let blast = Blast {
+            origin: spread.origin,
+            reach: units.length_to_internal(blast.reach()).max(0.01),
+            volume: blast.volume().map(|volume| units.volume_to_internal(volume).max(1e-6)),
+            corner_cost: blast.corner_cost(),
+            manner: T::MANNER,
         };
-        if let Some(working) = &mut spread.working
-            && let Some(way) = check_ready(working)
-        {
-            spread.way = Some(Arc::new(way));
-            spread.working = None;
-        }
-        if spread.since.is_none() && since.is_some() {
-            spread.since = since;
-        }
-        let over = |since: u64| clock.tick as f32 - since as f32 > blast.lifetime() * world.config().tick_rate;
+        let working = async move { work_out(&level, units, level_voxel, blast) };
+        spread.working = Some(AsyncComputeTaskPool::get().spawn(working));
+    }
+}
+
+/// Despawns the entities whose blasts are over.
+pub(crate) fn retire_blasts<T: Spreads>(
+    mut commands: Commands,
+    blasts: Query<(Entity, &T, &Spread<T>)>,
+    clock: Res<SmokeClock>,
+    config: Res<SmokeConfig>,
+) {
+    for (entity, blast, spread) in &blasts {
+        let over = |since: u64| clock.tick as f32 - since as f32 >= blast.lifetime() * config.tick_rate;
         if blast.despawns() && spread.since.is_some_and(over) {
             commands.entity(entity).despawn();
         }
@@ -605,7 +628,7 @@ mod tests {
     use smokescreen::{BoxObstacles, FlatGround, ObstacleBox, UpAxis, VoxelObstacles};
 
     use super::*;
-    use crate::{Fireball, Shockwave, fire::FireFrame};
+    use crate::{Fireball, Shockwave, SmokeSystems, fire::FireFrame};
 
     fn boxes(boxes: &[([f32; 3], [f32; 3])]) -> SharedLevel {
         let boxes = boxes
@@ -835,7 +858,9 @@ mod tests {
             })
             .add_systems(
                 PostUpdate,
-                (spread::<Fireball>, ApplyDeferred, crate::fire::build_fire_frame).chain(),
+                (find_ways::<Fireball>, crate::fire::build_fire_frame)
+                    .chain()
+                    .in_set(SmokeSystems::PrepareRender),
             );
         app.finish();
         app.cleanup();
