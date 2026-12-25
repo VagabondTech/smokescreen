@@ -26,6 +26,10 @@
 //!   field. It costs many times what volumetric smoke costs to draw, and more
 //!   again with bullet tunnels.
 //!
+//! Explosions find their way through the level as smoke does: a [`Fireball`]
+//! is a blast's fire, and a [`Shockwave`] the squeezed air ahead of it, which
+//! bends what's seen through it. Both are looks only.
+//!
 //! The work is split so that each piece runs where it is cheapest:
 //!
 //! 1. **Fill (core, CPU, a little every tick).** A Dijkstra fill spreads
@@ -112,11 +116,14 @@
 #![warn(missing_docs)]
 
 mod crystal;
+mod fire;
 mod noise;
 mod obstacles;
 pub mod quality;
 mod render;
 mod setup;
+mod shockwave;
+mod spread;
 
 use std::sync::Arc;
 
@@ -133,8 +140,10 @@ use bevy::{
 };
 
 pub use crystal::CrystalPuff;
+pub use fire::Fireball;
 pub use obstacles::SmokeObstacle;
 pub use quality::{FacetOcclusion, FacetQuality, FacetShadows, SmokeQuality, VolumetricQuality};
+pub use shockwave::Shockwave;
 pub use smokescreen;
 /// How a smoke is shaped: soft volumetric density, merged facets, or
 /// separate crystals.
@@ -150,6 +159,7 @@ pub use smokescreen::{
     HoleSettings, Impact, Level, ObstacleBox, Polyhedron, ShapeMix, Smokes, Tuning, Units, UpAxis, VolumeSteps,
     VoxelBytesError, VoxelObstacles,
 };
+pub use spread::Fuse;
 
 use render::{FrameFacet, FrameLight, FrameSlot, SlotUpload, SmokeFrame, SmokeUploads};
 use setup::{Mistake, SetupWarnings, shown};
@@ -158,11 +168,11 @@ use smokescreen::light::{LightRays, visibility};
 /// What most apps use: `use bevy_smokescreen::prelude::*;`.
 pub mod prelude {
     pub use crate::{
-        BoxObstacles, CrystalPuff, DefaultSmokeStyle, FacetQuality, FacetRule, FacetSettings, FlatGround,
-        NoiseWithinRule, ObstacleBox, Polyhedron, ShapeMix, Smoke, SmokeBullet, SmokeCamera, SmokeClock, SmokeEnded,
-        SmokeExplosion, SmokeLevel, SmokeObstacle, SmokePlugin, SmokePopped, SmokeQuality, SmokeResolution,
-        SmokeSettings, SmokeSource, SmokeStyle, SmokeSun, SmokeSystems, SmokeView, SmokeVision, SmokeWorld, Units,
-        UpAxis, VolumeSteps, VolumetricQuality, VoxelObstacles,
+        BoxObstacles, CrystalPuff, DefaultSmokeStyle, FacetQuality, FacetRule, FacetSettings, Fireball, FlatGround,
+        Fuse, NoiseWithinRule, ObstacleBox, Polyhedron, ShapeMix, Shockwave, Smoke, SmokeBullet, SmokeCamera,
+        SmokeClock, SmokeEnded, SmokeExplosion, SmokeLevel, SmokeObstacle, SmokePlugin, SmokePopped, SmokeQuality,
+        SmokeResolution, SmokeSettings, SmokeSource, SmokeStyle, SmokeSun, SmokeSystems, SmokeView, SmokeVision,
+        SmokeWorld, Units, UpAxis, VolumeSteps, VolumetricQuality, VoxelObstacles,
     };
 }
 
@@ -278,6 +288,8 @@ impl Plugin for SmokePlugin {
             .init_resource::<SmokeLighting>()
             .init_resource::<SmokeEntities>()
             .init_resource::<SmokeFrame>()
+            .init_resource::<fire::FireFrame>()
+            .init_resource::<shockwave::WaveFrame>()
             .init_resource::<SetupWarnings>()
             .init_resource::<crystal::CrystalClouds>()
             .init_resource::<obstacles::ObstacleBuild>()
@@ -302,6 +314,9 @@ impl Plugin for SmokePlugin {
             .register_type::<CrystalPuff>()
             .register_type::<SmokeBullet>()
             .register_type::<SmokeExplosion>()
+            .register_type::<Fireball>()
+            .register_type::<Shockwave>()
+            .register_type::<Fuse>()
             // A clock inserted with the app, for Startup systems.
             .add_systems(PreStartup, prepare_views)
             .add_systems(PreUpdate, (advance_clock, prepare_views).chain())
@@ -350,6 +365,11 @@ impl Plugin for SmokePlugin {
                             .before(AssetEventSystems),
                         light_clouds,
                         build_frame,
+                        spread::spread::<Fireball>,
+                        spread::spread::<Shockwave>,
+                        ApplyDeferred,
+                        fire::build_fire_frame,
+                        shockwave::build_wave_frame,
                         quality::update_smoke_quality,
                     )
                         .chain()
@@ -472,8 +492,9 @@ pub struct SmokeClock {
     /// `tick`. `None` draws `tick`.
     pub draw_tick: Option<u64>,
     /// How far the frame is past the drawn tick, from 0 to 1: your
-    /// interpolation fraction. Only the volumetric noise reads it, so that it
-    /// moves smoothly between ticks; left at 0, it moves once a tick.
+    /// interpolation fraction. Only the volumetric noise, fires and shockwaves
+    /// read it, so that they move smoothly between ticks; left at 0, they move
+    /// once a tick.
     pub draw_fraction: f32,
     /// Count `tick` and `draw_fraction` from `Time<Virtual>` every frame.
     pub auto: bool,

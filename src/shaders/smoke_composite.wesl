@@ -11,7 +11,7 @@
 // are blended by position alone and the depth buffer is left unread. At full
 // resolution a pixel's own texel is all it needs.
 
-import package::shaders::smoke_common::{SmokeView, FLAG_DEBUG_TRANSMITTANCE};
+import package::shaders::smoke_common::{SmokeView, FLAG_AS_SHOWN, FLAG_DEBUG_TRANSMITTANCE};
 
 // How far apart, in every channel, the four texels around a pixel may be for
 // it to skip the depth weights: no weights could then move the pixel by more.
@@ -135,7 +135,8 @@ fn finish(smoke: vec4<f32>) -> vec4<f32> {
     var light = smoke.rgb;
     @if(LDR_TARGET) {
         // LDR cameras tonemap inside the main pass, so approximate that here.
-        light = light / (1.0 + dot(light, vec3<f32>(0.2126, 0.7152, 0.0722)));
+        let shown = light / (1.0 + dot(light, vec3<f32>(0.2126, 0.7152, 0.0722)));
+        light = select(shown, light, (view.facet.w & FLAG_AS_SHOWN) != 0u);
     }
     return vec4<f32>(light, 1.0 - smoke.a);
 }

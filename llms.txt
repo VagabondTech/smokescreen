@@ -11,7 +11,7 @@ This file maps the API of `bevy_smokescreen` and `smokescreen` 0.2 for coding as
 - **Units.** Positions, lengths and volumes are in your world's units: Y-up metres unless you choose others (recipe "Your own units"). The look's few lengths (`SmokeSettings::extinction`, per metre, and `noise_frequency`) are in metres whatever the units.
 - **Rules and looks.** What hides what (the rules) must be the same on every machine in a match: the `Tuning` in the plugin's `Config`, the level, and each smoke's style (`DefaultSmokeStyle` or `Smoke::with_style`), volume, lifetime, grow time, start, fade time, seed, source and pop tick. The look may differ from machine to machine: `SmokeSettings`, a smoke's tint and density, each camera's quality dial.
 - **Ticks.** The simulation runs on ticks (`Config::tick_rate`: 128 a second in the plugin by default), counted from Bevy's virtual time unless you drive `SmokeClock` yourself. Bullets, explosions and pops land on the current tick unless they bring their own (`SmokeBullet::tick`, `SmokeExplosion::tick`, `Smoke::with_pop_tick`, `Smoke::from_spec`; recipe "Multiplayer in Bevy").
-- **GPU.** Volumetric and faceted smoke need compute shaders: native (Vulkan, Metal, DX12) or WebGPU. On WebGL2 the game keeps running with crystal smoke only.
+- **GPU.** Volumetric and faceted smoke, fire and shockwaves need compute shaders: native (Vulkan, Metal, DX12) or WebGPU. On WebGL2 the game keeps running with crystal smoke only.
 - **Setup mistakes** are logged once each, with the fix ("Warnings the plugin logs" below).
 - **Not API.** Items hidden from the docs on docs.rs may change in any release: `CloudState`, `CloudView`, `View::clouds`, `Smokes::internal_tuning`, `Smokes::pin_view` and `pinned_view`, what a `CloudShape` holds, and the core's `grid`, `light` and `math` modules. Don't use them.
 
@@ -225,6 +225,44 @@ fn forward_impacts(
 ```
 
 Holes count in the rule: a tunnel opens a line of sight until it closes. `Tuning::holes` sets their sizes and times (`None` turns them off), and `Tuning::max_holes_per_cloud` (16) how many count per smoke, the newest first. A message with a `tick` (`SmokeBullet { start, end, tick: Some(t) }`) lands on that tick instead of the current one: the shot's own, for a shot heard late or replayed. `radius: Some(r)` sets an explosion's size.
+
+### Explosions: a grenade's blast, and a bomb that ticks
+
+```rust,no_run
+use bevy::prelude::*;
+use bevy_smokescreen::prelude::*;
+
+#[derive(Component)]
+struct Bomb;
+
+/// Fire that fills the level as smoke does, out of doorways and windows, and the shockwave ahead
+/// of it, which bends what's seen through it. Looks only: they block no sight and hurt nobody.
+/// The light a blast throws on the level is yours to add.
+fn grenade_goes_off(mut commands: Commands) {
+    let place = Transform::from_xyz(0.0, 0.1, 6.0);
+    commands.spawn((Fireball::grenade(), place));
+    commands.spawn((Shockwave::grenade(), place));
+}
+
+/// Spawned waiting, their way is worked out in the background, so they go off without a hitch.
+fn bomb_planted(mut commands: Commands) {
+    let place = Transform::from_xyz(4.0, 0.1, 2.0);
+    commands.spawn((Bomb, Fireball::bomb().with_fuse(Fuse::Waiting), place));
+    commands.spawn((Bomb, Shockwave::bomb().with_fuse(Fuse::Waiting), place));
+}
+
+/// `Fuse::At(tick)` instead sets them off on the server's tick, in step with everyone else's.
+fn time_is_up(mut fires: Query<&mut Fireball, With<Bomb>>, mut waves: Query<&mut Shockwave, With<Bomb>>) {
+    for mut fire in &mut fires {
+        fire.fuse = Fuse::Now;
+    }
+    for mut wave in &mut waves {
+        wave.fuse = Fuse::Now;
+    }
+}
+```
+
+`Fireball::fuel()` is a burning car's, which swells and rolls instead of being thrown out. `with_force` is what's between them: 0 burns, 1 explodes. `with_volume` (cubic world units), `with_times` (seconds burning, seconds until its smoke is gone), `with_soot` (its smoke's colour) and `with_seed` shape a fire; `with_reach` (world units, seconds to get there) and `with_strength` a shockwave. The entities despawn when they're over, unless `despawn_when_done` is false.
 
 ### Bot line of sight and muffled sound
 
@@ -742,7 +780,8 @@ fn main() {
 - **Transparent objects behind smoke show through it.** Alpha-blended objects (tracers, muzzle-flash sprites, particles) behind or inside volumetric or faceted smoke draw over it at full strength: Bevy draws them after the smoke, which writes no depth. Opaque and `AlphaMode::Mask` objects are hidden properly, crystal smoke hides everything, and transparent objects in front of a smoke are fine. For effects that must stay hidden, use one of those, or hide them where `blocks_sight(camera, effect)`.
 - **`SmokeVision` sees the smoke as the plugin last prepared it**: when the clock moved in `PreUpdate`, and again after `SmokeSystems::Simulate`. Changes made straight to `SmokeWorld` show from then on, and a clock moved later needs `world.prepare_vision(&clock)`.
 - **A first-person weapon needs its own camera** (recipe above), or smoke draws over it.
-- **Orthographic cameras** draw no volumetric or faceted smoke; crystal smoke works.
+- **Orthographic cameras** draw no volumetric or faceted smoke, no fire and no shockwaves; crystal smoke works.
+- **Transparent objects draw over a `Fireball`**, as they do over smoke. Smokes hide a fire behind or inside them, except through holes (send a `SmokeExplosion` with a blast to clear one). A `Shockwave` bends the finished picture, a smoke in front of it included.
 - **Bevy 0.20 only.** `bevy_smokescreen` 0.1 and 0.2 are both for Bevy 0.20.
 - **At most `Tuning::max_clouds` smokes count at once** (32): past that the oldest stop counting and aren't drawn, a long-lived fog bank first. At most 32 volumetric or faceted smokes are drawn at once; raise `max_clouds` past 32 only for crystal smoke.
 - **The level comes first.** A cloud keeps the shape it filled with: closing a door doesn't re-shape a smoke, and clouds don't drift with wind.
@@ -791,6 +830,9 @@ In `bevy_smokescreen::prelude` unless marked "root".
 - [SmokeObstacle](https://docs.rs/bevy_smokescreen/0.2/bevy_smokescreen/struct.SmokeObstacle.html): marks level meshes the smoke flows around.
 - [SmokeLevel](https://docs.rs/bevy_smokescreen/0.2/bevy_smokescreen/struct.SmokeLevel.html): resource, the level as any `Level`: `SmokeLevel::new(level)`. `SmokeObstacle` builds it, or insert your own.
 - [SmokeBullet](https://docs.rs/bevy_smokescreen/0.2/bevy_smokescreen/struct.SmokeBullet.html) and [SmokeExplosion](https://docs.rs/bevy_smokescreen/0.2/bevy_smokescreen/struct.SmokeExplosion.html): messages, a tunnel along a shot (`start`, `end`) and a cleared sphere (`center`, `radius`), each on the current tick or its own `tick`. Build them with `..default()`.
+- [Fireball](https://docs.rs/bevy_smokescreen/0.2/bevy_smokescreen/struct.Fireball.html): component, a blast's fire and smoke, a look only. Presets `grenade()`, `bomb()`, `fuel()`; builders `with_volume`, `with_times`, `with_force`, `with_soot`, `with_seed`, `with_fuse`.
+- [Shockwave](https://docs.rs/bevy_smokescreen/0.2/bevy_smokescreen/struct.Shockwave.html): component, the shell of squeezed air ahead of a blast, which bends what's seen through it, a look only. Presets `grenade()`, `bomb()`; builders `with_reach`, `with_strength`, `with_fuse`.
+- [Fuse](https://docs.rs/bevy_smokescreen/0.2/bevy_smokescreen/enum.Fuse.html): when either goes off: `Now` (the default), `At(tick)`, `Waiting`.
 - [SmokePopped](https://docs.rs/bevy_smokescreen/0.2/bevy_smokescreen/struct.SmokePopped.html) and [SmokeEnded](https://docs.rs/bevy_smokescreen/0.2/bevy_smokescreen/struct.SmokeEnded.html): entity events for observers, once per smoke, when its cloud pops and when it is gone (before the entity despawns): `entity`, `cloud`, `tick`.
 - [SmokeVision](https://docs.rs/bevy_smokescreen/0.2/bevy_smokescreen/struct.SmokeVision.html): system parameter for gameplay queries at the current tick, read-only: `blocks_sight(a, b)`, `occlusion(a, b)`, `transmittance(a, b)`, `density_at(p)`, `density_of(cloud, p)`, `tick()`, and `view()` and `drawn_view()` for the tick's and the drawn tick's `SmokeView`.
 - [SmokeView](https://docs.rs/bevy_smokescreen/0.2/bevy_smokescreen/struct.SmokeView.html): every smoke at one tick, `Copy + Sync`, the core's `View`: the same questions from any number of threads.

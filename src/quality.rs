@@ -512,6 +512,11 @@ pub const FACET_PASSES: [&str; 5] = [
     "smoke_facet_retrace",
     "smoke_facet_composite",
 ];
+/// GPU timing spans of a blast's per-camera passes: a fire's march and
+/// composite, a shockwave's march and what bends the picture by it. The
+/// budget doesn't count them: a blast is over before the smokes' quality
+/// could settle.
+pub const BLAST_PASSES: [&str; 4] = ["fire_march", "fire_composite", "shock_march", "shock_bend"];
 const PASS_COUNT: usize = VOLUMETRIC_PASSES.len() + FACET_PASSES.len();
 
 fn pass_path(name: &str) -> DiagnosticPath {

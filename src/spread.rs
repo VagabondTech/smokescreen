@@ -1,0 +1,910 @@
+//! What a blast's fire and its shockwave share: the way out from where it
+//! went off, round walls and through doorways, worked out once by a flood fill
+//! of its own ([`flood`]).
+//!
+//! Each voxel keeps how far it is by that way, so it also says *when* what
+//! spreads gets there. From then on everything drawn follows from how long
+//! ago the blast was, so it costs the CPU next to nothing, and plays the same
+//! in a replay, slowed down or from the middle.
+//!
+//! The core's fill steps from voxel to voxel, which is all smoke needs. This
+//! one keeps the last corner the way there turned, and measures straight from
+//! that: a shockwave is round, not a ball with flat sides, and comes out of a
+//! doorway as if it had gone off there, and what a blast throws through one
+//! flies on from there.
+
+use std::{marker::PhantomData, sync::Arc};
+
+use bevy::{
+    ecs::component::Mutable,
+    prelude::*,
+    tasks::{AsyncComputeTaskPool, Task, futures::check_ready},
+};
+use smokescreen::{CloudSpec, Level, Units};
+
+use crate::{SharedLevel, SmokeClock, SmokeWorld};
+
+/// When a [`Fireball`](crate::Fireball) or a [`Shockwave`](crate::Shockwave)
+/// goes off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
+pub enum Fuse {
+    /// As soon as it's spawned.
+    #[default]
+    Now,
+    /// On this tick, which may be past: heard late, it keeps step with
+    /// everyone else's.
+    At(u64),
+    /// Not yet. Its way is worked out meanwhile, through the level as it is
+    /// when it's spawned, so it goes off without a hitch when you change this:
+    /// for a planted bomb, say.
+    Waiting,
+}
+
+/// How a kind of thing spreads.
+#[derive(Clone, Copy)]
+pub(crate) struct Manner {
+    /// The grid its way is worked out in, in voxels, whatever its size:
+    /// something small has small voxels.
+    pub grid: UVec3,
+    /// How much of the grid's width it takes in the open. The rest is room to
+    /// run on along a corridor.
+    pub open_share: f32,
+    /// How much of the grid is below where it starts.
+    pub below: f32,
+    /// Whether the way keeps the corners it turns, for the GPU to know which
+    /// way what's thrown is flying.
+    pub keeps_corners: bool,
+}
+
+/// Something that spreads out from a blast.
+pub(crate) trait Spreads: Component<Mutability = Mutable> {
+    const MANNER: Manner;
+
+    /// How far out it gets in the open, in world units.
+    fn reach(&self) -> f32;
+    /// How much space it fills, in cubic world units. `None` for what goes as
+    /// far as its reach however much that is.
+    fn volume(&self) -> Option<f32>;
+    /// How much further a corner makes it: 0, nothing; 1, twice as far, once
+    /// it's going square to the way it was thrown.
+    fn corner_cost(&self) -> f32;
+    /// Seconds from when it goes off until nothing of it is left.
+    fn lifetime(&self) -> f32;
+    fn seed(&self) -> Option<u32>;
+    fn fuse(&self) -> Fuse;
+    fn despawns(&self) -> bool;
+}
+
+/// The way out from a blast, ready for the GPU. In the internal frame
+/// (metres, Y up).
+pub(crate) struct Way {
+    pub min: Vec3,
+    pub voxel_size: f32,
+    pub dims: UVec3,
+    /// Per voxel, x fastest then y then z, as 16-bit floats: how far it is by
+    /// the way out, as a share of the longest; [`NEVER`] where it never gets.
+    /// Before it, if it [keeps corners](Manner::keeps_corners), three more:
+    /// where the way there last turned, as shares of the grid.
+    pub texels: Vec<u16>,
+    pub keeps_corners: bool,
+    /// A box around all of it.
+    pub bounds: (Vec3, Vec3),
+    pub middle: Vec3,
+    /// How far out it gets in the open, in metres.
+    pub reach: f32,
+    /// How far out it got here.
+    pub longest: f32,
+}
+
+/// What a voxel nothing gets to holds: well over 1, as the GPU's filtering
+/// mixes it with what's beside it through a thin wall.
+pub(crate) const NEVER: f32 = 1.95;
+
+/// A 16-bit float's bits, for what's from 0 to 2.
+fn half(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let exponent = (bits >> 23) as i32 - 127 + 15;
+    if exponent <= 0 {
+        return 0;
+    }
+    ((exponent as u32) << 10 | (bits >> 13) & 0x3ff) as u16
+}
+
+/// One to work out.
+#[derive(Clone, Copy)]
+struct Blast {
+    /// Where it goes off, in world units.
+    origin: Vec3,
+    /// The rest in metres.
+    reach: f32,
+    volume: Option<f32>,
+    corner_cost: f32,
+    manner: Manner,
+}
+
+/// What the flood knows of a voxel, in bits: whether the level has been asked
+/// about it, and it's open; whether it has been reached; or, being wall,
+/// carries on the way of what's beside it.
+const ASKED: u8 = 1;
+const OPEN: u8 = 2;
+const REACHED: u8 = 4;
+const CARRIES_ON: u8 = 8;
+
+/// A flood fill from the blast, the nearest voxels first. In metres.
+struct Flood<'a> {
+    level: &'a SharedLevel,
+    units: Units,
+    /// The level's own voxels, in world units, and in metres.
+    level_voxel: f32,
+    look: f32,
+    min: Vec3,
+    voxel_size: f32,
+    dims: IVec3,
+    /// Where it starts: exactly, and the voxel.
+    origin: Vec3,
+    start: usize,
+    is: Vec<u8>,
+    /// Per voxel, two bits for each axis: whether the level has been asked
+    /// about the way to the next voxel along it, and it's clear.
+    ways_on: Vec<u8>,
+    /// How far each voxel is by the way there.
+    far: Vec<f32>,
+    /// The voxel where the way to each last turned: the first, for all that's
+    /// in plain view of it.
+    turned: Vec<u32>,
+    /// Those it reached, nearest first or nearly, and those of them beside a
+    /// wall.
+    reached: Vec<u32>,
+    by_walls: Vec<u32>,
+}
+
+/// The ways from a voxel to all those around it, and to those it shares a
+/// face with.
+fn steps() -> impl Iterator<Item = IVec3> {
+    (0..27)
+        .map(|i| IVec3::new(i % 3, i / 3 % 3, i / 9) - 1)
+        .filter(|step| *step != IVec3::ZERO)
+}
+
+const FACES: [IVec3; 6] = [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z];
+
+impl<'a> Flood<'a> {
+    fn new(level: &'a SharedLevel, units: Units, level_voxel: f32, blast: Blast) -> Self {
+        let dims = blast.manner.grid.as_ivec3();
+        let voxel_size = 2.0 * blast.reach / (blast.manner.open_share * dims.x as f32);
+        let origin = units.to_internal(blast.origin);
+        let first = (dims.as_vec3() * Vec3::new(0.5, blast.manner.below, 0.5)).as_ivec3();
+        let count = (dims.x * dims.y * dims.z) as usize;
+        let mut flood = Self {
+            level,
+            units,
+            level_voxel,
+            look: units.length_to_internal(level_voxel),
+            min: origin - (first.as_vec3() + 0.5) * voxel_size,
+            voxel_size,
+            dims,
+            origin,
+            start: usize::MAX,
+            is: vec![0; count],
+            ways_on: vec![0; count],
+            far: vec![f32::INFINITY; count],
+            turned: vec![0; count],
+            reached: Vec::new(),
+            by_walls: Vec::new(),
+        };
+        // Lying on the ground, it's in a voxel whose middle may be in the
+        // ground: it starts from the nearest open one it sees.
+        let near = [IVec3::ZERO]
+            .into_iter()
+            .chain(steps())
+            .chain(steps().map(|step| step * 2));
+        let mut nearest = f32::INFINITY;
+        for step in near {
+            let to = flood.center_at(first + step);
+            if origin.distance(to) < nearest && flood.open(first + step) && !flood.hits(origin.lerp(to, 0.5), to) {
+                (nearest, flood.start) = (origin.distance(to), flood.index(first + step));
+            }
+        }
+        flood
+    }
+
+    fn index(&self, at: IVec3) -> usize {
+        ((at.z * self.dims.y + at.y) * self.dims.x + at.x) as usize
+    }
+
+    fn at(&self, i: usize) -> IVec3 {
+        let i = i as i32;
+        IVec3::new(
+            i % self.dims.x,
+            i / self.dims.x % self.dims.y,
+            i / self.dims.x / self.dims.y,
+        )
+    }
+
+    fn holds(&self, at: IVec3) -> bool {
+        at.cmpge(IVec3::ZERO).all() && at.cmplt(self.dims).all()
+    }
+
+    fn center_at(&self, at: IVec3) -> Vec3 {
+        self.min + (at.as_vec3() + 0.5) * self.voxel_size
+    }
+
+    fn center(&self, i: usize) -> Vec3 {
+        self.center_at(self.at(i))
+    }
+
+    /// Where a way that turned at a voxel goes on from.
+    fn corner(&self, i: usize) -> Vec3 {
+        if i == self.start { self.origin } else { self.center(i) }
+    }
+
+    /// Whether a point is in a wall, as smoke would have it: by the level's
+    /// own voxels.
+    fn blocked(&self, point: Vec3) -> bool {
+        self.level
+            .is_blocked(self.units.from_internal(point), 0.5 * self.level_voxel)
+    }
+
+    /// Whether there's a wall between two points. Asked at every one of the
+    /// level's voxels between them, not as a ray: a game may answer those from
+    /// its exact collision, and there are a hundred thousand to ask.
+    fn hits(&self, from: Vec3, to: Vec3) -> bool {
+        let parts = (from.distance(to) / self.look).ceil() as u32;
+        (1..parts).any(|part| self.blocked(from.lerp(to, part as f32 / parts as f32)))
+    }
+
+    /// Whether the middle of a voxel is open.
+    fn open(&mut self, at: IVec3) -> bool {
+        let i = self.index(at);
+        if self.is[i] & ASKED == 0 {
+            let blocked = self.blocked(self.center_at(at));
+            self.is[i] |= if blocked { ASKED } else { ASKED | OPEN };
+        }
+        self.is[i] & OPEN != 0
+    }
+
+    /// Whether the way from a voxel to the next, a face away, is clear.
+    fn on(&mut self, at: IVec3, face: IVec3) -> bool {
+        let axis = if face.x != 0 { 0 } else { 1 + usize::from(face.y == 0) };
+        // Kept by the one of the two that comes first.
+        let first = at.min(at + face);
+        let i = self.index(first);
+        let (asked, clear) = (1 << (2 * axis), 2 << (2 * axis));
+        if self.ways_on[i] & asked == 0 {
+            let next = first + face.abs();
+            let on = self.open(first) && self.open(next) && !self.hits(self.center_at(first), self.center_at(next));
+            self.ways_on[i] |= if on { asked | clear } else { asked };
+        }
+        self.ways_on[i] & clear != 0
+    }
+
+    /// Whether there's a way from a voxel to one of those around it, face by
+    /// face.
+    fn passes(&mut self, at: IVec3, step: IVec3) -> bool {
+        let faces = [step * IVec3::X, step * IVec3::Y, step * IVec3::Z];
+        [[0, 1, 2], [2, 1, 0]].into_iter().any(|order| {
+            let mut at = at;
+            order.into_iter().all(|axis| {
+                let face = faces[axis];
+                let on = face == IVec3::ZERO || self.on(at, face);
+                at += face;
+                on
+            })
+        })
+    }
+
+    /// The voxel before `at` on the straight line from another.
+    fn before(from: IVec3, at: IVec3) -> IVec3 {
+        let back = from - at;
+        let most = back.abs().max_element().max(1);
+        // Rounded to the nearest.
+        at + (2 * back + back.signum() * most) / (2 * most)
+    }
+
+    /// How far it is from a corner straight to a voxel.
+    fn straight(&self, corner: usize, to: usize) -> f32 {
+        self.corner(corner).distance(self.center(to))
+    }
+
+    /// The same, with what going anywhere but away from the blast costs.
+    fn costly(&self, corner: usize, to: usize, cost: f32) -> f32 {
+        let length = self.straight(corner, to);
+        if corner == self.start || cost == 0.0 {
+            return length;
+        }
+        let (from, to) = (self.corner(corner), self.center(to));
+        let away = 0.5 * (from + to) - self.origin;
+        let straight_on = (to - from).dot(away) / (length * away.length()).max(1e-6);
+        length * (1.0 + cost * (1.0 - straight_on))
+    }
+
+    /// The best way to a voxel by any of those around it that are reached:
+    /// how far, and its last corner.
+    fn best_way(&mut self, i: usize, at: IVec3) -> (f32, usize) {
+        let mut best = (f32::INFINITY, 0);
+        for step in steps() {
+            let by = at - step;
+            if !self.holds(by) || self.is[self.index(by)] & REACHED == 0 {
+                continue;
+            }
+            // On from its last corner if it's in line with that, else round it.
+            let (by_index, last) = (self.index(by), self.turned[self.index(by)] as usize);
+            let corner = if Self::before(self.at(last), at) == by {
+                last
+            } else {
+                by_index
+            };
+            let far = self.far[corner] + self.straight(corner, i);
+            if far < best.0 && self.passes(by, step) {
+                best = (far, corner);
+            }
+        }
+        best
+    }
+
+    /// Fills about `most` voxels, or as far out as `longest`, and says how far
+    /// that was.
+    fn run(&mut self, most: usize, longest: f32) -> f32 {
+        if self.start == usize::MAX {
+            return 0.0;
+        }
+        // Voxels by how far they are, a quarter of a voxel to a bucket: any
+        // voxel is over half a voxel further than the one before it.
+        let width = 0.25 * self.voxel_size;
+        let mut buckets = vec![vec![(0.0, self.start as u32)]];
+        // The nearest each has been offered to be so far, and by what corner.
+        let mut offers = vec![(f32::INFINITY, 0u32); self.far.len()];
+        offers[self.start] = (0.0, self.start as u32);
+        self.far[self.start] = 0.0;
+        let (mut got, mut now) = (0.0f32, 0);
+        while now < buckets.len() && self.reached.len() < most {
+            let Some((far, i)) = buckets[now].pop() else {
+                now += 1;
+                continue;
+            };
+            let i = i as usize;
+            let (offered, corner) = (offers[i].0, offers[i].1 as usize);
+            if self.is[i] & REACHED != 0 || far > offered {
+                continue;
+            }
+            let at = self.at(i);
+            // In plain view of that corner, if the voxel before it is.
+            let before = Self::before(self.at(corner), at);
+            let before_index = self.index(before);
+            let plain = i == corner
+                || self.is[before_index] & REACHED != 0
+                    && (before_index == corner || self.turned[before_index] as usize == corner)
+                    && self.passes(before, at - before);
+            let corner = if plain {
+                corner
+            } else {
+                let (best, corner) = self.best_way(i, at);
+                if best > far + width {
+                    // Further than it seemed: its turn comes later.
+                    offers[i] = (best, corner as u32);
+                    let later = ((best / width) as usize).max(now);
+                    if best <= longest {
+                        buckets.resize_with(buckets.len().max(later + 1), Vec::new);
+                        buckets[later].push((best, i as u32));
+                    }
+                    continue;
+                }
+                corner
+            };
+            let (from, to_there) = (self.corner(corner), self.far[corner]);
+            if i != self.start {
+                self.far[i] = to_there + from.distance(self.center_at(at));
+            }
+            self.turned[i] = corner as u32;
+            self.is[i] |= REACHED;
+            self.reached.push(i as u32);
+            got = got.max(self.far[i]);
+            let mut by_wall = false;
+            for face in FACES {
+                let next = at + face;
+                if !self.holds(next) {
+                    continue;
+                }
+                if !self.on(at, face) {
+                    by_wall = true;
+                    continue;
+                }
+                let j = self.index(next);
+                if self.is[j] & REACHED != 0 {
+                    continue;
+                }
+                // No nearer than straight from that corner.
+                let far = to_there + from.distance(self.center_at(next));
+                if far < offers[j].0 && far <= longest {
+                    offers[j] = (far, corner as u32);
+                    let bucket = ((far / width) as usize).max(now);
+                    buckets.resize_with(buckets.len().max(bucket + 1), Vec::new);
+                    buckets[bucket].push((far, j as u32));
+                }
+            }
+            if by_wall {
+                self.by_walls.push(i as u32);
+            }
+        }
+        got
+    }
+
+    /// Makes the ways that turn corners as much longer as that costs. Only
+    /// once they're found: a flood that minded would cut every corner round,
+    /// and there'd be none to fly on from.
+    fn charge(&mut self, cost: f32) {
+        // A corner is reached before what's beyond it.
+        for i in std::mem::take(&mut self.reached) {
+            let (i, corner) = (i as usize, self.turned[i as usize] as usize);
+            if i != corner && corner != self.start {
+                self.far[i] = self.far[corner] + self.costly(corner, i, cost);
+            }
+        }
+    }
+
+    /// Carries the way on into the walls beside it, so the GPU's filtering
+    /// reads right up to a wall instead of thinning out over the last voxel.
+    /// The wall itself is in front of what this adds. A wall with both sides
+    /// reached gets the later one's: the earlier one's would shine through it.
+    fn fill_walls(&mut self, cost: f32) {
+        let mut beside = std::mem::take(&mut self.by_walls);
+        // Face by face, a room's corners are three voxels off.
+        for _ in 0..3 {
+            let mut added = Vec::new();
+            for i in beside {
+                let (at, corner) = (self.at(i as usize), self.turned[i as usize] as usize);
+                for face in FACES {
+                    let next = at + face;
+                    if !self.holds(next) || self.open(next) {
+                        continue;
+                    }
+                    let j = self.index(next);
+                    if self.is[j] & CARRIES_ON != 0 {
+                        continue;
+                    }
+                    let far = self.far[corner] + self.costly(corner, j, cost);
+                    let first = self.far[j] == f32::INFINITY;
+                    if first || far > self.far[j] {
+                        (self.far[j], self.turned[j]) = (far, corner as u32);
+                    }
+                    if first {
+                        added.push(j as u32);
+                    }
+                }
+            }
+            for &j in &added {
+                self.is[j as usize] |= CARRIES_ON;
+            }
+            beside = added;
+        }
+    }
+}
+
+/// Works out the way out from a blast.
+fn work_out(level: &SharedLevel, units: Units, level_voxel: f32, blast: Blast) -> Way {
+    let mut flood = Flood::new(level, units, level_voxel, blast);
+    let voxel_size = flood.voxel_size;
+    let got = match blast.volume {
+        Some(volume) => flood.run((volume / voxel_size.powi(3)).ceil() as usize, f32::INFINITY),
+        None => flood.run(usize::MAX, blast.reach),
+    };
+    let (mut lo, mut hi) = (flood.dims, IVec3::ZERO);
+    for &i in &flood.reached {
+        let at = flood.at(i as usize);
+        (lo, hi) = (lo.min(at), hi.max(at + 1));
+    }
+    // As far as the walls beside it, which may be anywhere in their voxels.
+    let (lo, hi) = ((lo - 1).max(IVec3::ZERO), (hi + 1).min(flood.dims));
+    flood.charge(blast.corner_cost);
+    flood.fill_walls(blast.corner_cost);
+
+    let longest = if blast.volume.is_some() { got } else { blast.reach }.max(voxel_size);
+    let extent = flood.dims.as_vec3() * voxel_size;
+    let keeps_corners = blast.manner.keeps_corners;
+    let texel = |corner: Vec3, far: f32| {
+        let at = ((corner - flood.min) / extent).to_array().map(half);
+        [at[0], at[1], at[2], half((far / longest).min(NEVER))]
+    };
+    let never = texel(flood.origin, f32::INFINITY);
+    let texels = flood.far.iter().zip(&flood.turned).flat_map(|(&far, &corner)| {
+        let texel = match far.is_finite() {
+            // The corner is only worked out if it's kept.
+            true if keeps_corners => texel(flood.corner(corner as usize), far),
+            true => [0, 0, 0, half((far / longest).min(NEVER))],
+            false => never,
+        };
+        texel.into_iter().skip(if keeps_corners { 0 } else { 3 })
+    });
+    Way {
+        min: flood.min,
+        voxel_size,
+        dims: flood.dims.as_uvec3(),
+        texels: texels.collect(),
+        keeps_corners,
+        bounds: (
+            flood.min + lo.min(hi).as_vec3() * voxel_size,
+            flood.min + hi.as_vec3() * voxel_size,
+        ),
+        middle: flood.origin,
+        reach: blast.reach,
+        longest,
+    }
+}
+
+/// How far something that spreads has got: its way, and when it went off.
+#[derive(Component)]
+pub(crate) struct Spread<T> {
+    pub way: Option<Arc<Way>>,
+    working: Option<Task<Way>>,
+    pub since: Option<u64>,
+    pub seed: u32,
+    of: PhantomData<fn() -> T>,
+}
+
+/// Works out the way of each new one, off the main thread, sets off those
+/// whose time has come, and takes away those that are over.
+pub(crate) fn spread<T: Spreads>(
+    mut commands: Commands,
+    mut blasts: Query<(Entity, &T, &GlobalTransform, Option<&mut Spread<T>>)>,
+    world: Res<SmokeWorld>,
+    clock: Res<SmokeClock>,
+) {
+    for (entity, blast, place, spread) in &mut blasts {
+        let since = match blast.fuse() {
+            Fuse::Now => Some(clock.tick),
+            Fuse::At(tick) => Some(tick),
+            Fuse::Waiting => None,
+        };
+        let Some(mut spread) = spread else {
+            let origin = place.translation();
+            let seed = blast.seed().unwrap_or_else(|| CloudSpec::seed_from_origin(origin));
+            let config = world.config();
+            let (units, level_voxel, level) = (config.units, config.tuning.voxel_size, world.level().clone());
+            let blast = Blast {
+                origin,
+                reach: units.length_to_internal(blast.reach()).max(0.01),
+                volume: blast.volume().map(|volume| units.volume_to_internal(volume).max(1e-6)),
+                corner_cost: blast.corner_cost(),
+                manner: T::MANNER,
+            };
+            let working = AsyncComputeTaskPool::get().spawn(async move { work_out(&level, units, level_voxel, blast) });
+            commands.entity(entity).insert(Spread::<T> {
+                way: None,
+                working: Some(working),
+                since,
+                seed,
+                of: PhantomData,
+            });
+            continue;
+        };
+        if let Some(working) = &mut spread.working
+            && let Some(way) = check_ready(working)
+        {
+            spread.way = Some(Arc::new(way));
+            spread.working = None;
+        }
+        if spread.since.is_none() && since.is_some() {
+            spread.since = since;
+        }
+        let over = |since: u64| clock.tick as f32 - since as f32 > blast.lifetime() * world.config().tick_rate;
+        if blast.despawns() && spread.since.is_some_and(over) {
+            commands.entity(entity).despawn();
+        }
+    }
+}
+
+/// Seconds since `since` on the drawn tick; below 0 before, or not set off.
+pub(crate) fn age(since: Option<u64>, clock: &SmokeClock, tick_rate: f32) -> f32 {
+    since.map_or(-1.0, |since| {
+        (clock.drawn() as f64 - since as f64 + f64::from(clock.draw_fraction)) as f32 / tick_rate
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use smokescreen::{BoxObstacles, FlatGround, ObstacleBox, UpAxis, VoxelObstacles};
+
+    use super::*;
+    use crate::{Fireball, Shockwave, fire::FireFrame};
+
+    fn boxes(boxes: &[([f32; 3], [f32; 3])]) -> SharedLevel {
+        let boxes = boxes
+            .iter()
+            .map(|&(min, max)| ObstacleBox {
+                min: min.into(),
+                max: max.into(),
+            })
+            .collect();
+        Arc::new(BoxObstacles::new(boxes))
+    }
+
+    /// The way out from `origin`, in metres.
+    fn way_of<T: Spreads>(blast: &T, level: &SharedLevel, origin: Vec3) -> Way {
+        let blast = Blast {
+            origin,
+            reach: blast.reach(),
+            volume: blast.volume(),
+            corner_cost: blast.corner_cost(),
+            manner: T::MANNER,
+        };
+        work_out(level, Units::METRES_Y_UP, 0.3, blast)
+    }
+
+    /// What a 16-bit float is.
+    fn whole(half: u16) -> f32 {
+        if half == 0 {
+            0.0
+        } else {
+            f32::from_bits((u32::from(half) << 13) + ((127 - 15) << 23))
+        }
+    }
+
+    /// The last corner on the way to the voxel at `p`, if it keeps them, and
+    /// how far that way is in metres; `None` where it never gets.
+    fn found(way: &Way, p: Vec3) -> Option<(Vec3, f32)> {
+        let voxel = ((p - way.min) / way.voxel_size).floor().as_ivec3();
+        let dims = way.dims.as_ivec3();
+        assert!(
+            voxel.cmpge(IVec3::ZERO).all() && voxel.cmplt(dims).all(),
+            "{p} is outside the grid"
+        );
+        let i = ((voxel.z * dims.y + voxel.y) * dims.x + voxel.x) as usize;
+        let each = if way.keeps_corners { 4 } else { 1 };
+        let texel: Vec<f32> = way.texels[i * each..][..each].iter().map(|&half| whole(half)).collect();
+        let far = texel[each - 1];
+        let corner = if way.keeps_corners {
+            Vec3::from_slice(&texel)
+        } else {
+            Vec3::ZERO
+        };
+        let corner = way.min + corner * way.dims.as_vec3() * way.voxel_size;
+        (far <= 1.0).then_some((corner, far * way.longest))
+    }
+
+    /// The middle of the voxel `p` is in.
+    fn middle_of(way: &Way, p: Vec3) -> Vec3 {
+        way.min + (((p - way.min) / way.voxel_size).floor() + 0.5) * way.voxel_size
+    }
+
+    #[test]
+    fn halves_are_halves() {
+        for value in [0.0, 0.001, 0.1, 0.5, 0.74999, 1.0, NEVER, 1.9] {
+            assert!((whole(half(value)) - value).abs() <= value / 1024.0, "{value}");
+        }
+    }
+
+    /// In the open it's a true ball, not one with flat sides, and gets as far
+    /// as it says.
+    #[test]
+    fn in_the_open_it_is_as_far_as_it_is_straight() {
+        fn check<T: Spreads>(blast: &T, reach: f32) {
+            let way = way_of(blast, &boxes(&[]), Vec3::new(3.0, 0.1, -2.0));
+            assert!((way.reach / reach - 1.0).abs() < 0.03, "{}", way.reach);
+            assert!((way.longest / reach - 1.0).abs() < 0.06, "{}", way.longest);
+            for turn in 0..40 {
+                let (across, up) = (turn as f32 * 0.52, (turn % 7) as f32 * 0.2);
+                let towards = Quat::from_rotation_y(across) * Quat::from_rotation_z(up) * Vec3::X;
+                for share in [0.2, 0.5, 0.85] {
+                    let p = way.middle + Vec3::Y * way.voxel_size + towards * share * way.longest;
+                    let (corner, far) = found(&way, p).unwrap_or_else(|| panic!("never {share} {towards}"));
+                    let straight = middle_of(&way, p).distance(way.middle);
+                    assert!(
+                        (far - straight).abs() < 0.003 * way.longest,
+                        "{far} for {straight}, {share} {towards}"
+                    );
+                    if way.keeps_corners {
+                        assert!(corner.distance(way.middle) < 0.1 * way.voxel_size, "{corner}");
+                    }
+                }
+            }
+        }
+        check(&Fireball::grenade(), 2.25);
+        check(&Fireball::bomb(), 8.95);
+        check(&Shockwave::grenade(), Shockwave::grenade().reach);
+        check(&Shockwave::bomb(), Shockwave::bomb().reach);
+    }
+
+    #[test]
+    fn it_is_the_same_in_any_units() {
+        let units = Units::INCHES_Z_UP;
+        let origin = Vec3::new(1.0, 0.1, 2.0);
+        let one = way_of(&Shockwave::grenade(), &boxes(&[]), origin);
+        let blast = Blast {
+            origin: units.from_internal(origin),
+            reach: one.reach,
+            volume: None,
+            corner_cost: 0.0,
+            manner: Shockwave::MANNER,
+        };
+        let ground: SharedLevel = Arc::new(FlatGround::new(0.0, UpAxis::Z));
+        let other = work_out(&ground, units, units.length_from_internal(0.3), blast);
+        assert!((one.voxel_size / other.voxel_size - 1.0).abs() < 1e-3);
+        assert!(one.middle.distance(other.middle) < 1e-3);
+        let apart = one
+            .texels
+            .iter()
+            .zip(&other.texels)
+            .filter(|(a, b)| a.abs_diff(**b) > 1)
+            .count();
+        assert!(apart * 100 < one.texels.len(), "{apart} of {} differ", one.texels.len());
+    }
+
+    /// A room 6 m square and 3 m high round the origin, its walls 0.4 m thick,
+    /// with a doorway 1.4 m wide in the wall towards +X if it's `open`.
+    fn room(open: bool) -> SharedLevel {
+        let mut walls = vec![
+            ([-3.4, 0.0, -3.4], [-3.0, 3.4, 3.4]),
+            ([-3.4, 0.0, -3.4], [3.4, 3.4, -3.0]),
+            ([-3.4, 0.0, 3.0], [3.4, 3.4, 3.4]),
+            ([-3.4, 3.0, -3.4], [3.4, 3.4, 3.4]),
+        ];
+        if open {
+            walls.push(([3.0, 0.0, -3.4], [3.4, 3.4, -0.7]));
+            walls.push(([3.0, 0.0, 0.7], [3.4, 3.4, 3.4]));
+        } else {
+            walls.push(([3.0, 0.0, -3.4], [3.4, 3.4, 3.4]));
+        }
+        // As a game gives it: voxelised.
+        let boxes = boxes(&walls);
+        let voxels = VoxelObstacles::from_level(Vec3::splat(-16.0), Vec3::splat(16.0), 0.2, &boxes);
+        Arc::new(voxels)
+    }
+
+    #[test]
+    fn it_stays_in_a_closed_room() {
+        fn check<T: Spreads>(blast: &T) {
+            let way = way_of(blast, &room(false), Vec3::new(0.0, 0.3, 0.0));
+            assert!(found(&way, Vec3::new(2.0, 1.5, 2.0)).is_some());
+            for outside in [
+                [4.4, 1.0, 0.0],
+                [-4.4, 1.0, 0.0],
+                [0.0, 1.0, 4.4],
+                [0.0, 4.4, 0.0],
+                [3.9, 3.9, 3.9],
+            ] {
+                assert!(found(&way, outside.into()).is_none(), "{outside:?}");
+            }
+        }
+        check(&Fireball::bomb());
+        check(&Shockwave::bomb());
+    }
+
+    /// Through a doorway, and on round the wall from the corner of it.
+    #[test]
+    fn it_comes_out_of_a_doorway_and_flies_on_from_there() {
+        let origin = Vec3::new(0.0, 0.3, 0.0);
+        let free = Fireball::bomb().with_force(0.0);
+        let way = way_of(&free, &room(true), origin);
+        // Straight out it's in plain view.
+        let ahead = Vec3::new(5.0, 1.0, 0.0);
+        let (corner, far) = found(&way, ahead).unwrap();
+        assert!(corner.distance(origin) < 0.1, "{corner}");
+        assert!((far - middle_of(&way, ahead).distance(origin)).abs() < 0.05);
+        // Beside the door it isn't: it turned at the frame.
+        let beside = Vec3::new(4.4, 1.0, 3.0);
+        let (corner, far) = found(&way, beside).unwrap();
+        let frame = Vec3::new(3.4, 1.0, 0.7);
+        assert!(
+            corner.with_y(0.0).distance(frame.with_y(0.0)) < 1.5 * way.voxel_size,
+            "{corner}"
+        );
+        assert!(far > 1.02 * beside.distance(origin), "{far}");
+        // What's thrown harder finds the corner further.
+        let thrown = way_of(&Fireball::bomb(), &room(true), origin);
+        let same = found(&thrown, ahead).unwrap().1;
+        assert!((same - middle_of(&thrown, ahead).distance(origin)).abs() < 0.05);
+        assert!(found(&thrown, beside).is_none_or(|(_, harder)| harder > 1.2 * far));
+        // And a wave gets there as soon as sound would.
+        let wave = way_of(&Shockwave::bomb(), &room(true), origin);
+        let (_, sound) = found(&wave, beside).unwrap();
+        let round = origin.distance(frame) + frame.distance(middle_of(&wave, beside));
+        assert!((sound / round - 1.0).abs() < 0.12, "{sound} for {round}");
+    }
+
+    /// The GPU's filtering reads a voxel into the walls: one with the blast on
+    /// both sides mustn't show what's on this side to that.
+    #[test]
+    fn a_wall_takes_the_later_side() {
+        let origin = Vec3::new(2.0, 0.3, 2.0);
+        let way = way_of(&Shockwave::bomb(), &room(true), origin);
+        // In the wall towards +X, well away from the door.
+        let (_, inside) = found(&way, Vec3::new(2.6, 1.0, 2.0)).unwrap();
+        let (_, outside) = found(&way, Vec3::new(4.2, 1.0, 2.0)).unwrap();
+        assert!(outside > inside + 2.0, "{inside} {outside}");
+        let walls: Vec<f32> = [3.05, 3.2, 3.35]
+            .iter()
+            .filter_map(|&x| found(&way, Vec3::new(x, 1.0, 2.0)))
+            .map(|(_, far)| far)
+            .collect();
+        assert!(
+            walls.iter().any(|far| (far - outside).abs() < 1.5),
+            "{walls:?} {inside} {outside}"
+        );
+    }
+
+    /// An app that draws nothing, with the systems that make ready what would
+    /// be drawn.
+    fn app() -> App {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, TransformPlugin, crate::SmokePlugin::default()))
+            .insert_resource(crate::SmokeLevel::new(FlatGround::default()))
+            .insert_resource(SmokeClock {
+                auto: false,
+                tick: 1000,
+                ..default()
+            })
+            .add_systems(
+                PostUpdate,
+                (spread::<Fireball>, ApplyDeferred, crate::fire::build_fire_frame).chain(),
+            );
+        app.finish();
+        app.cleanup();
+        app
+    }
+
+    /// Runs frames until the fire's way is worked out.
+    fn until_ready(app: &mut App) {
+        for _ in 0..4000 {
+            app.update();
+            if !app.world().resource::<FireFrame>().0.is_empty() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("never ready");
+    }
+
+    fn set_tick(app: &mut App, tick: u64) {
+        app.world_mut().resource_mut::<SmokeClock>().tick = tick;
+        app.update();
+    }
+
+    fn drawn_age(app: &App) -> Option<f32> {
+        app.world().resource::<FireFrame>().0.first().map(|fire| fire.age)
+    }
+
+    #[test]
+    fn a_waiting_one_is_ready_and_unlit_until_its_fuse_changes() {
+        let mut app = app();
+        let fire = app
+            .world_mut()
+            .spawn((Fireball::bomb().with_fuse(Fuse::Waiting), Transform::default()))
+            .id();
+        until_ready(&mut app);
+        assert!(drawn_age(&app).is_some_and(|age| age < 0.0));
+        app.world_mut().get_mut::<Fireball>(fire).unwrap().fuse = Fuse::Now;
+        set_tick(&mut app, 2000);
+        assert_eq!(drawn_age(&app), Some(0.0));
+        // `Now` is when it was lit, not every tick after.
+        set_tick(&mut app, 2064);
+        assert_eq!(drawn_age(&app), Some(0.5));
+        // Over, it goes.
+        set_tick(&mut app, 2000 + 128 * 3);
+        assert_eq!(drawn_age(&app), None);
+        app.update();
+        assert!(app.world().get_entity(fire).is_err());
+    }
+
+    #[test]
+    fn one_heard_late_is_as_old_as_everyone_elses() {
+        let mut app = app();
+        app.world_mut()
+            .spawn((Fireball::grenade().with_fuse(Fuse::At(968)), Transform::default()));
+        until_ready(&mut app);
+        assert_eq!(drawn_age(&app), Some(0.25));
+    }
+
+    /// A replay draws an earlier tick: the fire is as it was then.
+    #[test]
+    fn it_goes_backwards_with_the_drawn_tick() {
+        let mut app = app();
+        app.world_mut()
+            .spawn((Fireball::bomb().with_fuse(Fuse::At(1000)), Transform::default()));
+        until_ready(&mut app);
+        set_tick(&mut app, 1128);
+        assert_eq!(drawn_age(&app), Some(1.0));
+        app.world_mut().resource_mut::<SmokeClock>().draw_tick = Some(1032);
+        app.update();
+        assert_eq!(drawn_age(&app), Some(0.25));
+    }
+}

@@ -135,6 +135,32 @@ Why faceted costs more than volumetric, though its edges are hard: the puffs mel
 - **Holes:** a puff shrinks until its corners clear each open hole's core, so a shot knocks crystals out of the way along its path and they grow back as the hole closes. Picture and rule use the same puff sizes.
 - **Rule:** the exact length of the segment inside the union of the polyhedra (`smokescreen::chords`): a bounding-sphere test, then a slab test per pair of faces. As with the faceted chord rule, each puff's chord is worked out once per line, the first time a bin cell lists the puff, and what it adds to the length counted so far counts at once, so `blocks_sight` stops as soon as the line is blocked. Working out each chord again in every cell that listed its puff took three times as many chords and, at 0.8 m through grown clouds, twice the time. With `sight_threshold = 0` (blocked on any contact), what players see is exactly what blocks.
 
+## Fire and shockwaves
+
+A `Fireball` (`src/fire.rs`) and a `Shockwave` (`src/shockwave.rs`) are looks, so none of this is in the core or in any rule. They share how they find their way (`src/spread.rs`), and from then on each is drawn from its age alone.
+
+- **The way out.** A flood fill runs once per blast on a worker thread, in a grid of its own whatever the blast's size: 48 × 28 × 48 voxels for a fire (0.6 m each for a bomb, 0.16 m for a grenade), 64 × 36 × 64 for a wave, which has further to find a door. Each voxel keeps how far it is by the way there.
+- **Why not the core's fill.** That one steps from voxel to voxel, which is all smoke needs, but calls a ball with flat sides equally far, and has no idea which way anything is flying. This one also keeps, per voxel, the last corner the way there turned (as Theta* does), and measures straight from that. So a wave is round, comes out of a doorway as if it had gone off there, and what a blast throws through one fans out from the frame. Voxels wait in buckets by distance, and each is handed on about once: a bomb's fire takes 3–5 ms and its wave 15–27 ms on one slow, shared cloud core.
+- **Corners.** Going any way but away from the blast costs a fire extra distance, the more the harder it's thrown, so it jets out of a door and only licks round the frame. That's charged after the ways are found: a flood that minded would cut every corner round, and there would be none to fly on from.
+- **Walls.** The level is asked about each of its own voxels between two neighbours, so a wall thinner than a blast's voxel still stops it, and a door about as wide as one lets it through. Solid voxels beside the way carry it on, so the GPU's filtering reads right up to a wall; one with both sides reached takes the later side's, or the earlier would shine through.
+- **Upload.** One 16-bit float texture a blast: four numbers a voxel for a fire, with its corner (516 KB), one for a wave (295 KB).
+
+**Fire** (`fire_march.wesl`):
+
+- **From its age alone.** A point is inside when the fire has had time to reach it. The tiling noise pushes the surface in and out in lumps, and is stretched with the front, so the lumps go out as the fire does.
+- **Thrown or burning.** `Fireball::force` turns the noise's place from where a point is into which way it is from the last corner. At 1 the lumps are streaks, drawn out from the middle and breaking up as they slow; the blast empties its middle; and all of it thins and sinks. At 0 they're round, and roll upwards. Close to a corner, where all directions meet, it eases back to round, or the noise would be finer than the steps.
+- **March.** Per camera and fire, at half resolution or less, from where the ray meets the front: clear air is skipped by the distance to it. Burning, a ray ends within a few steps of the surface. Smoke is the dear part, as rays go a long way through it, so its steps are longer. After a skip a ray lands back on its own jittered grid of steps: straight from the skip, neighbouring rays would line up and show as grain. The jitter moves on the fire's age, not a frame count, so everyone drawing the same tick sees the same grain.
+- **Composite.** The smoke's own, after the smokes, the farthest fire first.
+- **Behind a smoke.** The smokes are on the picture by then, so a ray that found fire goes back over the way there: through each smoke's baked density, up to 24 steps and until it's as thick as the smoke's own march draws opaque, and that much less of the fire shows. So a smoke hides a fire behind it pixel by pixel, one that reaches round its edge shows there, and a blast that cleared itself a hole shows through that. It adds up the cloud the rule counts, without the noise, which would cost two more reads a step and only frays the edge.
+- **Light.** None of its own on the level: the game gives the blast a `PointLight`.
+
+**Shockwaves** (`shock_march.wesl`, `shock_bend.wesl`):
+
+- **The shell** stands where the way out is as long as the wave has got by now: fast at first and slowing as a real one does (its age to the power 0.6). The air in it is squeezed at the crest and a little thin behind.
+- **March**, at a quarter of the resolution: a ray jumps to the shell and steps through it, adding up how it turns towards the denser air. That's nothing to speak of straight through, and most where it grazes the shell, so a wave shows as a ring without being drawn as one. Each step takes the change in squeeze between its ends, so a whole crossing adds up right wherever the steps fall.
+- **Near and far.** A ray crosses the shell twice, so there are two textures, each with how far off that side is. The bend, at full resolution, then settles for each pixel which side is in front of what's drawn there. Deciding that at a quarter of the resolution left teeth along every wall.
+- **Bend.** The picture is read and written back whole, once, after everything in the world and TAA, and before bloom and tone mapping. What's in front of the wave, such as a gun in hand, isn't bent, nor smeared over what's behind it.
+
 ## The performance dial
 
 Every camera has one number, `SmokeCamera::quality`, from 0 (cheapest) to 1 (best) in six steps, applied to whichever of the volumetric and faceted styles is on screen (crystal smoke is ordinary geometry and has no dial):
@@ -284,7 +310,7 @@ On an Apple M4 at 1920×1080 the volumetric style costs 0.05–0.20 ms for a dis
 - volumetric: `smoke_march`, `smoke_composite`;
 - faceted: `smoke_facet_trace` at full resolution, or `smoke_facet_coarse`, `smoke_facet_classify`, `smoke_facet_retrace` and `smoke_facet_composite`.
 
-You can read the same diagnostics in your own game; `bevy_smokescreen::quality::{VOLUMETRIC_PASSES, FACET_PASSES}` list the names.
+You can read the same diagnostics in your own game; `bevy_smokescreen::quality::{VOLUMETRIC_PASSES, FACET_PASSES, BLAST_PASSES}` list the names.
 
 **Memory:** about 24 MB for the atlases and noise with the default 32 slots (lower `Tuning::max_clouds` for less), plus about 10 MB of faceted puff buffers. Per camera, add:
 - volumetric: one RGBA16F buffer at smoke resolution (7 MB at 1080p and ⅔ resolution);

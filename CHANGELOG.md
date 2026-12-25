@@ -5,6 +5,23 @@ versions) are marked **results**.
 
 ## Unreleased
 
+**Fire.** `Fireball` is a blast's fire: it fills the level as smoke does,
+stops at walls, and bursts out of doorways and windows. Its `force` goes from
+burning fuel, which swells and rolls (`Fireball::fuel`), to a high explosive,
+which is thrown out at once in streaks and gone within about a second
+(`Fireball::bomb`, `Fireball::grenade`). A smoke in front of a fire hides it,
+but for the holes in it. On a software rasteriser a bomb's takes about as long
+to draw as a smoke in the same view.
+
+**Shockwaves.** `Shockwave` is the shell of squeezed air ahead of a blast. It
+comes out of doorways as a sound would, and bends what's seen through it. That
+takes a copy of the picture each frame one is in view, and nothing otherwise.
+
+A flood fill of their own finds the way out for both, off the main thread and
+ahead of time if you like (`Fuse::Waiting`, for a bomb that ticks). After that
+they're drawn from their age alone, so they play the same in a replay. They
+are looks: no rule or result changes.
+
 **A smoke beside the player no longer costs a pass over the whole screen.**
 Volumetric and faceted smoke is drawn only over the screen rectangle its
 box covers, but a box that reached behind the camera counted as the whole

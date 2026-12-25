@@ -29,6 +29,7 @@ Smoke that fills rooms, pours through doorways, stops at walls and blocks sight.
 - Clouds that flood rooms, follow corridors, pour through doorways and off ledges, and stop at walls, dense right up to them.
 - Presets: smoke grenades, smoke walls, poison gas, fog banks and steam vents, or your own mix of volume, lifetime, colour and look.
 - Bullets carve tunnels that close again; explosions clear a sphere that refills from the edges.
+- Explosions to go with them: fire that bursts out of doors and windows, and shockwaves that bend what you see through them ([Fire and shockwaves](#fire-and-shockwaves)).
 - Lit by the sun with self-shadowing, darker indoors, lit from inside by muzzle flashes and explosions (any Bevy `PointLight`).
 - **Gameplay sees the same smoke.** `blocks_sight(a, b)` and `occlusion(a, b)` for AI, server-side visibility and audio; `density_of(cloud, p)` for gas damage.
 - **Level setup without collision code:** mark your level's meshes with `SmokeObstacle`.
@@ -163,6 +164,58 @@ fn spawn_smokes(mut commands: Commands) {
 | `Smoke::steam_vent()` | White, thin, spreads slowly over 8 s, clears after 15 s |
 
 All of them take the builders `with_style`, `with_volume`, `with_lifetime`, `with_grow_time`, `with_start` (a fuse before it grows), `with_fade_time`, `with_seed`, `with_source` (`SmokeSource::Point`, `Line` or `Box`), `with_pop_tick`, `with_tint`, `with_density` and `with_despawn_when_done`. Style, volume, the four times, seed, source and pop tick are part of the rules: they change what blocks, so in a multiplayer game every machine must use the same. Tint and density are looks. A source's offset and box are in world axes: turning the entity doesn't turn them.
+
+## Fire and shockwaves
+
+A `Fireball` is a blast's fire and smoke, and a `Shockwave` the thin shell of squeezed air that races out ahead of it, bending whatever is seen through it. Both find their way through the level as smoke does: they stop at walls, burst out of doorways and windows, and fly on from there.
+
+```rust,no_run
+use bevy::prelude::*;
+use bevy_smokescreen::prelude::*;
+
+#[derive(Component)]
+struct Bomb;
+
+/// Planted: where its blast will go is worked out while it ticks.
+fn plant(mut commands: Commands) {
+    let place = Transform::from_xyz(4.0, 0.1, 2.0);
+    commands.spawn((Bomb, Fireball::bomb().with_fuse(Fuse::Waiting), place));
+    commands.spawn((Bomb, Shockwave::bomb().with_fuse(Fuse::Waiting), place));
+}
+
+/// Time's up.
+fn explode(mut fires: Query<&mut Fireball, With<Bomb>>, mut waves: Query<&mut Shockwave, With<Bomb>>) {
+    for mut fire in &mut fires {
+        fire.fuse = Fuse::Now;
+    }
+    for mut wave in &mut waves {
+        wave.fuse = Fuse::Now;
+    }
+}
+
+/// A grenade needs no warning: its fire is ready within a frame or two.
+fn throw(mut commands: Commands) {
+    commands.spawn((Fireball::grenade(), Transform::from_xyz(0.0, 0.1, 6.0)));
+}
+```
+
+| Preset | What it does |
+|---|---|
+| `Fireball::grenade()` | Thrown some 2 m out in the open, over within a second (the default `Fireball`) |
+| `Fireball::bomb()` | Thrown some 8 m out in the open, over soon after a second |
+| `Fireball::fuel()` | Burning fuel: swells some 6 m out, rolls upwards and burns for a second, and its smoke lingers |
+| `Shockwave::grenade()` | 7 m out in the open, in a sixth of a second (the default `Shockwave`) |
+| `Shockwave::bomb()` | 24 m out in the open, in under half a second |
+
+How hard a fire is thrown, `Fireball::force`, makes the difference between an explosion and a burning car. At 1 everything races out at once in streaks right behind the shockwave, leaves the middle empty, brakes, thins and sinks. At 0 it swells in round lumps that roll upwards and burn on.
+
+Fires take the builders `with_volume`, `with_times`, `with_force`, `with_soot` (their smoke's colour), `with_seed` and `with_fuse`; shockwaves `with_reach`, `with_strength` and `with_fuse`. Sizes are in your world's units, and the presets' are for a world in metres. Give a blast a `PointLight` of your own: it lights the level, and any smoke nearby.
+
+A smoke hides a fire behind it, or one that goes off inside it, as far as there's smoke in the way. The blast itself leaves the smokes alone: send a `SmokeExplosion` with it to clear a hole in one, and the fire shows through that.
+
+Both are looks, not rules: they block nobody's sight in `SmokeVision`, and hurt and push nobody. Nothing about them is simulated once their way is found. How they look follows from how many ticks ago they went off, so they play the same for everyone who draws the same tick, and in a replay, slowed down or backwards.
+
+A fire costs no more to draw than a smoke of its size, for about a second instead of 18. A shockwave needs a copy of the picture each frame one is in view, which nothing else here does: an app without them never pays for it.
 
 ## Gameplay
 
@@ -347,6 +400,7 @@ Nothing here changes what blocks, so it can differ from player to player (a grap
 | `basic` | Start here: one smoke grenade in an empty scene, popping again each time it clears |
 | `minimal` | The next step: a grenade, bullets, explosions, a bot's line of sight |
 | `presets` | Every preset and look, in a yard made of `SmokeObstacle` meshes |
+| `blasts` | Explosions: a grenade in the open, a bomb in a house and burning fuel, with their shockwaves |
 | `demo` | A playable test range, also [in your browser](https://vagabondtech.github.io/smokescreen/) with touch controls on a phone ([how it's built](https://github.com/VagabondTech/smokescreen/blob/main/web/README.md)): throw smoke and HE grenades (G, H), shoot, switch looks (F; the browser build leaves out the experimental faceted look), turn the dial (1–6), budget mode (B); GPU timings in the HUD; scripted captures, and the clips in this README |
 | `viewmodel` | A first-person weapon that stays visible inside smoke (a second camera) |
 | `units` | The same scene in Y-up metres and Z-up inches |
@@ -359,7 +413,8 @@ From a clone of the repository, run one with `cargo run --release --example pres
 - A first-person weapon needs its own camera to stay visible inside smoke (see `viewmodel`).
 - Transparent (alpha-blended) objects behind or inside volumetric or faceted smoke draw over it at full strength, so a tracer, a muzzle-flash sprite or particles behind a smoke show through it: Bevy draws them after the smoke, which writes no depth. Opaque and alpha-masked (`AlphaMode::Mask`) objects are hidden as they should be, crystal smoke hides everything behind it, and transparent objects in front of a smoke draw over it as they should. For effects that must stay hidden, use one of those, or hide them where the rule blocks the line from the camera (`SmokeVision::blocks_sight`).
 - Volumetric and faceted smoke are lit by one directional light and up to eight point lights at a time (unshadowed; the brightest of those whose range reaches both a smoke and a camera's view); spot lights don't light them yet. Crystal smoke takes any Bevy light.
-- Orthographic cameras aren't supported: volumetric and faceted smoke aren't drawn through them (the log says so); crystal smoke is.
+- Orthographic cameras aren't supported: volumetric and faceted smoke aren't drawn through them (the log says so), nor are fires and shockwaves; crystal smoke is.
+- A shockwave bends the finished picture, a smoke in front of it included.
 - Clouds don't drift with wind, and doors closing on a smoke don't re-shape it.
 - Smoke fills right up to walls and floors at least a voxel thick (0.3 m by default), wherever they sit on the voxel grid. Against thinner walls it stops at the middle of the first voxel they reach into, so up to about half a voxel can stay clear in front of them, and as much can show past them; picture and rule agree. Level meshes (`SmokeObstacle`) need triangles facing outwards for this, as Bevy's shapes do; against a mesh facing inwards, or a wall made of a single vertical sheet, smoke stops up to half a voxel short. A single sheet facing up (a `Plane3d`, say) counts as ground, solid underneath, so up to a voxel of smoke can show beneath a raised floor made of one: use a box for floors with open air below.
 - Faceted smoke is experimental. It costs 20–40 times what volumetric smoke costs to draw (13 times far away), and bullet tunnels make it about three times dearer again: one faceted smoke with 16 tunnels takes about 83 ms close up at the best step on an Apple M4. At the dial's cheaper steps, tunnel mouths you can see right through come out a few pixels wider than at the best step, so a player there sees slightly more through them than one at the best.

@@ -802,9 +802,14 @@ pub(crate) fn build(app: &mut App, config: SmokeConfig, uploads: SmokeUploads) -
     embedded_asset!(app, "shaders/smoke_facet_retrace.wesl");
     embedded_asset!(app, "shaders/smoke_facet_composite.wesl");
     embedded_asset!(app, "shaders/smoke_depth.wesl");
+    embedded_asset!(app, "shaders/fire_march.wesl");
+    embedded_asset!(app, "shaders/shock_march.wesl");
+    embedded_asset!(app, "shaders/shock_bend.wesl");
 
     app.add_plugins((
         ExtractResourcePlugin::<SmokeFrame>::default(),
+        ExtractResourcePlugin::<crate::fire::FireFrame>::default(),
+        ExtractResourcePlugin::<crate::shockwave::WaveFrame>::default(),
         ExtractComponentPlugin::<SmokeCamera>::default(),
         ExtractComponentPlugin::<SmokeQuality>::default(),
     ));
@@ -822,9 +827,22 @@ pub(crate) fn build(app: &mut App, config: SmokeConfig, uploads: SmokeUploads) -
         .init_resource::<FacetWork>()
         .init_resource::<DepthReadbacks>()
         .init_gpu_resource::<SmokeViewUniforms>()
+        .init_gpu_resource::<fire::FireUniforms>()
+        .init_gpu_resource::<fire::FireWays>()
+        .init_gpu_resource::<shockwave::WaveUniforms>()
+        .init_gpu_resource::<shockwave::WaveWays>()
+        .init_gpu_resource::<shockwave::Benders>()
         .init_gpu_resource::<SpecializedRenderPipelines<OverlaySpecializer>>()
         .init_gpu_resource::<SpecializedComputePipelines<MarchSpecializer>>()
-        .add_systems(RenderStartup, (init_smoke_gpu, init_smoke_pipelines))
+        .add_systems(
+            RenderStartup,
+            (
+                init_smoke_gpu,
+                init_smoke_pipelines,
+                fire::init_fire,
+                shockwave::init_shockwaves,
+            ),
+        )
         .add_systems(ExtractSchedule, extract_uploads)
         .add_systems(
             Render,
@@ -833,7 +851,12 @@ pub(crate) fn build(app: &mut App, config: SmokeConfig, uploads: SmokeUploads) -
                     .in_set(RenderSystems::Prepare)
                     .before(prepare_core_3d_depth_textures)
                     .run_if(resource_exists::<SmokeGpu>),
-                (prepare_smoke, prepare_smoke_views)
+                (
+                    prepare_smoke,
+                    prepare_smoke_views,
+                    fire::prepare_fires,
+                    shockwave::prepare_shockwaves,
+                )
                     .chain()
                     .in_set(RenderSystems::PrepareResources),
                 read_back_depths.in_set(RenderSystems::Cleanup),
@@ -842,13 +865,34 @@ pub(crate) fn build(app: &mut App, config: SmokeConfig, uploads: SmokeUploads) -
         .add_systems(RenderGraph, bake_smoke.before(camera_driver))
         .add_systems(
             Core3d,
-            smoke_pass
+            (smoke_pass, fire::fire_pass)
+                .chain()
                 .after(main_opaque_pass_3d)
                 .after(main_transmissive_pass_3d)
                 .before(main_transparent_pass_3d)
                 .in_set(Core3dSystems::MainPass),
+        )
+        // The world whole, glass and particles too, and TAA done with it: a
+        // wave crosses the screen too fast to be blended with frames before.
+        .add_systems(
+            Core3d,
+            shockwave::shockwave_pass
+                .after(Core3dSystems::EarlyPostProcess)
+                .before(Core3dSystems::PostProcess),
         );
     true
+}
+
+fn fire_shader(asset_server: &AssetServer) -> Handle<Shader> {
+    load_embedded_asset!(asset_server, "shaders/fire_march.wesl")
+}
+
+/// How shockwaves bend the light, and what bends the picture by it.
+fn shock_shaders(asset_server: &AssetServer) -> [Handle<Shader>; 2] {
+    [
+        load_embedded_asset!(asset_server, "shaders/shock_march.wesl"),
+        load_embedded_asset!(asset_server, "shaders/shock_bend.wesl"),
+    ]
 }
 
 pub(crate) fn finish(app: &mut App) {
@@ -2205,6 +2249,10 @@ macro_rules! overlay_pass {
     };
 }
 
+mod blast;
+mod fire;
+mod shockwave;
+
 /// Faceted, then volumetric passes for one camera.
 #[allow(clippy::too_many_arguments)]
 fn smoke_pass(
@@ -2543,7 +2591,7 @@ fn read_back_depths(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{borrow::Cow, time::Duration};
 
     use super::*;
 
@@ -2649,7 +2697,8 @@ mod tests {
                     PipelineDescriptor::ComputePipelineDescriptor(d) => (&d.label, 0),
                     _ => continue,
                 };
-                let Some(label) = label.as_ref().filter(|l| l.starts_with("smoke_")) else {
+                let ours = |l: &&Cow<str>| ["smoke_", "fire_", "shock_"].iter().any(|name| l.starts_with(name));
+                let Some(label) = label.as_ref().filter(ours) else {
                     continue;
                 };
                 match &pipeline.state {
@@ -2711,6 +2760,69 @@ mod tests {
                 }
                 app.world_mut().despawn(smoke);
             }
+        }
+    }
+
+    /// A fire and a shockwave in view are drawn, with pipelines made before
+    /// there were any, and nothing of them is left once they're over.
+    #[test]
+    fn a_blast_in_view_is_marched_until_it_is_over() {
+        for (msaa, hdr) in [(Msaa::Sample4, true), (Msaa::Off, false)] {
+            let (mut app, _) = noop_app(msaa, hdr);
+            let before = smoke_pipelines(&mut app);
+            for ours in ["fire_march_pipeline", "shock_march_pipeline", "shock_bend_pipeline"] {
+                assert!(before.iter().any(|(label, _)| label == ours), "{msaa:?}: no {ours}");
+            }
+            let drawn = |app: &mut App| {
+                let world = app.sub_app_mut(RenderApp).world_mut();
+                let mut views = world.query::<&fire::ViewFires>();
+                views.iter(world).map(fire::ViewFires::count).sum::<usize>()
+            };
+            let waves = |app: &mut App| {
+                let world = app.sub_app_mut(RenderApp).world_mut();
+                let mut views = world.query::<&shockwave::ViewWaves>();
+                views.iter(world).map(shockwave::ViewWaves::count).sum::<usize>()
+            };
+            // One waiting isn't drawn, though its shape is uploaded.
+            let waiting = crate::Fireball::grenade().with_fuse(crate::Fuse::Waiting);
+            let waiting = app
+                .world_mut()
+                .spawn((waiting, Transform::from_xyz(1.0, 0.1, 0.0)))
+                .id();
+            app.world_mut()
+                .spawn((crate::Fireball::bomb(), Transform::from_xyz(0.0, 0.1, 0.0)));
+            // Slowed down, to be there still by the time its way is found.
+            let wave = crate::Shockwave::bomb().with_reach(12.0, 2.0);
+            app.world_mut().spawn((wave, Transform::from_xyz(0.0, 0.1, 0.0)));
+            let (mut fires_seen, mut waves_seen) = (false, false);
+            for _ in 0..30 {
+                app.update();
+                fires_seen |= drawn(&mut app) == 1;
+                waves_seen |= waves(&mut app) == 1;
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(
+                fires_seen && waves_seen,
+                "{msaa:?}: fire {fires_seen}, wave {waves_seen}"
+            );
+            assert_eq!(
+                smoke_pipelines(&mut app).len(),
+                before.len(),
+                "{msaa:?}: some made late"
+            );
+            // What wgpu refuses in one frame comes up in the next.
+            for _ in 0..5 {
+                app.update();
+            }
+            // 2 s, at 50 ms a frame.
+            for _ in 0..45 {
+                app.update();
+            }
+            assert_eq!((drawn(&mut app), waves(&mut app)), (0, 0), "{msaa:?}: not over");
+            app.world_mut().get_mut::<crate::Fireball>(waiting).unwrap().fuse = crate::Fuse::Now;
+            app.update();
+            app.update();
+            assert_eq!(drawn(&mut app), 1, "{msaa:?}: the waiting one never lit");
         }
     }
 
@@ -2845,6 +2957,10 @@ mod tests {
         let march = include_str!("shaders/smoke_march.wesl");
         let line = format!("const RAY_SMOKES: u32 = {OVERLAP8_SMOKES}u;");
         assert!(march.contains(&line), "smoke_march.wesl should say `{line}`");
+        // A smoke hides a fire behind it from as thick as it's drawn opaque.
+        let fire = include_str!("shaders/fire_march.wesl");
+        assert!(march.contains("@else\nconst OPAQUE_BELOW: f32 = 0.05;"));
+        assert!(fire.contains("const SMOKE_OPAQUE: f32 = 0.05;"));
         let depth = include_str!("shaders/smoke_depth.wesl");
         for line in [
             format!("const DEPTH_BINS: u32 = {DEPTH_BINS}u;"),

@@ -175,12 +175,15 @@ cargo run --example presets                 # every preset and look; also basic,
 | `smokescreen/tests/` | `fill`, `queries` (late joiners too), `styles`, `walls`, `determinism`, `serde` (only with the feature) |
 | `src/lib.rs` | Plugin, `Smoke` and presets, `SmokePopped` and `SmokeEnded`, `SmokeVision`, `SmokeClock`, systems |
 | `src/render.rs` | Atlas, uploads, bake, raymarch, faceted passes, composite |
+| `src/fire.rs`, `src/shockwave.rs` | `Fireball` and `Shockwave`, and what a frame's picture needs of each. Looks: nothing of them is in the core or in any rule |
+| `src/spread.rs` | How both find their way out: `Fuse`, and a flood fill of their own on worker threads, which keeps the corners the way turned round |
+| `src/render/` | Drawing them: `blast.rs` is what they share, `fire.rs`, `shockwave.rs` |
 | `src/crystal.rs` | Crystal meshes and the per-frame puff sync |
 | `src/obstacles.rs` | `SmokeObstacle`: voxelises marked meshes into the level |
 | `src/quality.rs` | The dial, the budget controller, and the march's resolution by distance (`march_resolution`, kept in `SmokeQuality`) |
 | `src/setup.rs` | Warnings for setup mistakes: `SetupWarnings` logs each once per app (the plugin tests read it); the checks sit in the systems that already see each mistake, so none costs a frame anything |
 | `src/shaders/` | WGSL (`.wesl`); `smoke_common.wesl` mirrors the `Gpu*` structs and limits in `render.rs` |
-| `examples/` | `basic` (the README's quick start without the bot: keep the two alike), `minimal`, `presets`, `demo` (also scripted captures and the README's clips), `viewmodel`, `units` |
+| `examples/` | `basic` (the README's quick start without the bot: keep the two alike), `minimal`, `presets`, `blasts`, `demo` (also scripted captures and the README's clips), `viewmodel`, `units` |
 | `tools/` | `agreement.py`, `fairness.py`: reports from the demo's captures |
 | `web/` | The page that hosts the browser build of the demo |
 | `docs/design.md` | How it works, measurements; keep it in step with the code |
