@@ -10,9 +10,9 @@ stops at walls, and bursts out of doorways and windows. Its `force` goes from
 burning fuel, which swells and rolls (`Fireball::fuel`), to a high explosive,
 which is thrown out at once in streaks and gone within about a second
 (`Fireball::bomb`, `Fireball::grenade`). A smoke in front of a fire hides it,
-but for the holes in it. On an Apple M4 at 1080p a bomb's takes 1 to 2 ms a
-frame to draw at the best step, about three times what a smoke in the same
-place does, for about a second; a hand grenade's takes 0.2 to 0.3 ms.
+but for the holes in it. On an Apple M4 at 1080p a bomb's takes up to 1 ms a
+frame to draw, or twice that with a smoke in view, for about a second; a hand
+grenade's takes 0.2 to 0.3 ms.
 
 **Shockwaves.** `Shockwave` is the shell of squeezed air ahead of a blast. It
 comes out of doorways as a sound would, and bends what's seen through it. That
@@ -24,7 +24,7 @@ a browser, which has none for Bevy, on the main one) and ahead of time if you
 like (`Fuse::Waiting`, for a bomb that ticks). After that they're drawn from
 their age alone, so they play the same in a replay. They are looks: no rule or
 result changes. What draws them is compiled on a camera's first frame, as the
-smokes' is: that adds about 0.3 s to a game's very first launch on the M4, and
+smokes' is: that adds about 0.4 s to a game's very first launch on the M4, and
 0.01 s to later ones, blasts or no blasts.
 
 The demo shows both: its HE grenades go off with them, and E throws a bomb,

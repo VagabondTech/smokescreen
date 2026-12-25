@@ -225,7 +225,7 @@ A smoke hides a fire behind it, or one that goes off inside it, as far as there'
 
 Both are looks, not rules: they block nobody's sight in `SmokeVision`, and hurt and push nobody. Nothing about them is simulated once their way is found. How they look follows from how many ticks ago they went off, so they play the same for everyone who draws the same tick, and in a replay, slowed down or backwards.
 
-A big fire costs about three times what a smoke in the same place does to draw, but for about a second instead of 18, and `SmokeCamera`'s quality dial brings it down as it does smoke's. A shockwave needs a copy of the picture each frame one is in view, which nothing else here does: an app without them never pays for it. [Performance](#performance) has the figures.
+A big fire costs more to draw than a smoke in the same place, one and a half times as much up close at the best step and up to four times farther off at the cheapest, but for about a second instead of 18. `SmokeCamera`'s quality dial takes only a little off it: up close, where it covers the most, every step marches it at a quarter of the resolution, as it does smoke. A shockwave needs a copy of the picture each frame one is in view, which nothing else here does: an app without them never pays for it. [Performance](#performance) has the figures.
 
 ## Gameplay
 
@@ -353,15 +353,15 @@ Point lights near volumetric smoke cost extra, as every sample within a light's 
 | | 19 m away | 10 m away |
 |---|---|---|
 | The smoke | 0.29 → 0.16 ms | 0.67 → 0.35 ms |
-| `Fireball::bomb` | 1.0 → 0.55 ms | 1.9 → 0.9 ms |
-| `Fireball::fuel` | 0.9 → 0.45 ms | 2.1 → 0.9 ms |
-| `Fireball::grenade` | 0.2 → 0.1 ms | 0.3 → 0.1 ms |
+| `Fireball::bomb` | 0.65 → 0.55 ms | 1.0 → 0.9 ms |
+| `Fireball::fuel` | 0.6 → 0.45 ms | 1.0 → 0.9 ms |
+| `Fireball::grenade` | 0.2 → 0.1 ms | 0.3 → 0.2 ms |
 | `Shockwave::bomb` | 0.9 ms | 0.9 ms |
 | `Shockwave::grenade` | 0.4 ms | 0.8 ms |
 
-Each fire in view adds its own: three bombs at once take 4.9 ms from 10 m away at the best step, and 2.3 ms at the cheapest. Shockwaves share one copy of the picture, and have no dial. `SmokeCamera::budget` counts neither: they come on top of it.
+Each fire in view adds its own: three bombs at once take 2.6 ms from 10 m away at the best step, and 2.4 ms at the cheapest. With a smoke in view too, a fire takes up to twice as long: a grown smoke and a bomb right behind it take 2.5 ms together from 10 m away at the best step, and 2.0 ms at the cheapest. Shockwaves share one copy of the picture, and have no dial. `SmokeCamera::budget` counts neither: they come on top of it.
 
-**Compiling.** The pipelines that draw volumetric and faceted smoke, fire and shockwaves are compiled at start-up and on the first frame of a camera with `SmokeCamera`, whether or not there's any of them yet: about 3.9 s on an Apple M4 the very first time a game runs (0.3 s of that for fire and shockwaves), and 0.1 s from then on. On macOS the game waits for that. On Windows and Linux Bevy does it in the background, and a smoke or a blast isn't drawn until its pipelines are ready. So have that camera active while your game loads. Crystal puffs are ordinary meshes: Bevy compiles for them when the first one comes into view (0.3 s the first time, 0.05 s from then on). To get that over with too, pop a crystal smoke in front of the same camera, behind the loading screen.
+**Compiling.** The pipelines that draw volumetric and faceted smoke, fire and shockwaves are compiled at start-up and on the first frame of a camera with `SmokeCamera`, whether or not there's any of them yet: about 4 s on an Apple M4 the very first time a game runs (0.4 s of that for fire and shockwaves), and 0.1 s from then on. On macOS the game waits for that. On Windows and Linux Bevy does it in the background, and a smoke or a blast isn't drawn until its pipelines are ready. So have that camera active while your game loads. Crystal puffs are ordinary meshes: Bevy compiles for them when the first one comes into view (0.3 s the first time, 0.05 s from then on). To get that over with too, pop a crystal smoke in front of the same camera, behind the loading screen.
 
 ## Tuning
 
