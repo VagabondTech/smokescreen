@@ -167,7 +167,7 @@ All of them take the builders `with_style`, `with_volume`, `with_lifetime`, `wit
 
 ## Fire and shockwaves
 
-A `Fireball` is a blast's fire and smoke, and a `Shockwave` the thin shell of squeezed air that races out ahead of it, bending whatever is seen through it. Both find their way through the level as smoke does: they stop at walls, burst out of doorways and windows, and fly on from there.
+A `Fireball` is a blast's fire and smoke, and a `Shockwave` the thin shell of squeezed air that races out ahead of it, bending whatever is seen through it. Both find their way through the level as smoke does: they stop at walls, burst out of doorways and windows, and fly on from there. They need what smoke needs: the level, and `SmokeCamera` on the camera ([Quick start](#quick-start)).
 
 ```rust,no_run
 use bevy::prelude::*;

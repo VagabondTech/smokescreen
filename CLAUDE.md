@@ -300,6 +300,16 @@ cargo run --example presets                 # every preset and look; also basic,
   worth 4–11 % there). Groups that need more fall back on the 32-slot
   kernel. The kernels share the one-smoke path's text through
   `@if(SINGLE_SMOKE)`: keep it shared, so they draw the same pixels.
+- Blasts are set off and despawned in `SmokeSystems::Simulate`, which runs on
+  servers too: only finding their ways and drawing them needs a renderer.
+  Everything about them goes by the drawn tick (`spread::age`), so an entity
+  goes once its fire and its wave are both over as drawn, not as simulated.
+- However many fires are in view, one pass marches them and one lays them over
+  the scene, and so for shockwaves. Bevy's diagnostics count one span of a
+  name a frame, so with a pass each only one of them would show in the
+  timings (`every_blast_in_view_is_in_the_timings`). Every game compiles their
+  pipelines on a camera's first frame, blasts or no blasts: only make those
+  the camera uses (`a_blast_in_view_is_marched_until_it_is_over` counts them).
 - Crystal puffs are plugin-owned entities (`CrystalPuff`). `sync_crystals`
   runs after transform propagation, so it writes `GlobalTransform` itself.
   It runs before Bevy's `VisibilityPropagate`, `CalculateBounds` and
