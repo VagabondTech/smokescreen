@@ -506,3 +506,156 @@ fn voxelised_level_gives_the_same_clouds_as_its_source() {
     // The test level's walls clip voxels, so this compared padded clouds.
     assert!(padded > 50, "only {padded} padded voxels");
 }
+
+/// The same, with explosions that walls stop
+/// (`HoleSettings::explosion_through_walls` off).
+fn stopped_by_walls(mut config: Config) -> Config {
+    if let Some(holes) = &mut config.tuning.holes {
+        holes.explosion_through_walls = false;
+    }
+    config
+}
+
+/// How much cloud lies on each of a few dozen lines through where the test
+/// level's smokes hang, to the bit.
+fn amounts<L: Level>(smokes: &mut Smokes<L>, units: Units, tick: u64) -> Vec<u32> {
+    let mut rng = common::Rng(0x0bad_cafe_1234_5678);
+    let (lo, hi) = (Vec3::new(-16.0, 0.1, -10.0), Vec3::new(16.0, 4.0, 16.0));
+    let mut point = || units.from_internal(rng.point(lo, hi));
+    let lines: Vec<_> = (0..64).map(|_| (point(), point())).collect();
+    let view = smokes.view(tick);
+    lines.iter().map(|&(a, b)| view.occlusion(a, b).to_bits()).collect()
+}
+
+/// With `explosion_through_walls` off, an explosion clears a smoke it has a
+/// straight line to just as it does without the setting, and leaves one
+/// behind a wall or a roof just as it was. In every look.
+#[test]
+fn explosions_leave_smokes_behind_walls_alone() {
+    let (tick, blast) = (5 * 128, 4 * 128 + 64);
+    for style in [Style::Volumetric, Style::Faceted, Style::Crystal] {
+        let after = |config: Config, explosion: Option<Vec3>| {
+            let mut smokes = Smokes::new(config, common::level());
+            // Inside the room behind the doorway.
+            smokes.pop(CloudSpec::new(Vec3::new(3.0, 0.0, 9.0), 0, 5, style));
+            if let Some(at) = explosion {
+                smokes.explosion(at, Some(8.0), blast);
+            }
+            amounts(&mut smokes, Units::METRES_Y_UP, tick)
+        };
+        let calm = after(config(), None);
+        for (place, at, stopped) in [
+            ("inside the room", Vec3::new(-3.0, 0.1, 10.0), false),
+            ("in front of the doorway", Vec3::new(0.0, 0.1, 3.0), false),
+            ("past the back wall", Vec3::new(3.0, 0.1, 15.6), true),
+            ("on the roof", Vec3::new(3.0, 4.4, 9.0), true),
+            (
+                "against the front wall, off to the side",
+                Vec3::new(4.0, 0.1, 5.75),
+                true,
+            ),
+        ] {
+            let through = after(config(), Some(at));
+            assert!(through != calm, "{style:?}: a blast {place} does nothing");
+            let with_walls = after(stopped_by_walls(config()), Some(at));
+            assert!(
+                with_walls == if stopped { &calm } else { &through }.clone(),
+                "{style:?}: a blast {place}"
+            );
+        }
+    }
+}
+
+/// An explosion that a wall stops takes none of a cloud's
+/// `max_holes_per_cloud`: an older one that did reach it still counts.
+#[test]
+fn stopped_explosions_take_no_holes() {
+    let after = |outside: bool| {
+        let mut config = stopped_by_walls(config());
+        config.tuning.max_holes_per_cloud = 2;
+        let mut smokes = Smokes::new(config, common::level());
+        smokes.pop(CloudSpec::new(Vec3::new(3.0, 0.0, 9.0), 0, 5, Style::Volumetric));
+        smokes.explosion(Vec3::new(1.0, 0.5, 9.0), None, 500);
+        for i in 0..5 * outside as u64 {
+            smokes.explosion(Vec3::new(3.0, 0.1, 15.6), Some(8.0), 510 + i);
+        }
+        assert_eq!(smokes.view(560).clouds().next().map(|c| c.state.holes.len()), Some(1));
+        amounts(&mut smokes, Units::METRES_Y_UP, 560)
+    };
+    assert_eq!(after(true), after(false));
+}
+
+/// Which explosions walls stop is the same for a level and the voxels made
+/// from it, whatever order the world hears of clouds and explosions in, and
+/// for a player who joins late. Some of them are stopped, and some aren't.
+#[test]
+fn walls_stop_the_same_explosions_everywhere() {
+    for units in [Units::METRES_Y_UP, common::z_up_inches()] {
+        let mut through = Config::new(units, 128.0);
+        through.tuning.max_holes_per_cloud = 64;
+        let config = stopped_by_walls(through.clone());
+        let voxel_size = config.tuning.voxel_size;
+        let level = common::level_in(units);
+        let (a, b) = (
+            units.from_internal(Vec3::new(-24.0, -2.0, -24.0)),
+            units.from_internal(Vec3::new(24.0, 9.0, 24.0)),
+        );
+        let voxels = VoxelObstacles::from_level(a.min(b), a.max(b), voxel_size, &level);
+        let specs: Vec<CloudSpec> = (common::pops().iter().enumerate())
+            .map(|(i, &(origin, seed))| {
+                let style = [Style::Volumetric, Style::Faceted, Style::Crystal][i % 3];
+                CloudSpec::new(units.from_internal(origin), 3 * i as u64, seed, style)
+            })
+            .collect();
+        let mut rng = common::Rng(0x00c0_ffee_5eed_0001);
+        let explosions: Vec<(Vec3, f32, u64)> = (0..60)
+            .map(|i| {
+                let at = rng.point(Vec3::new(-16.0, 0.02, -10.0), Vec3::new(16.0, 4.6, 17.0));
+                let radius = units.length_from_internal(rng.range(2.0, 14.0));
+                (units.from_internal(at), radius, 200 + 9 * i)
+            })
+            .collect();
+        // One hears of everything as it happens, on every tick; the other
+        // joins at the end and hears of it all at once, backwards.
+        let mut server = Smokes::new(config.clone(), &level);
+        let mut client = Smokes::new(config, &voxels);
+        let end = 200 + 9 * 60;
+        for tick in 0..=end {
+            for spec in specs.iter().filter(|s| s.pop_tick == tick) {
+                server.pop(*spec);
+            }
+            for &(at, radius, _) in explosions.iter().filter(|e| e.2 == tick) {
+                server.explosion(at, Some(radius), tick);
+            }
+            server.advance(tick);
+            server.view(tick);
+        }
+        for &(at, radius, tick) in explosions.iter().rev() {
+            client.explosion(at, Some(radius), tick);
+        }
+        for spec in specs.iter().rev() {
+            client.pop(*spec);
+        }
+        let holes = |view: View| -> Vec<Vec<HoleShape>> { view.clouds().map(|c| c.state.holes.clone()).collect() };
+        let there = holes(server.view(end));
+        assert!(there == holes(client.view(end)), "{units:?}");
+        assert_eq!(
+            amounts(&mut server, units, end),
+            amounts(&mut client, units, end),
+            "{units:?}"
+        );
+        let mut without = Smokes::new(through, &level);
+        for spec in &specs {
+            without.pop(*spec);
+        }
+        for &(at, radius, tick) in &explosions {
+            without.explosion(at, Some(radius), tick);
+        }
+        let count = |holes: Vec<Vec<HoleShape>>| holes.iter().map(Vec::len).sum::<usize>();
+        let (near, reached) = (count(holes(without.view(end))), count(there));
+        assert!(
+            reached > near / 4 && reached < near * 3 / 4,
+            "{units:?}: {reached} of the {near} explosions near a smoke reach it"
+        );
+    }
+}

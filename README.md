@@ -231,7 +231,7 @@ How hard a fire is thrown, `Fireball::force`, makes the difference between an ex
 
 Fires take the builders `with_volume`, `with_times`, `with_force`, `with_soot` (their smoke's colour), `with_seed` and `with_fuse`; shockwaves `with_reach`, `with_strength` and `with_fuse`. Sizes are in your world's units, and the presets' are for a world in metres. Give a blast a `PointLight` of your own: it lights the level, and any smoke nearby.
 
-A smoke hides a fire behind it, or one that goes off inside it, as far as there's smoke in the way. Neither the fire nor the shockwave moves any smoke: send the `SmokeExplosion` that goes with them. Its clearing opens right behind the wave, lets the fire show, and closes again over five seconds. Walls don't stop it, so a bomb clears the smoke in the next room too.
+A smoke hides a fire behind it, or one that goes off inside it, as far as there's smoke in the way. Neither the fire nor the shockwave moves any smoke: send the `SmokeExplosion` that goes with them. Its clearing opens right behind the wave, lets the fire show, and closes again over five seconds. By default walls don't stop it, so a bomb clears the smoke in the next room too. Turn `explosion_through_walls` off in `Tuning::holes`, as the demo does, and it leaves alone every smoke it has no straight line to; one that hangs on both sides of a wall still clears on both.
 
 That clearing is part of the rules: it opens lines of sight for bots and servers too. The fire and the shockwave are looks: they block nobody's sight in `SmokeVision`, and hurt and push nobody. Nothing about them is simulated once their way is found. How they look follows from how many ticks ago they went off, so they play the same for everyone who draws the same tick, and in a replay, slowed down or backwards.
 
@@ -392,7 +392,7 @@ A smoke with a clearing in it is baked anew every tick until it has closed. Whil
 | `facets`, `crystals` | 0.9 m spacing, 0.72 m puffs, 0.3 m blend (crystal: none) | Puff shape of the faceted and crystal looks |
 | `facet_rule` | `Exact` | `Chords` or `Core` for cheaper faceted checks that never block what the picture leaves clear: `Chords` counts each puff's hard polyhedron, `Core` only its inscribed sphere |
 | `volume_steps` | `Voxel` | `HalfVoxel` samples volumetric clouds every half voxel: a slightly more precise rule, at about 1.5 times the cost of a check |
-| `holes` | bullets: 0.38 m, closed by 1.8 s; blasts: 3.5 m, refilled by 5 s | `None` turns holes off. `SmokeExplosion::grenade` and `::bomb` bring their own radius |
+| `holes` | bullets: 0.38 m, closed by 1.8 s; blasts: 3.5 m, refilled by 5 s | `None` turns holes off. `SmokeExplosion::grenade` and `::bomb` bring their own radius. `explosion_through_walls: false` spares smokes behind walls |
 | `max_holes_per_cloud` | 16 | The newest win; the plugin draws up to 512 at once across all smokes (16 for each of 32) |
 | `max_clouds` | 32 | Past this the oldest stop counting (and aren't drawn); also sizes the GPU atlas |
 | `sight_threshold` | 0.8 m | Cloud a sight line must cross to be blocked; 0 blocks on any contact |

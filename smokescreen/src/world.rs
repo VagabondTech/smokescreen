@@ -11,6 +11,7 @@ use crate::{
     holes::{HOLE_BUFFER, HoleKind, HoleSettings, HoleShape, Impact, holes_near},
     level::Level,
     math::{boxes_overlap, clip_segment, distance_to_segment, hash_u32, safe_recip, slab},
+    reach::reaches,
     timeline::{DensityTable, Timeline},
     units::Units,
     volume::{VolumeField, VolumeSteps},
@@ -459,7 +460,7 @@ impl Cloud {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct HoleEntry {
     tick: u64,
     /// Orders holes of the same tick, independently of arrival order.
@@ -468,6 +469,9 @@ struct HoleEntry {
     /// The impact as it was given, in the caller's units: converting `kind`
     /// back wouldn't always give the same bits.
     given: Impact,
+    /// An explosion that walls stop: the clouds near enough to it, and
+    /// whether it has a straight line to each (see [`Smokes::ask_walls`]).
+    reaches: Vec<(CloudId, bool)>,
 }
 
 fn hole_key(kind: &HoleKind) -> u64 {
@@ -795,8 +799,9 @@ impl<L: Level> Smokes<L> {
         &self.level
     }
 
-    /// Replace the level. Clouds already filled keep their shape; fills in
-    /// progress start over against the new level.
+    /// Replace the level. Clouds already filled keep their shape, and
+    /// explosions what they were found to reach; fills in progress start over
+    /// against the new level.
     pub fn set_level(&mut self, level: L) {
         self.level = level;
         for i in 0..self.clouds.len() {
@@ -908,7 +913,9 @@ impl<L: Level> Smokes<L> {
     }
 
     /// An explosion at `tick`: clears a sphere (default radius from the
-    /// tuning) that refills. Ignored when holes are off.
+    /// tuning) that refills. Walls don't stop it unless
+    /// [`HoleSettings::explosion_through_walls`] is off. Ignored when holes
+    /// are off.
     pub fn explosion(&mut self, center: Vec3, radius: Option<f32>, tick: u64) {
         self.impact(Impact::Explosion { center, radius, tick });
     }
@@ -937,6 +944,7 @@ impl<L: Level> Smokes<L> {
             key: hole_key(&kind),
             kind,
             given: impact,
+            reaches: Vec::new(),
         };
         let at = self
             .holes
@@ -1087,6 +1095,45 @@ impl<L: Level> Smokes<L> {
         self.clouds.iter().find(|c| c.id == id).map(CloudInfo::new)
     }
 
+    /// With [`HoleSettings::explosion_through_walls`] off, find out which of
+    /// the clouds near each explosion open at `tick` it has a straight line
+    /// to. Each is asked once, and the answer kept: neither moves.
+    fn ask_walls(&mut self, tick: u64) {
+        let Some(settings) = self.internal.holes.filter(|h| !h.explosion_through_walls) else {
+            return;
+        };
+        let rate = self.config.tick_rate;
+        for h in self.holes.iter_mut().take_while(|h| h.tick <= tick) {
+            let HoleKind::Explosion { center, radius } = h.kind else {
+                continue;
+            };
+            if h.kind.shape((tick - h.tick) as f32 / rate, &settings).is_none() {
+                continue;
+            }
+            for cloud in &self.clouds {
+                let Some(ready) = cloud.ready() else {
+                    continue;
+                };
+                if h.tick < cloud.spec.pop_tick
+                    || ready.filled.shape.is_empty()
+                    || !boxes_overlap(h.kind.bounds(&settings), ready.bounds)
+                    || h.reaches.iter().any(|&(id, _)| id == cloud.id)
+                {
+                    continue;
+                }
+                let line = reaches(
+                    &self.level,
+                    &self.config.units,
+                    self.config.tuning.voxel_size,
+                    &ready.filled.shape.grid,
+                    center,
+                    radius,
+                );
+                h.reaches.push((cloud.id, line));
+            }
+        }
+    }
+
     /// Compute (or reuse) the state of every cloud at `tick`, finishing any
     /// fill needed for it. Returns the snapshot's index.
     fn prepare(&mut self, tick: u64) -> usize {
@@ -1100,6 +1147,7 @@ impl<L: Level> Smokes<L> {
             return i;
         }
         self.finish_due(tick);
+        self.ask_walls(tick);
         // Pinned snapshots stay out of the turnover, and don't take the
         // cache's room.
         let pinned = |i: usize| self.pins.contains(&Some(i));
@@ -1164,6 +1212,7 @@ impl<L: Level> Smokes<L> {
             if let Some(hs) = &self.internal.holes {
                 collect_holes(
                     &self.holes,
+                    cloud.id,
                     cloud.spec.pop_tick,
                     tick,
                     rate,
@@ -1386,11 +1435,13 @@ fn placeholder_spec() -> FillSpec {
     }
 }
 
-/// The newest `max` open holes from events between the pop and `tick` that
-/// overlap `bounds`, oldest first.
+/// The newest `max` open holes from events between a cloud's pop and `tick`
+/// that overlap `bounds`, oldest first; without the explosions that walls
+/// shield it from.
 #[allow(clippy::too_many_arguments)]
 fn collect_holes(
     holes: &[HoleEntry],
+    cloud: CloudId,
     pop_tick: u64,
     tick: u64,
     rate: f32,
@@ -1408,7 +1459,7 @@ fn collect_holes(
         let Some(mut shape) = h.kind.shape(age, settings) else {
             continue;
         };
-        if !boxes_overlap(h.kind.bounds(settings), bounds) {
+        if !boxes_overlap(h.kind.bounds(settings), bounds) || h.reaches.contains(&(cloud, false)) {
             continue;
         }
         if let HoleKind::Bullet { start, end } = h.kind {
