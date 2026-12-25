@@ -316,8 +316,13 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
         let travelled = way_to(p, now);
         let smooth_in = now.front - travelled.w;
         if (smooth_in < -1.3 * now.lump) {
-            // Where it never gets is no nearer to it than where it gets to last.
-            let gap = min(travelled.w, fire.sky.w) - now.front - 1.1 * now.lump;
+            // The fire is no nearer than as the crow flies from where it was
+            // lit. Closer in than that, a voxel at a time: the way round to a
+            // point behind a wall is long, with the fire right beside it, and
+            // the game may not draw that wall (a roof it hides, say).
+            let furthest = now.front + 1.1 * now.lump;
+            let straight = distance(p + vec3<f32>(0.0, now.sunk, 0.0), fire.middle.xyz);
+            let gap = max(straight - furthest, min(travelled.w - furthest, fire.grid_min.w));
             t = on_grid(t + max(0.5 * dt, 0.8 * gap), base, jitter);
             continue;
         }
