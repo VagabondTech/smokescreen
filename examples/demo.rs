@@ -252,6 +252,7 @@ fn main() {
             Update,
             (
                 fly_camera,
+                lift_haze.after(fly_camera),
                 weapons,
                 fly_grenades,
                 tick_bombs,
@@ -561,12 +562,23 @@ fn sky_dome() -> Mesh {
     mesh.with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
 }
 
-/// What the camera sees the far ground through.
-fn haze() -> DistanceFog {
+/// What a camera this high up sees the far ground through. Above eye height it
+/// starts further out: from up there it would lie over the whole map.
+fn haze(height: f32) -> DistanceFog {
+    let start = 34.0 + (height - 3.0).max(0.0);
     DistanceFog {
         color: HORIZON.into(),
-        falloff: FogFalloff::Linear { start: 34.0, end: 52.0 },
+        falloff: FogFalloff::Linear {
+            start,
+            end: start + 18.0,
+        },
         ..default()
+    }
+}
+
+fn lift_haze(mut cameras: Query<(&Transform, &mut DistanceFog), With<FlyCam>>) {
+    for (transform, mut fog) in &mut cameras {
+        *fog = haze(transform.translation.y);
     }
 }
 
@@ -648,7 +660,7 @@ fn setup_camera_and_hud(mut commands: Commands, target: Res<ShotTarget>) {
         msaa,
         smoke_camera,
         look,
-        haze(),
+        haze(eye.y),
         FlyCam { yaw, pitch },
         // The HUD's camera, window or not.
         IsDefaultUiCamera,
