@@ -122,10 +122,12 @@ cargo run --example presets                 # every preset and look; also basic,
    falls a little differently from step to step:
    `tools/fairness.py --volumetric` fails if more than 1 % of a view's smoke
    pixels let 0.3 more of the scene through than at the best step; the
-   demo's views reach 0.65 %, the far smoke mid-fade at the cheapest step).
+   demo's views reach 0.65 %, the far smoke mid-fade at the cheapest step,
+   and 0.98 % with a grenade's clearing in it, `SMOKE_DEMO_SWEEP_BLAST`).
    Then against the rule: the faceted and crystal pictures never show
    through anything the rule blocks. The volumetric noise does, most while a
-   cloud fades, unless `SmokeSettings::noise_within_rule` is `Capped` (the
+   cloud fades or a blast thins it, unless
+   `SmokeSettings::noise_within_rule` is `Capped` (the
    noise may take at most `sight_threshold` less ln(100) / extinction from
    any ray, the march's `budget`) or `Filled` (the march fills the opacity
    it took back in at the end, from its sum of the rule's cloud); the

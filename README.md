@@ -132,7 +132,7 @@ Pick a default with the `DefaultSmokeStyle` resource, or per smoke with `Smoke::
 | GPU cost² | low: 0.32 ms at mid-range, 0.75 ms filling the screen; one dial per camera | about 0.1 ms: a few thousand triangles per cloud | 20–40× volumetric: 6.6 ms at mid-range, 30 ms filling the screen, about 3× that with bullet tunnels |
 | 250 sight checks through 4 of 32 clouds¹ | 0.03 ms | 0.02 ms (any contact blocks), 0.03 ms (0.8 m rule) | 0.04 ms, with any `FacetRule` |
 | Bullets and explosions | tunnels and cleared spheres | knock crystals out of the way | hexagonal tunnels, cavities |
-| Picture against the rule | the same density, but the noise thins some smoke the rule counts, most while it fades; `SmokeSettings::noise_within_rule` (`Capped` or `Filled`) stops that | exact with `sight_threshold = 0` | never shows through what the rule blocks; thin edges drawn solid |
+| Picture against the rule | the same density, but the noise thins some smoke the rule counts, most while it fades or a blast thins it; `SmokeSettings::noise_within_rule` (`Capped` or `Filled`) stops that | exact with `sight_threshold = 0` | never shows through what the rule blocks; thin edges drawn solid |
 
 ¹ Fully grown clouds, on an Apple M4; the 2-core 2.1 GHz VM this was built on takes about 3× as long. Halfway through a cloud's fade, when many lines are only partly blocked, they cost more: 3× for volumetric smoke, 0.7 ms for the exact faceted rule, which traces more of them then (0.13 ms with `FacetRule::Chords`); see [Performance](#performance). `cargo bench -p smokescreen` measures it on your CPU.
 ² At the best step of the dial, at 1920×1080 on an Apple M4. Close up, the cheapest step costs nearly as much for volumetric smoke, which marches at a quarter of the resolution there at every step, and a quarter of that for faceted smoke. See [Performance](#performance).
@@ -194,9 +194,15 @@ fn plant(mut commands: Commands) {
 }
 
 /// Time's up.
-fn explode(mut fires: Query<&mut Fireball, With<Bomb>>, mut waves: Query<&mut Shockwave, With<Bomb>>) {
-    for mut fire in &mut fires {
+fn explode(
+    mut fires: Query<(&mut Fireball, &Transform), With<Bomb>>,
+    mut waves: Query<&mut Shockwave, With<Bomb>>,
+    mut explosions: MessageWriter<SmokeExplosion>,
+) {
+    for (mut fire, place) in &mut fires {
         fire.fuse = Fuse::Now;
+        // Blows away the smoke around it.
+        explosions.write(SmokeExplosion::bomb(place.translation));
     }
     for mut wave in &mut waves {
         wave.fuse = Fuse::Now;
@@ -204,8 +210,10 @@ fn explode(mut fires: Query<&mut Fireball, With<Bomb>>, mut waves: Query<&mut Sh
 }
 
 /// A grenade needs no warning: its fire is ready within a frame or two.
-fn throw(mut commands: Commands) {
-    commands.spawn((Fireball::grenade(), Transform::from_xyz(0.0, 0.1, 6.0)));
+fn throw(mut commands: Commands, mut explosions: MessageWriter<SmokeExplosion>) {
+    let place = Vec3::new(0.0, 0.1, 6.0);
+    commands.spawn((Fireball::grenade(), Shockwave::grenade(), Transform::from_translation(place)));
+    explosions.write(SmokeExplosion::grenade(place));
 }
 ```
 
@@ -216,14 +224,16 @@ fn throw(mut commands: Commands) {
 | `Fireball::fuel()` | Burning fuel: swells some 6 m out, rolls upwards and burns for a second, and its smoke lingers |
 | `Shockwave::grenade()` | 7 m out in the open, in a sixth of a second (the default `Shockwave`) |
 | `Shockwave::bomb()` | 24 m out in the open, in under half a second |
+| `SmokeExplosion::grenade(center)` | Clears the smoke it goes off in, out to 4.5 m |
+| `SmokeExplosion::bomb(center)` | Clears the smokes around it too, out to 14 m |
 
 How hard a fire is thrown, `Fireball::force`, makes the difference between an explosion and a burning car. At 1 everything races out at once in streaks right behind the shockwave, leaves the middle empty, brakes, thins and sinks. At 0 it swells in round lumps that roll upwards and burn on.
 
 Fires take the builders `with_volume`, `with_times`, `with_force`, `with_soot` (their smoke's colour), `with_seed` and `with_fuse`; shockwaves `with_reach`, `with_strength` and `with_fuse`. Sizes are in your world's units, and the presets' are for a world in metres. Give a blast a `PointLight` of your own: it lights the level, and any smoke nearby.
 
-A smoke hides a fire behind it, or one that goes off inside it, as far as there's smoke in the way. The blast itself leaves the smokes alone: send a `SmokeExplosion` with it to clear a hole in one, and the fire shows through that.
+A smoke hides a fire behind it, or one that goes off inside it, as far as there's smoke in the way. Neither the fire nor the shockwave moves any smoke: send the `SmokeExplosion` that goes with them. Its clearing opens right behind the wave, lets the fire show, and closes again over five seconds. Walls don't stop it, so a bomb clears the smoke in the next room too.
 
-Both are looks, not rules: they block nobody's sight in `SmokeVision`, and hurt and push nobody. Nothing about them is simulated once their way is found. How they look follows from how many ticks ago they went off, so they play the same for everyone who draws the same tick, and in a replay, slowed down or backwards.
+That clearing is part of the rules: it opens lines of sight for bots and servers too. The fire and the shockwave are looks: they block nobody's sight in `SmokeVision`, and hurt and push nobody. Nothing about them is simulated once their way is found. How they look follows from how many ticks ago they went off, so they play the same for everyone who draws the same tick, and in a replay, slowed down or backwards.
 
 A big fire costs more to draw than a smoke in the same place, one and a half times as much up close at the best step and up to four times farther off at the cheapest, but for about a second instead of 18. `SmokeCamera`'s quality dial takes only a little off it: up close, where it covers the most, every step marches it at a quarter of the resolution, as it does smoke. A shockwave needs a copy of the picture each frame one is in view, which nothing else here does: an app without them never pays for it. [Performance](#performance) has the figures.
 
@@ -334,7 +344,7 @@ The fill budget (`Config::fill_budget`, about 0.2 ms a tick on the VM, under 0.1
 | Faceted, `FacetRule::Core` | 0.04 | 0.04 | 0.15 |
 | Faceted, `FacetRule::Chords` | 0.04 | 0.04 | 0.13 |
 
-Halfway through the fade the clouds are thin, so many lines never reach the threshold and are integrated all the way through. The volumetric rule samples a line every voxel; with `Tuning::volume_steps` set to `HalfVoxel` it samples every half voxel, which counts a little more precisely and costs about 1.5 times as much. The exact faceted rule settles most lines from exact chord bounds (the puffs' hard polyhedra lie inside the cloud, and the polyhedra grown by the blend radius contain it) and traces only lines within 2 cm of the threshold, which are commoner in the fade. `FacetRule::Chords` counts only the inner of those bounds, each puff's hard polyhedron, and never traces, so halfway through the fade it costs what the core rule costs. Before the first check of a tick, the clouds' state at that tick (puff positions, holes) is computed once. For these 32 clouds, viewed every tick, that costs 0.0005 ms a tick for volumetric clouds once they are grown, and 0.005 ms while all 32 fade, as each then builds its density table again (about 0.15 µs each); 0.030 ms for crystal clouds, and 0.047 ms for faceted ones. The first state of a tick in a fresh slot of the cache costs about twice as much (0.01 ms for volumetric clouds, whose tables it all builds); the bench prints both.
+Halfway through the fade the clouds are thin, so many lines never reach the threshold and are integrated all the way through. The volumetric rule samples a line every voxel; with `Tuning::volume_steps` set to `HalfVoxel` it samples every half voxel, which counts a little more precisely and costs about 1.5 times as much. The exact faceted rule settles most lines from exact chord bounds (the puffs' hard polyhedra lie inside the cloud, and the polyhedra grown by the blend radius contain it) and traces only lines within 2 cm of the threshold, which are commoner in the fade. `FacetRule::Chords` counts only the inner of those bounds, each puff's hard polyhedron, and never traces, so halfway through the fade it costs what the core rule costs. A line through a blast's clearing is followed to its end too. Half a second after a bomb has blown four smokes open, 250 checks through them take 0.18 ms for volumetric smoke (0.07 before the blast), 2.2 ms for faceted smoke with the exact rule (0.13) and 0.29 ms with `FacetRule::Chords` (0.07), and 0.03 ms for crystal (0.06). Before the first check of a tick, the clouds' state at that tick (puff positions, holes) is computed once. For these 32 clouds, viewed every tick, that costs 0.0005 ms a tick for volumetric clouds once they are grown, and 0.005 ms while all 32 fade, as each then builds its density table again (about 0.15 µs each); 0.030 ms for crystal clouds, and 0.047 ms for faceted ones. The first state of a tick in a fresh slot of the cache costs about twice as much (0.01 ms for volumetric clouds, whose tables it all builds); the bench prints both.
 
 **On the GPU**: what the smoke adds to a 1920×1080 frame with MSAA on an Apple M4 (10-core GPU), at the best and the cheapest step of the quality dial:
 
@@ -361,6 +371,8 @@ Point lights near volumetric smoke cost extra, as every sample within a light's 
 
 Each fire in view adds its own: three bombs at once take 2.6 ms from 10 m away at the best step, and 2.4 ms at the cheapest. With a smoke in view too, a fire takes up to twice as long: a grown smoke and a bomb right behind it take 2.5 ms together from 10 m away at the best step, and 2.0 ms at the cheapest. Shockwaves share one copy of the picture, and have no dial. `SmokeCamera::budget` counts neither: they come on top of it.
 
+A smoke with a clearing in it is baked anew every tick until it has closed. While a blast holds one smoke open, that adds 0.06 ms a frame; four take 0.1 ms, and eight 0.2.
+
 **Compiling.** The pipelines that draw volumetric and faceted smoke, fire and shockwaves are compiled at start-up and on the first frame of a camera with `SmokeCamera`, whether or not there's any of them yet: about 4 s on an Apple M4 the very first time a game runs (0.4 s of that for fire and shockwaves), and 0.1 s from then on. On macOS the game waits for that. On Windows and Linux Bevy does it in the background, and a smoke or a blast isn't drawn until its pipelines are ready. So have that camera active while your game loads. Crystal puffs are ordinary meshes: Bevy compiles for them when the first one comes into view (0.3 s the first time, 0.05 s from then on). To get that over with too, pop a crystal smoke in front of the same camera, behind the loading screen.
 
 ## Tuning
@@ -380,7 +392,7 @@ Each fire in view adds its own: three bombs at once take 2.6 ms from 10 m away a
 | `facets`, `crystals` | 0.9 m spacing, 0.72 m puffs, 0.3 m blend (crystal: none) | Puff shape of the faceted and crystal looks |
 | `facet_rule` | `Exact` | `Chords` or `Core` for cheaper faceted checks that never block what the picture leaves clear: `Chords` counts each puff's hard polyhedron, `Core` only its inscribed sphere |
 | `volume_steps` | `Voxel` | `HalfVoxel` samples volumetric clouds every half voxel: a slightly more precise rule, at about 1.5 times the cost of a check |
-| `holes` | bullets: 0.38 m, closed by 1.8 s; blasts: 3.5 m, refilled by 5 s | `None` turns holes off |
+| `holes` | bullets: 0.38 m, closed by 1.8 s; blasts: 3.5 m, refilled by 5 s | `None` turns holes off. `SmokeExplosion::grenade` and `::bomb` bring their own radius |
 | `max_holes_per_cloud` | 16 | The newest win; the plugin draws up to 512 at once across all smokes (16 for each of 32) |
 | `max_clouds` | 32 | Past this the oldest stop counting (and aren't drawn); also sizes the GPU atlas |
 | `sight_threshold` | 0.8 m | Cloud a sight line must cross to be blocked; 0 blocks on any contact |
@@ -443,6 +455,7 @@ From a clone of the repository, run one with `cargo run --release --example pres
 - Faceted smoke is experimental. It costs 20–40 times what volumetric smoke costs to draw (13 times far away), and bullet tunnels make it about three times dearer again: one faceted smoke with 16 tunnels takes about 83 ms close up at the best step on an Apple M4. At the dial's cheaper steps, tunnel mouths you can see right through come out a few pixels wider than at the best step, so a player there sees slightly more through them than one at the best.
 - Crystal and faceted smoke can still stop up to about a voxel short of walls (see [ROADMAP.md](https://github.com/VagabondTech/smokescreen/blob/main/ROADMAP.md)).
 - With the default 0.8 m rule, crystal and faceted pictures draw thin edges solid where the rule sees through.
+- A blast's clearing in volumetric smoke looks emptier than the rule has it: the smoke is thin all round it, and the noise takes most of that. All players see the same, but a bot still counts as blocked on many lines a player sees through: 0.3 s after `SmokeExplosion::grenade` goes off in the middle of a smoke, that's a third of the smoke on screen. If bots, abilities or a server go by the rule, set `SmokeSettings::noise_within_rule`, which keeps the picture opaque there.
 - Tested on an Apple M4 (Metal) and a software rasteriser, and used in a game on an AMD RX 6700 XT (Windows 10); NVIDIA and Intel GPUs haven't been tried yet. The browser demo runs in Chrome on the M4 and in Safari 26 on an iPhone 15 Pro, touch controls included; Firefox, Edge and Android haven't been tried yet.
 - Safari 26 can't compile Bevy 0.20's `StandardMaterial` shader for meshes with UVs: it keeps textures in `let`s, which needs WGSL's `texture_and_sampler_let`, and the screen stays black. That's Bevy's shader, not the smoke's; crystal puffs have no UVs, and neither do the demo's meshes. Textured meshes need a fix in Bevy.
 
