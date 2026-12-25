@@ -175,14 +175,13 @@ impl<'a> Flood<'a> {
         let dims = blast.manner.grid.as_ivec3();
         let voxel_size = 2.0 * blast.reach / (blast.manner.open_share * dims.x as f32);
         let origin = units.to_internal(blast.origin);
-        let first = (dims.as_vec3() * Vec3::new(0.5, blast.manner.below, 0.5)).as_ivec3();
         let count = (dims.x * dims.y * dims.z) as usize;
         let mut flood = Self {
             level,
             units,
             level_voxel,
             look: units.length_to_internal(level_voxel),
-            min: origin - (first.as_vec3() + 0.5) * voxel_size,
+            min: Vec3::ZERO,
             voxel_size,
             dims,
             origin,
@@ -194,20 +193,45 @@ impl<'a> Flood<'a> {
             reached: Vec::new(),
             by_walls: Vec::new(),
         };
-        // Lying on the ground, it's in a voxel whose middle may be in the
-        // ground: it starts from the nearest open one it sees.
-        let near = [IVec3::ZERO]
-            .into_iter()
-            .chain(steps())
-            .chain(steps().map(|step| step * 2));
-        let mut nearest = f32::INFINITY;
-        for step in near {
-            let to = flood.center_at(first + step);
-            if origin.distance(to) < nearest && flood.open(first + step) && !flood.hits(origin.lerp(to, 0.5), to) {
-                (nearest, flood.start) = (origin.distance(to), flood.index(first + step));
-            }
+        // The middle of the voxel it starts in is a spot that's open, and on
+        // its own side of whatever it lies on.
+        let first = (dims.as_vec3() * Vec3::new(0.5, blast.manner.below, 0.5)).as_ivec3();
+        let spot = flood.open_spot();
+        flood.min = spot.unwrap_or(origin) - (first.as_vec3() + 0.5) * voxel_size;
+        if spot.is_some() {
+            flood.start = flood.index(first);
+            flood.is[flood.start] = ASKED | OPEN;
         }
         flood
+    }
+
+    /// Where it can spread from: where it goes off, or if a floor or a wall
+    /// reaches into the level's voxel there, an open one near it. The one with
+    /// the least wall on the way there, so it stays on its own side of what it
+    /// lies on; of those the nearest, and rather above it than below. By the
+    /// level's voxels and not its own, which may be as big as a wall is thick:
+    /// the next one could be in the room below.
+    fn open_spot(&self) -> Option<Vec3> {
+        if !self.blocked(self.origin) {
+            return Some(self.origin);
+        }
+        // It may be deep in the ground, too.
+        steps()
+            .chain([IVec3::Y * 2, IVec3::Y * 3])
+            .map(|step| (step, self.origin + step.as_vec3() * self.look))
+            .filter(|(_, spot)| !self.blocked(*spot))
+            .min_by_key(|(step, spot)| (self.wall_to(*spot), step.length_squared(), -step.y))
+            .map(|(_, spot)| spot)
+    }
+
+    /// How much wall there is on the way from where it goes off to a point, in
+    /// twelfths of the level's voxels: as exactly as the level can say.
+    fn wall_to(&self, to: Vec3) -> usize {
+        let parts = (12.0 * self.origin.distance(to) / self.look).ceil() as u32;
+        (0..parts)
+            .map(|part| self.origin.lerp(to, part as f32 / parts as f32))
+            .filter(|point| self.level.is_inside(self.units.from_internal(*point)))
+            .count()
     }
 
     fn index(&self, at: IVec3) -> usize {
@@ -1076,6 +1100,55 @@ mod tests {
                 found(&way, outside.into()).is_none(),
                 "it went through a wall to {outside:?}"
             );
+        }
+    }
+
+    /// On a floor, under one or against a wall, with the next room as near as
+    /// this one's middle, it goes off in this one.
+    #[test]
+    fn it_goes_off_on_its_own_side() {
+        fn check<T: Spreads>(blast: &T, level: &SharedLevel, origin: Vec3, sides: [Vec3; 2]) {
+            let way = way_of(blast, level, origin);
+            assert!(found(&way, sides[0]).is_some(), "nothing on its own side of {origin}");
+            assert!(
+                found(&way, sides[1]).is_none(),
+                "it came out on the other side of {origin}"
+            );
+        }
+        let voxels = |level: &SharedLevel| -> SharedLevel {
+            let (min, max) = (Vec3::new(-18.0, -3.0, -18.0), Vec3::new(18.0, 12.0, 18.0));
+            Arc::new(VoxelObstacles::from_level(min, max, 0.3, level))
+        };
+        // How thick the floor and the wall are, and three ways for them to lie
+        // on the level's voxels.
+        for (thick, tenths) in [(0.1, 0), (0.1, 1), (0.1, 2), (0.3, 0), (0.3, 1), (0.3, 2)] {
+            let shift = tenths as f32 * 0.1;
+            let floor = boxes(&[([-15.0, 3.0 + shift, -15.0], [15.0, 3.0 + shift + thick, 15.0])]);
+            let wall = boxes(&[
+                ([-15.0, -1.0, -15.0], [15.0, 0.0, 15.0]),
+                ([shift, 0.0, -15.0], [shift + thick, 8.0, 15.0]),
+            ]);
+            // On its surface, just off it and further off.
+            for off in [0.0, 0.02, 0.1] {
+                let (above, below) = (Vec3::new(0.4, 4.8 + shift, 0.7), Vec3::new(0.4, 1.4 + shift, 0.7));
+                let (left, right) = (Vec3::new(shift - 1.5, 1.2, 0.7), Vec3::new(shift + 1.8, 1.2, 0.7));
+                let lying = [
+                    (&floor, above.with_y(3.0 + shift + thick + off), [above, below]),
+                    (&floor, below.with_y(3.0 + shift - off), [below, above]),
+                    (&wall, Vec3::new(shift - off, 0.05, 0.7), [left, right]),
+                    (&wall, Vec3::new(shift + thick + off, 0.05, 0.7), [right, left]),
+                ];
+                for (level, origin, sides) in lying {
+                    check(&Fireball::bomb(), level, origin, sides);
+                    check(&Fireball::fuel(), level, origin, sides);
+                    check(&Shockwave::bomb().with_reach(10.0, 0.4), level, origin, sides);
+                    // What's thinner than a voxel is all in one, which can't
+                    // say which side of it is which.
+                    if thick > 0.2 {
+                        check(&Fireball::bomb(), &voxels(level), origin, sides);
+                    }
+                }
+            }
         }
     }
 }
