@@ -22,7 +22,7 @@ use bevy::{
 };
 use smokescreen::{CloudSpec, Level, Units};
 
-use crate::{SharedLevel, SmokeClock, SmokeConfig, SmokeWorld};
+use crate::{SharedLevel, SmokeClock, SmokeConfig, SmokeLevel, SmokeWorld, obstacles::ObstacleBuild};
 
 /// When a [`Fireball`](crate::Fireball) or a [`Shockwave`](crate::Shockwave)
 /// goes off.
@@ -545,11 +545,18 @@ pub(crate) struct Spread<T> {
 }
 
 /// Notes where each new one goes off, and when, as soon as its fuse says so.
+/// Like a smoke, one waits for the first level to be built from marked
+/// meshes: it would go through walls that are about to be there.
 pub(crate) fn set_off<T: Spreads>(
     mut commands: Commands,
     mut blasts: Query<(Entity, &T, &GlobalTransform, Option<&mut Spread<T>>)>,
     clock: Res<SmokeClock>,
+    level: Option<Res<SmokeLevel>>,
+    obstacles: Res<ObstacleBuild>,
 ) {
+    if level.is_none() && obstacles.pending() {
+        return;
+    }
     for (entity, blast, place, spread) in &mut blasts {
         let since = match blast.fuse() {
             Fuse::Now => Some(clock.tick),
@@ -625,10 +632,11 @@ pub(crate) fn age(since: Option<u64>, clock: &SmokeClock, tick_rate: f32) -> f32
 
 #[cfg(test)]
 mod tests {
+    use bevy::{asset::AssetPlugin, mesh::MeshPlugin};
     use smokescreen::{BoxObstacles, FlatGround, ObstacleBox, UpAxis, VoxelObstacles};
 
     use super::*;
-    use crate::{Fireball, Shockwave, SmokeSystems, fire::FireFrame};
+    use crate::{Fireball, Shockwave, SmokeObstacle, SmokeSystems, fire::FireFrame};
 
     fn boxes(boxes: &[([f32; 3], [f32; 3])]) -> SharedLevel {
         let boxes = boxes
@@ -754,7 +762,7 @@ mod tests {
 
     /// A room 6 m square and 3 m high round the origin, its walls 0.4 m thick,
     /// with a doorway 1.4 m wide in the wall towards +X if it's `open`.
-    fn room(open: bool) -> SharedLevel {
+    fn walls(open: bool) -> Vec<([f32; 3], [f32; 3])> {
         let mut walls = vec![
             ([-3.4, 0.0, -3.4], [-3.0, 3.4, 3.4]),
             ([-3.4, 0.0, -3.4], [3.4, 3.4, -3.0]),
@@ -767,8 +775,12 @@ mod tests {
         } else {
             walls.push(([3.0, 0.0, -3.4], [3.4, 3.4, 3.4]));
         }
-        // As a game gives it: voxelised.
-        let boxes = boxes(&walls);
+        walls
+    }
+
+    /// That room as a game gives it: voxelised.
+    fn room(open: bool) -> SharedLevel {
+        let boxes = boxes(&walls(open));
         let voxels = VoxelObstacles::from_level(Vec3::splat(-16.0), Vec3::splat(16.0), 0.2, &boxes);
         Arc::new(voxels)
     }
@@ -850,18 +862,23 @@ mod tests {
     fn app() -> App {
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, TransformPlugin, crate::SmokePlugin::default()))
-            .insert_resource(crate::SmokeLevel::new(FlatGround::default()))
-            .insert_resource(SmokeClock {
-                auto: false,
-                tick: 1000,
-                ..default()
-            })
-            .add_systems(
-                PostUpdate,
-                (find_ways::<Fireball>, crate::fire::build_fire_frame)
-                    .chain()
-                    .in_set(SmokeSystems::PrepareRender),
-            );
+            .insert_resource(crate::SmokeLevel::new(FlatGround::default()));
+        makes_ready(app)
+    }
+
+    /// `app`, on tick 1000, with those systems added.
+    fn makes_ready(mut app: App) -> App {
+        app.insert_resource(SmokeClock {
+            auto: false,
+            tick: 1000,
+            ..default()
+        })
+        .add_systems(
+            PostUpdate,
+            (find_ways::<Fireball>, crate::fire::build_fire_frame)
+                .chain()
+                .in_set(SmokeSystems::PrepareRender),
+        );
         app.finish();
         app.cleanup();
         app
@@ -931,5 +948,44 @@ mod tests {
         app.world_mut().resource_mut::<SmokeClock>().draw_tick = Some(1032);
         app.update();
         assert_eq!(drawn_age(&app), Some(0.25));
+    }
+
+    /// Set off, or planted, while the level is still being made of its marked
+    /// meshes, it waits for the walls.
+    #[test]
+    fn it_waits_for_the_first_level() {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            TransformPlugin,
+            AssetPlugin::default(),
+            MeshPlugin,
+            crate::SmokePlugin::default(),
+        ));
+        let mut app = makes_ready(app);
+        let cube = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .add(Cuboid::from_length(1.0));
+        let floor = ([-20.0, -0.5, -20.0], [20.0, 0.0, 20.0]);
+        for (min, max) in walls(false).into_iter().chain([floor]) {
+            let (min, max) = (Vec3::from(min), Vec3::from(max));
+            app.world_mut().spawn((
+                Mesh3d(cube.clone()),
+                Transform::from_translation((min + max) * 0.5).with_scale(max - min),
+                SmokeObstacle,
+            ));
+        }
+        let bomb = Fireball::bomb().with_fuse(Fuse::Waiting);
+        app.world_mut().spawn((bomb, Transform::from_xyz(0.0, 0.3, 0.0)));
+        until_ready(&mut app);
+        let way = app.world().resource::<FireFrame>().0[0].way.clone();
+        assert!(found(&way, Vec3::new(2.0, 1.5, 2.0)).is_some());
+        for outside in [[4.4, 1.0, 0.0], [0.0, 1.0, 4.4], [0.0, 4.4, 0.0]] {
+            assert!(
+                found(&way, outside.into()).is_none(),
+                "it went through a wall to {outside:?}"
+            );
+        }
     }
 }
