@@ -27,6 +27,11 @@ result changes. What draws them is compiled on a camera's first frame, as the
 smokes' is: that adds about 0.3 s to a game's very first launch on the M4, and
 0.01 s to later ones, blasts or no blasts.
 
+The demo shows both: its HE grenades go off with them, and E throws a bomb,
+which ticks for two seconds where it lands. Try one in the building. The
+README has clips of a bomb in there, a grenade, a bomb outdoors and burning
+fuel.
+
 **A smoke beside the player no longer costs a pass over the whole screen.**
 Volumetric and faceted smoke is drawn only over the screen rectangle its
 box covers, but a box that reached behind the camera counted as the whole
