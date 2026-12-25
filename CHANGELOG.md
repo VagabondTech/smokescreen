@@ -44,6 +44,11 @@ is still clears 3.5 m. The demo throws both.
 - They cost a little for the 5 s until they've closed. On the M4 each smoke
   held open adds up to 0.06 ms a frame, and sight checks through four of
   them take 2.7 times as long, or 17 times with the exact faceted rule.
+- Walls don't stop them, as they never stopped an explosion, unless you ask:
+  with the new `HoleSettings::explosion_through_walls` off, one leaves alone
+  every smoke it has no straight line to, such as the one in the next room.
+  A smoke that hangs on both sides of a wall still clears on both. It's on by
+  default, so no results change, and off in the demo.
 - In volumetric smoke a clearing looks emptier than the rule has it, the
   more so the wider it is: the noise takes most of the thin smoke round it.
   All players see the same, but bots and servers still count many lines as

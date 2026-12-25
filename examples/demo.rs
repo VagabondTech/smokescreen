@@ -208,6 +208,11 @@ fn main() {
         Some("chords") => FacetRule::Chords,
         _ => FacetRule::Exact,
     };
+    if let Some(holes) = &mut smoke_plugin.config.tuning.holes {
+        // A bomb in the building leaves the smoke in the yard alone, unless
+        // it can see some of it through the doorway or the window.
+        holes.explosion_through_walls = false;
+    }
     app.add_plugins((smoke_plugin, FrameTimeDiagnosticsPlugin::default()))
         .insert_resource(smoke_settings)
         // The style of the smokes the demo throws: a rule, which F cycles.
