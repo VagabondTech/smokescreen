@@ -831,7 +831,6 @@ pub(crate) fn build(app: &mut App, config: SmokeConfig, uploads: SmokeUploads) -
         .init_gpu_resource::<fire::FireWays>()
         .init_gpu_resource::<shockwave::WaveUniforms>()
         .init_gpu_resource::<shockwave::WaveWays>()
-        .init_gpu_resource::<shockwave::Benders>()
         .init_gpu_resource::<SpecializedRenderPipelines<OverlaySpecializer>>()
         .init_gpu_resource::<SpecializedComputePipelines<MarchSpecializer>>()
         .add_systems(
@@ -2765,6 +2764,9 @@ mod tests {
         }
     }
 
+    /// What draws fires and shockwaves, but for the smoke's own composite.
+    const BLAST_PIPELINES: [&str; 3] = ["fire_march_pipeline", "shock_march_pipeline", "shock_bend_pipeline"];
+
     /// Runs frames until the ways of this many fires and waves are found.
     fn until_found(app: &mut App, fires: usize, waves: usize) {
         for _ in 0..4000 {
@@ -2800,8 +2802,11 @@ mod tests {
         for (msaa, hdr) in [(Msaa::Sample4, true), (Msaa::Off, false)] {
             let (mut app, _) = noop_app(msaa, hdr);
             let before = smoke_pipelines(&mut app);
-            for ours in ["fire_march_pipeline", "shock_march_pipeline", "shock_bend_pipeline"] {
-                assert!(before.iter().any(|(label, _)| label == ours), "{msaa:?}: no {ours}");
+            for ours in BLAST_PIPELINES {
+                // For the camera's MSAA only: every game waits for them,
+                // blasts or no blasts.
+                let made = before.iter().filter(|(label, _)| label == ours).count();
+                assert_eq!(made, 1, "{msaa:?}: {ours}");
             }
             // Ones waiting aren't drawn, though their ways are uploaded.
             let place = Transform::from_xyz(0.0, 0.1, 0.0);
@@ -2834,6 +2839,20 @@ mod tests {
             assert_eq!(blasts_drawn(&mut app), (1, 0), "{msaa:?}: the waiting one never lit");
             // What wgpu refuses in one frame comes up in the next.
             app.update();
+        }
+    }
+
+    /// Through an orthographic camera nothing of a blast is drawn, so nothing
+    /// is made for it.
+    #[test]
+    fn an_orthographic_camera_makes_no_pipelines_for_blasts() {
+        let (mut app, camera) = noop_app(Msaa::Sample4, true);
+        let flat = Projection::Orthographic(OrthographicProjection::default_3d());
+        app.world_mut().entity_mut(camera).insert(flat);
+        for _ in 0..5 {
+            let made = smoke_pipelines(&mut app);
+            let ours = |(label, _): &(String, u32)| BLAST_PIPELINES.contains(&label.as_str());
+            assert!(!made.iter().any(ours), "{made:?}");
         }
     }
 

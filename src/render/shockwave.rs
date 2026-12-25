@@ -5,7 +5,7 @@
 //! camera with none in view does neither.
 
 use super::{
-    blast::{Eye, Ways},
+    blast::{Eye, Ways, multisampled},
     *,
 };
 use crate::shockwave::WaveFrame;
@@ -30,13 +30,53 @@ struct GpuWave {
     up: Vec4,
 }
 
+/// What marches waves, and what bends the picture by them, without MSAA and
+/// with it.
 #[derive(Resource)]
 pub(super) struct WavePipelines {
-    /// Without MSAA, and with it.
+    shaders: [Handle<Shader>; 2],
     layouts: [BindGroupLayoutDescriptor; 2],
-    marches: [CachedRenderPipelineId; 2],
     bend_layouts: [BindGroupLayoutDescriptor; 2],
-    bend_shader: Handle<Shader>,
+    /// Made for the first camera to need each, the bends by the picture's
+    /// format too.
+    marches: [Option<CachedRenderPipelineId>; 2],
+    bends: HashMap<(TextureFormat, bool), CachedRenderPipelineId>,
+}
+
+impl WavePipelines {
+    fn march(&mut self, msaa: bool, pipeline_cache: &PipelineCache) -> CachedRenderPipelineId {
+        *self.marches[msaa as usize].get_or_insert_with(|| {
+            let add = BlendComponent {
+                src_factor: BlendFactor::One,
+                dst_factor: BlendFactor::One,
+                operation: BlendOperation::Add,
+            };
+            let side = ColorTargetState {
+                format: TextureFormat::Rgba16Float,
+                blend: Some(BlendState { color: add, alpha: add }),
+                write_mask: ColorWrites::ALL,
+            };
+            pipeline_cache.queue_render_pipeline(whole_picture(
+                "shock_march_pipeline",
+                &self.layouts[msaa as usize],
+                &self.shaders[0],
+                msaa,
+                vec![Some(side); 2],
+            ))
+        })
+    }
+
+    fn bend(&mut self, format: TextureFormat, msaa: bool, pipeline_cache: &PipelineCache) -> CachedRenderPipelineId {
+        *self.bends.entry((format, msaa)).or_insert_with(|| {
+            pipeline_cache.queue_render_pipeline(whole_picture(
+                "shock_bend_pipeline",
+                &self.bend_layouts[msaa as usize],
+                &self.shaders[1],
+                msaa,
+                vec![Some(format.into())],
+            ))
+        })
+    }
 }
 
 #[derive(Resource, Default)]
@@ -54,6 +94,7 @@ pub(super) struct ViewWaves {
     /// How the near side of each wave bends the light, and the far side.
     sides: [CachedTexture; 2],
     msaa: bool,
+    march: CachedRenderPipelineId,
     bend: CachedRenderPipelineId,
     view_offset: u32,
     /// Each one's way, uniform, and the part of the texture it may cover:
@@ -69,16 +110,12 @@ impl ViewWaves {
     }
 }
 
-fn multisampled(msaa: bool) -> Vec<ShaderDefVal> {
-    if msaa { vec!["MULTISAMPLED".into()] } else { Vec::new() }
-}
-
 /// One full-screen pipeline.
 fn whole_picture(
     label: &'static str,
     layout: &BindGroupLayoutDescriptor,
     shader: &Handle<Shader>,
-    defs: Vec<ShaderDefVal>,
+    msaa: bool,
     targets: Vec<Option<ColorTargetState>>,
 ) -> RenderPipelineDescriptor {
     RenderPipelineDescriptor {
@@ -86,13 +123,13 @@ fn whole_picture(
         layout: vec![layout.clone()],
         vertex: VertexState {
             shader: shader.clone(),
-            shader_defs: defs.clone(),
+            shader_defs: multisampled(msaa),
             entry_point: Some("vertex".into()),
             ..default()
         },
         fragment: Some(FragmentState {
             shader: shader.clone(),
-            shader_defs: defs,
+            shader_defs: multisampled(msaa),
             entry_point: Some("fragment".into()),
             targets,
             ..default()
@@ -101,22 +138,15 @@ fn whole_picture(
     }
 }
 
-/// The pipeline that bends a picture of a format, with MSAA or without, made
-/// the first time such a camera draws, wave or no wave.
-#[derive(Resource, Default)]
-pub(super) struct Benders(HashMap<(TextureFormat, bool), CachedRenderPipelineId>);
-
 pub(super) fn init_shockwaves(
     mut commands: Commands,
     adapter: Res<RenderAdapter>,
     device: Res<RenderDevice>,
     asset_server: Res<AssetServer>,
-    pipeline_cache: Res<PipelineCache>,
 ) {
     if !compute_supported(adapter.get_downlevel_capabilities().flags, &device.limits()) {
         return;
     }
-    let [shader, bend_shader] = shock_shaders(&asset_server);
     let depth = |msaa| {
         if msaa {
             texture_depth_2d_multisampled()
@@ -124,8 +154,8 @@ pub(super) fn init_shockwaves(
             texture_depth_2d()
         }
     };
-    let both = [false, true].map(|msaa| {
-        let layout = BindGroupLayoutDescriptor::new(
+    let layouts = [false, true].map(|msaa| {
+        BindGroupLayoutDescriptor::new(
             if msaa {
                 "shock_march_layout_msaa"
             } else {
@@ -141,32 +171,11 @@ pub(super) fn init_shockwaves(
                     sampler(SamplerBindingType::Filtering),
                 ),
             ),
-        );
-        let add = BlendComponent {
-            src_factor: BlendFactor::One,
-            dst_factor: BlendFactor::One,
-            operation: BlendOperation::Add,
-        };
-        let march = pipeline_cache.queue_render_pipeline(whole_picture(
-            "shock_march_pipeline",
-            &layout,
-            &shader,
-            multisampled(msaa),
-            vec![
-                Some(ColorTargetState {
-                    format: TextureFormat::Rgba16Float,
-                    blend: Some(BlendState { color: add, alpha: add }),
-                    write_mask: ColorWrites::ALL,
-                });
-                2
-            ],
-        ));
-        (layout, march)
+        )
     });
-    let [(plain, plain_march), (msaa, msaa_march)] = both;
     commands.insert_resource(WavePipelines {
-        layouts: [plain, msaa],
-        marches: [plain_march, msaa_march],
+        shaders: shock_shaders(&asset_server),
+        layouts,
         bend_layouts: [false, true].map(|msaa| {
             BindGroupLayoutDescriptor::new(
                 if msaa {
@@ -187,7 +196,8 @@ pub(super) fn init_shockwaves(
                 ),
             )
         }),
-        bend_shader,
+        marches: [None; 2],
+        bends: HashMap::default(),
     });
 }
 
@@ -202,12 +212,11 @@ pub(super) fn prepare_shockwaves(
     mut texture_cache: ResMut<TextureCache>,
     mut ways: ResMut<WaveWays>,
     mut uniforms: ResMut<WaveUniforms>,
-    mut benders: ResMut<Benders>,
-    pipelines: Option<Res<WavePipelines>>,
+    pipelines: Option<ResMut<WavePipelines>>,
     pipeline_cache: Res<PipelineCache>,
 ) {
     // Without compute shaders nothing draws them.
-    let Some(pipelines) = pipelines else {
+    let Some(mut pipelines) = pipelines else {
         return;
     };
     let each = waves.0.iter().map(|wave| (wave.id, &*wave.way));
@@ -215,21 +224,16 @@ pub(super) fn prepare_shockwaves(
     uniforms.waves.clear();
     uniforms.views.clear();
     for (entity, view, camera, msaa) in &views {
-        let msaa = msaa.samples() > 1;
-        let bend = *benders.0.entry((view.target_format, msaa)).or_insert_with(|| {
-            pipeline_cache.queue_render_pipeline(whole_picture(
-                "shock_bend_pipeline",
-                &pipelines.bend_layouts[msaa as usize],
-                &pipelines.bend_shader,
-                multisampled(msaa),
-                vec![Some(view.target_format.into())],
-            ))
-        });
         let prepared = (|| {
+            let eye = Eye::new(view, camera, &frame)?;
+            // On its first frame, wave or no wave, as the smoke's are
+            // (`prepare_smoke_views`).
+            let msaa = msaa.samples() > 1;
+            let march = pipelines.march(msaa, &pipeline_cache);
+            let bend = pipelines.bend(view.target_format, msaa, &pipeline_cache);
             if waves.0.iter().all(|wave| wave.through < 0.0) {
                 return None;
             }
-            let eye = Eye::new(view, camera, &frame)?;
             let draws: Vec<_> = waves
                 .0
                 .iter()
@@ -282,6 +286,7 @@ pub(super) fn prepare_shockwaves(
             Some(ViewWaves {
                 sides,
                 msaa,
+                march,
                 bend,
                 view_offset: uniforms.views.push(&view_uniform),
                 draws,
@@ -314,7 +319,7 @@ pub(super) fn shockwave_pass(
     let (target, depth, waves) = view.into_inner();
     let msaa = waves.msaa as usize;
     let (Some(march), Some(bend), Some(wave_binding), Some(view_binding), Some(depth_view)) = (
-        pipeline_cache.get_render_pipeline(pipelines.marches[msaa]),
+        pipeline_cache.get_render_pipeline(waves.march),
         pipeline_cache.get_render_pipeline(waves.bend),
         uniforms.waves.binding(),
         uniforms.views.binding(),

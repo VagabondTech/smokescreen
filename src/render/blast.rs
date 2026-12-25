@@ -54,6 +54,11 @@ fn upload(device: &RenderDevice, queue: &RenderQueue, way: &Way) -> TextureView 
     texture.create_view(&TextureViewDescriptor::default())
 }
 
+/// What the shaders that read the scene's depth are compiled with.
+pub(super) fn multisampled(msaa: bool) -> Vec<ShaderDefVal> {
+    if msaa { vec!["MULTISAMPLED".into()] } else { Vec::new() }
+}
+
 /// A camera, as the marches see it: in the internal frame (metres, Y up).
 pub(super) struct Eye {
     viewport: UVec4,

@@ -9,7 +9,7 @@
 //! count only one pass of a name a frame.
 
 use super::{
-    blast::{Eye, Ways},
+    blast::{Eye, Ways, multisampled},
     *,
 };
 use crate::{
@@ -45,11 +45,28 @@ struct GpuFire {
     sky: Vec4,
 }
 
+/// What marches fires, without MSAA and with it.
 #[derive(Resource)]
 pub(super) struct FirePipelines {
-    /// Without MSAA, and with it.
+    shader: Handle<Shader>,
     layouts: [BindGroupLayoutDescriptor; 2],
-    marches: [CachedComputePipelineId; 2],
+    /// Made for the first camera to need each.
+    marches: [Option<CachedComputePipelineId>; 2],
+}
+
+impl FirePipelines {
+    fn march(&mut self, msaa: bool, pipeline_cache: &PipelineCache) -> CachedComputePipelineId {
+        *self.marches[msaa as usize].get_or_insert_with(|| {
+            pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
+                label: Some("fire_march_pipeline".into()),
+                layout: vec![self.layouts[msaa as usize].clone()],
+                shader: self.shader.clone(),
+                shader_defs: multisampled(msaa),
+                entry_point: Some("march".into()),
+                ..default()
+            })
+        })
+    }
 }
 
 #[derive(Resource, Default)]
@@ -65,6 +82,7 @@ pub(super) struct FireUniforms {
 #[derive(Component)]
 pub(super) struct ViewFires {
     msaa: bool,
+    march: CachedComputePipelineId,
     composite: OverlayPipelines,
     draws: Vec<FireDraw>,
 }
@@ -92,19 +110,17 @@ pub(super) fn init_fire(
     adapter: Res<RenderAdapter>,
     device: Res<RenderDevice>,
     asset_server: Res<AssetServer>,
-    pipeline_cache: Res<PipelineCache>,
 ) {
     if !compute_supported(adapter.get_downlevel_capabilities().flags, &device.limits()) {
         return;
     }
-    let shader = fire_shader(&asset_server);
-    let both = [false, true].map(|msaa| {
+    let layouts = [false, true].map(|msaa| {
         let depth = if msaa {
             texture_depth_2d_multisampled()
         } else {
             texture_depth_2d()
         };
-        let layout = BindGroupLayoutDescriptor::new(
+        BindGroupLayoutDescriptor::new(
             if msaa {
                 "fire_march_layout_msaa"
             } else {
@@ -126,21 +142,12 @@ pub(super) fn init_fire(
                     texture_3d(TextureSampleType::Float { filterable: true }),
                 ),
             ),
-        );
-        let march = pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
-            label: Some("fire_march_pipeline".into()),
-            layout: vec![layout.clone()],
-            shader: shader.clone(),
-            shader_defs: if msaa { vec!["MULTISAMPLED".into()] } else { Vec::new() },
-            entry_point: Some("march".into()),
-            ..default()
-        });
-        (layout, march)
+        )
     });
-    let [(plain, plain_march), (msaa, msaa_march)] = both;
     commands.insert_resource(FirePipelines {
-        layouts: [plain, msaa],
-        marches: [plain_march, msaa_march],
+        shader: fire_shader(&asset_server),
+        layouts,
+        marches: [None; 2],
     });
 }
 
@@ -177,12 +184,13 @@ pub(super) fn prepare_fires(
     mut texture_cache: ResMut<TextureCache>,
     mut ways: ResMut<FireWays>,
     mut uniforms: ResMut<FireUniforms>,
+    pipelines: Option<ResMut<FirePipelines>>,
     specializer: Option<Res<OverlaySpecializer>>,
     mut specialized: ResMut<SpecializedRenderPipelines<OverlaySpecializer>>,
     pipeline_cache: Res<PipelineCache>,
 ) {
     // Without compute shaders nothing draws them.
-    let Some(specializer) = specializer else {
+    let (Some(mut pipelines), Some(specializer)) = (pipelines, specializer) else {
         return;
     };
     let each = fires.0.iter().map(|fire| (fire.id, &*fire.way));
@@ -193,10 +201,14 @@ pub(super) fn prepare_fires(
         let tier = quality.map_or_else(|| tier_from_quality(settings.quality), |q| q.tier);
         let (divisor, step) = MARCH[tier.min(TIERS - 1)];
         let prepared = (|| {
+            let eye = Eye::new(view, camera, &frame)?;
+            // On its first frame, fire or no fire, as the smoke's are
+            // (`prepare_smoke_views`); the composite is one of those.
+            let msaa_on = msaa.samples() > 1;
+            let march = pipelines.march(msaa_on, &pipeline_cache);
             if fires.0.iter().all(|fire| fire.age < 0.0) {
                 return None;
             }
-            let eye = Eye::new(view, camera, &frame)?;
             let mut seen: Vec<_> = fires
                 .0
                 .iter()
@@ -207,7 +219,6 @@ pub(super) fn prepare_fires(
                 return None;
             }
             seen.sort_by(|(.., a), (.., b)| b.total_cmp(a));
-            let msaa_on = msaa.samples() > 1;
             let composite = [msaa.samples(), 1].map(|samples| {
                 let key = OverlayKey {
                     kind: OverlayKind::Composite,
@@ -236,12 +247,12 @@ pub(super) fn prepare_fires(
                         sun: frame.sun_color.extend(fire.force),
                         sky: frame.ambient.extend(way.longest),
                     });
-                    let mut march = eye.uniform(divisor);
-                    (march.march.y, march.march.z) = (step * way.reach, 0.012);
-                    march.rect = rect;
-                    march.params.x = MOST_STEPS;
-                    march.facet.w = if camera.hdr { 0 } else { FLAG_AS_SHOWN };
-                    march.facet_f.y = pixel;
+                    let mut uniform = eye.uniform(divisor);
+                    (uniform.march.y, uniform.march.z) = (step * way.reach, 0.012);
+                    uniform.rect = rect;
+                    uniform.params.x = MOST_STEPS;
+                    uniform.facet.w = if camera.hdr { 0 } else { FLAG_AS_SHOWN };
+                    uniform.facet_f.y = pixel;
                     Some(FireDraw {
                         texture: cached_texture(
                             &mut texture_cache,
@@ -252,7 +263,7 @@ pub(super) fn prepare_fires(
                         ),
                         way: ways.0.get(fire.id)?.clone(),
                         fire_offset,
-                        view_offset: uniforms.views.push(&march),
+                        view_offset: uniforms.views.push(&uniform),
                         rect,
                         scissor: eye.scissor(covers),
                     })
@@ -260,6 +271,7 @@ pub(super) fn prepare_fires(
                 .collect();
             Some(ViewFires {
                 msaa: msaa_on,
+                march,
                 composite,
                 draws,
             })
@@ -299,7 +311,7 @@ pub(super) fn fire_pass(
             .get(&extracted_view.retained_view_entity)
             .is_none_or(|phase| phase.items.is_empty());
     let (Some(march), Some(composite), Some(globals), Some(fire_binding), Some(view_binding), Some(depth_view)) = (
-        pipeline_cache.get_compute_pipeline(pipelines.marches[msaa]),
+        pipeline_cache.get_compute_pipeline(fires.march),
         pipeline_cache.get_render_pipeline(fires.composite[resolved as usize]),
         gpu.globals.binding(),
         uniforms.fires.binding(),
