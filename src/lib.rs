@@ -339,7 +339,7 @@ impl Plugin for SmokePlugin {
                     advance_world,
                     retire_smokes,
                     (spread::set_off::<Fireball>, spread::set_off::<Shockwave>),
-                    (spread::retire_blasts::<Fireball>, spread::retire_blasts::<Shockwave>),
+                    spread::retire_blasts,
                     prepare_views,
                     warn_of_clouds,
                 )

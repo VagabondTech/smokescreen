@@ -60,7 +60,9 @@ pub struct Fireball {
     pub seed: Option<u32>,
     /// When it's lit.
     pub fuse: Fuse,
-    /// Despawn the entity once it's over.
+    /// Despawn the entity once it's over. One that's a
+    /// [`Shockwave`](crate::Shockwave) too goes once both are, and one that's
+    /// a [`Smoke`](crate::Smoke) when the smoke does.
     pub despawn_when_done: bool,
 }
 

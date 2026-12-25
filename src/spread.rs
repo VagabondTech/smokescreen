@@ -22,7 +22,9 @@ use bevy::{
 };
 use smokescreen::{CloudSpec, Level, Units};
 
-use crate::{SharedLevel, SmokeClock, SmokeConfig, SmokeLevel, SmokeWorld, obstacles::ObstacleBuild};
+use crate::{
+    Fireball, SharedLevel, Shockwave, Smoke, SmokeClock, SmokeConfig, SmokeLevel, SmokeWorld, obstacles::ObstacleBuild,
+};
 
 /// When a [`Fireball`](crate::Fireball) or a [`Shockwave`](crate::Shockwave)
 /// goes off.
@@ -608,17 +610,32 @@ pub(crate) fn find_ways<T: Spreads>(mut blasts: Query<(&T, &mut Spread<T>)>, wor
     }
 }
 
-/// Despawns the entities whose blasts are over. By the tick drawn, as they are
-/// drawn: a client draws a little behind the newest, and a replay far behind
-/// it.
-pub(crate) fn retire_blasts<T: Spreads>(
+/// Despawns the entities whose blasts are over, once all of them are: a bomb's
+/// shockwave is over before its fire. By the tick drawn, as they are drawn: a
+/// client draws a little behind the newest, and a replay far behind it. One
+/// that's a [`Smoke`] too goes when the smoke does.
+#[allow(clippy::type_complexity)]
+pub(crate) fn retire_blasts(
     mut commands: Commands,
-    blasts: Query<(Entity, &T, &Spread<T>)>,
+    blasts: Query<
+        (
+            Entity,
+            Option<(&Fireball, Option<&Spread<Fireball>>)>,
+            Option<(&Shockwave, Option<&Spread<Shockwave>>)>,
+        ),
+        (Or<(With<Fireball>, With<Shockwave>)>, Without<Smoke>),
+    >,
     clock: Res<SmokeClock>,
     config: Res<SmokeConfig>,
 ) {
-    for (entity, blast, spread) in &blasts {
-        if blast.despawns() && age(spread.since, &clock, config.tick_rate) >= blast.lifetime() {
+    /// Whether it's over, and its entity may go.
+    fn over<T: Spreads>((blast, spread): (&T, Option<&Spread<T>>), clock: &SmokeClock, tick_rate: f32) -> bool {
+        blast.despawns() && spread.is_some_and(|spread| age(spread.since, clock, tick_rate) >= blast.lifetime())
+    }
+    for (entity, fire, wave) in &blasts {
+        if fire.is_none_or(|fire| over(fire, &clock, config.tick_rate))
+            && wave.is_none_or(|wave| over(wave, &clock, config.tick_rate))
+        {
             commands.entity(entity).despawn();
         }
     }
@@ -637,7 +654,7 @@ mod tests {
     use smokescreen::{BoxObstacles, FlatGround, ObstacleBox, UpAxis, VoxelObstacles};
 
     use super::*;
-    use crate::{Fireball, Shockwave, SmokeObstacle, SmokeSystems, fire::FireFrame};
+    use crate::{SmokeObstacle, SmokeSystems, fire::FireFrame, shockwave::WaveFrame};
 
     fn boxes(boxes: &[([f32; 3], [f32; 3])]) -> SharedLevel {
         let boxes = boxes
@@ -876,7 +893,12 @@ mod tests {
         })
         .add_systems(
             PostUpdate,
-            (find_ways::<Fireball>, crate::fire::build_fire_frame)
+            (
+                find_ways::<Fireball>,
+                find_ways::<Shockwave>,
+                crate::fire::build_fire_frame,
+                crate::shockwave::build_wave_frame,
+            )
                 .chain()
                 .in_set(SmokeSystems::PrepareRender),
         );
@@ -980,6 +1002,42 @@ mod tests {
                 "{behind} behind, lit at {lit}: left over"
             );
         }
+    }
+
+    /// One entity can be more than one thing: whichever is over first leaves
+    /// it to the others.
+    #[test]
+    fn an_entity_goes_when_all_of_it_is_over() {
+        let mut app = app();
+        let both = (Fireball::bomb(), Shockwave::bomb(), Transform::default());
+        let both = app.world_mut().spawn(both).id();
+        let kept = Shockwave::bomb();
+        let kept = (
+            Fireball::bomb(),
+            Shockwave {
+                despawn_when_done: false,
+                ..kept
+            },
+            Transform::default(),
+        );
+        let kept = app.world_mut().spawn(kept).id();
+        let smoking = (Fireball::grenade(), Smoke::grenade(), Transform::default());
+        let smoking = app.world_mut().spawn(smoking).id();
+        until_ready(&mut app);
+        // The bomb's wave is over after 0.42 s, its fire after 1.2 s.
+        set_tick(&mut app, 1000 + 64);
+        app.update();
+        assert!(app.world().get_entity(both).is_ok(), "the wave took the fire with it");
+        assert!(app.world().resource::<WaveFrame>().0.is_empty());
+        assert!(app.world().resource::<FireFrame>().0.iter().any(|fire| fire.id == both));
+        set_tick(&mut app, 1000 + 154);
+        app.update();
+        assert!(app.world().get_entity(both).is_err(), "nothing took it away");
+        assert!(app.world().get_entity(kept).is_ok(), "the wave was to stay");
+        assert!(
+            app.world().get_entity(smoking).is_ok(),
+            "the fire took the smoke with it"
+        );
     }
 
     /// Set off, or planted, while the level is still being made of its marked

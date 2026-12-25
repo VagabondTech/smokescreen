@@ -41,7 +41,9 @@ pub struct Shockwave {
     pub strength: f32,
     /// When it goes off.
     pub fuse: Fuse,
-    /// Despawn the entity once it's over.
+    /// Despawn the entity once it's over. One that's a
+    /// [`Fireball`](crate::Fireball) too goes once both are, and one that's a
+    /// [`Smoke`](crate::Smoke) when the smoke does.
     pub despawn_when_done: bool,
 }
 
