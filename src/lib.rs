@@ -762,34 +762,44 @@ pub struct SmokeExplosion {
     /// Where it went off, in world units.
     pub center: Vec3,
     /// Radius of the cleared sphere, in world units. `None` uses
-    /// [`HoleSettings::explosion_radius`]. It's where the clearing ends:
-    /// volumetric smoke is gone from the inner half of it and thins out over
-    /// the rest, and faceted and crystal smoke is cut at four fifths of it.
+    /// [`HoleSettings::explosion_radius`]. Smoke is cut at four fifths of it;
+    /// volumetric smoke only if [`crisp`](Self::crisp), or else it's gone
+    /// from the inner half and thins out over the rest.
     pub radius: Option<f32>,
     /// The tick it went off on. `None` lands it on the current
     /// [`SmokeClock::tick`]; see [`SmokeBullet::tick`].
     pub tick: Option<u64>,
+    /// Tear the smoke open right behind the shockwave, with a crisp edge, as
+    /// [`Self::grenade`] and [`Self::bomb`] do. Bots then see through
+    /// volumetric smoke about where players do. `false` by default: the
+    /// clearing opens a little later, and its wide, soft edge looks emptier
+    /// than it counts.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub crisp: bool,
 }
 
 impl SmokeExplosion {
-    /// A hand grenade's, to go with [`Shockwave::grenade`]: 4.5 m, for a
-    /// world in metres. It blows the middle out of the smoke it goes off in,
-    /// and what's left at the edge closes over it again.
+    /// A hand grenade's, to go with [`Shockwave::grenade`]: a crisp one with
+    /// a radius of 4.5 m, so smoke is gone out to 3.6 m, for a world in
+    /// metres. It blows the middle out of the smoke it goes off in, and
+    /// what's left at the edge closes over it again.
     pub fn grenade(center: Vec3) -> Self {
         Self {
             center,
             radius: Some(4.5),
+            crisp: true,
             ..default()
         }
     }
 
-    /// A big bomb's, to go with [`Shockwave::bomb`]: 14 m, for a world in
-    /// metres. It blows away smokes beside it, not only the one it goes off
-    /// in.
+    /// A big bomb's, to go with [`Shockwave::bomb`]: a crisp one with a
+    /// radius of 14 m, so smoke is gone out to 11.2 m, for a world in metres.
+    /// It blows away smokes beside it, not only the one it goes off in.
     pub fn bomb(center: Vec3) -> Self {
         Self {
             center,
             radius: Some(14.0),
+            crisp: true,
             ..default()
         }
     }
@@ -1606,7 +1616,12 @@ fn apply_impacts(
         world.bullet(b.start, b.end, b.tick.unwrap_or(clock.tick));
     }
     for e in explosions.read() {
-        world.explosion(e.center, e.radius, e.tick.unwrap_or(clock.tick));
+        let tick = e.tick.unwrap_or(clock.tick);
+        if e.crisp {
+            world.crisp_explosion(e.center, e.radius, tick);
+        } else {
+            world.explosion(e.center, e.radius, tick);
+        }
     }
 }
 
@@ -2402,12 +2417,13 @@ mod tests {
         let seed = CloudSpec::seed_from_origin(Vec3::ZERO);
         server.pop(CloudSpec::new(Vec3::ZERO, 0, seed, SmokeStyle::Volumetric));
 
-        // Grown by tick 200; a shot at 300 and a blast at 310, both heard at
-        // 320 along with a shot of that tick's.
+        // Grown by tick 200; a shot at 300 and a soft and a crisp blast at
+        // 310, all heard at 320 along with a shot of that tick's.
         let (shot, blast, now) = (300, 310, 320);
         let line = (Vec3::new(-8.0, 1.0, 0.2), Vec3::new(8.0, 1.2, -0.3));
         let late = (Vec3::new(-8.0, 0.6, 1.0), Vec3::new(8.0, 0.6, 1.0));
         let center = Vec3::new(0.5, 1.0, 2.0);
+        let crisp = Vec3::new(1.0, 1.0, -2.5);
         app.world_mut().resource_mut::<SmokeClock>().tick = now;
         app.world_mut().write_message(SmokeBullet {
             start: line.0,
@@ -2419,6 +2435,10 @@ mod tests {
             tick: Some(blast),
             ..default()
         });
+        app.world_mut().write_message(SmokeExplosion {
+            tick: Some(blast),
+            ..SmokeExplosion::grenade(crisp)
+        });
         app.world_mut().write_message(SmokeBullet {
             start: late.0,
             end: late.1,
@@ -2427,12 +2447,14 @@ mod tests {
         app.update();
         server.bullet(line.0, line.1, shot);
         server.explosion(center, None, blast);
+        server.crisp_explosion(crisp, Some(4.5), blast);
         server.bullet(late.0, late.1, now);
 
         let across = (center - Vec3::X * 6.0, center + Vec3::X * 6.0);
+        let through = (crisp - Vec3::X * 6.0, crisp + Vec3::X * 6.0);
         let mut world = app.world_mut().resource_mut::<SmokeWorld>();
         for t in [shot - 1, shot, shot + 5, blast, blast + 5, now, now + 50] {
-            for (a, b) in [line, late, across] {
+            for (a, b) in [line, late, across, through] {
                 assert_eq!(
                     world.occlusion(a, b, t).to_bits(),
                     server.occlusion(a, b, t).to_bits(),
@@ -2471,7 +2493,7 @@ mod tests {
                 );
                 smokes.pop(CloudSpec::new(Vec3::ZERO, 0, 5, style));
                 if let Some(e) = explosion {
-                    smokes.explosion(e.center, e.radius, blast);
+                    smokes.crisp_explosion(e.center, e.radius, blast);
                 }
                 let cloud: Vec<u32> = lines
                     .iter()
@@ -2483,8 +2505,8 @@ mod tests {
             let calm = ask(None, open);
             assert!(calm.1 < 0.15, "{style:?}: {} open before the blast", calm.1);
             for (explosion, at_least) in [
-                (SmokeExplosion::grenade(Vec3::new(0.0, 0.1, 0.0)), 0.5),
-                (SmokeExplosion::bomb(Vec3::new(-8.0, 0.1, 0.0)), 0.3),
+                (SmokeExplosion::grenade(Vec3::new(0.0, 0.1, 0.0)), 0.95),
+                (SmokeExplosion::bomb(Vec3::new(-8.0, 0.1, 0.0)), 0.85),
             ] {
                 let share = ask(Some(explosion), open).1;
                 assert!(share >= at_least, "{style:?}, {explosion:?}: only {share} open");

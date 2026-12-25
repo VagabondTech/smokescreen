@@ -275,12 +275,13 @@ fn late_joiners_and_replays_agree() {
     }
 }
 
-/// An impact's tick and the bits of its numbers, to compare impacts exactly
-/// (`==` on `f32` takes -0 for 0).
-fn impact_bits(impact: &Impact) -> (u64, Vec<u32>) {
+/// An impact's tick, kind and the bits of its numbers, to compare impacts
+/// exactly (`==` on `f32` takes -0 for 0).
+fn impact_bits(impact: &Impact) -> (u64, u8, Vec<u32>) {
     match *impact {
         Impact::Bullet { start, end, tick } => (
             tick,
+            0,
             start
                 .to_array()
                 .into_iter()
@@ -288,8 +289,9 @@ fn impact_bits(impact: &Impact) -> (u64, Vec<u32>) {
                 .map(f32::to_bits)
                 .collect(),
         ),
-        Impact::Explosion { center, radius, tick } => (
+        Impact::Explosion { center, radius, tick } | Impact::CrispExplosion { center, radius, tick } => (
             tick,
+            1 + matches!(impact, Impact::CrispExplosion { .. }) as u8,
             // A radius of `None` leaves a shorter list than `Some`.
             center.to_array().into_iter().chain(radius).map(f32::to_bits).collect(),
         ),
@@ -321,6 +323,12 @@ fn impacts_come_back_as_given() {
             radius: Some(97.3),
             tick: 290,
         },
+        // The same place, size and tick, but crisp.
+        Impact::CrispExplosion {
+            center: Vec3::new(-0.1, 0.3, 30.0),
+            radius: Some(97.3),
+            tick: 290,
+        },
         // Still to come.
         Impact::Bullet {
             start: Vec3::new(-0.0, 1e-3, 64.0),
@@ -336,14 +344,15 @@ fn impacts_come_back_as_given() {
             match given[i] {
                 Impact::Bullet { start, end, tick } => smokes.bullet(start, end, tick),
                 Impact::Explosion { center, radius, tick } if i == 1 => smokes.explosion(center, radius, tick),
+                Impact::CrispExplosion { center, radius, tick } => smokes.crisp_explosion(center, radius, tick),
                 other => smokes.impact(other),
             }
         }
         smokes
     };
-    let mut smokes = world(&[0, 1, 2, 3, 4]);
+    let mut smokes = world(&[0, 1, 2, 3, 4, 5]);
     let kept: Vec<_> = smokes.impacts().map(|i| impact_bits(&i)).collect();
-    let reversed: Vec<_> = world(&[4, 3, 2, 1, 0]).impacts().map(|i| impact_bits(&i)).collect();
+    let reversed: Vec<_> = world(&[5, 4, 3, 2, 1, 0]).impacts().map(|i| impact_bits(&i)).collect();
     assert_eq!(kept, reversed);
     let mut expected: Vec<_> = given.iter().map(impact_bits).collect();
     expected.sort();

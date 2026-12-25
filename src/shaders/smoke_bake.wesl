@@ -62,8 +62,8 @@ fn bake_density(@builtin(global_invocation_id) gid: vec3<u32>) {
         for (var i = 0u; i < slot.holes.y; i++) {
             let h = globals.holes[slot.holes.x + i];
             let d = distance_to_segment(p, h.a.xyz, h.b.xyz);
-            if (d < h.a.w) {
-                let core = 1.0 - sstep(h.a.w * 0.45, h.a.w, d);
+            if (d < h.edge.y) {
+                let core = 1.0 - sstep(h.edge.x, h.edge.y, d);
                 density *= 1.0 - h.b.w * core;
             }
         }

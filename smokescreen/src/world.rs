@@ -8,7 +8,7 @@ use crate::{
     chords::{ChordBounds, ChordField, CoreField, CrystalField},
     facets::{FacetField, FacetRule, FacetSettings, LivePuff},
     fill::{CloudShape, FillJob, FillSpec, Source, Work},
-    holes::{HOLE_BUFFER, HoleKind, HoleSettings, HoleShape, Impact, holes_near},
+    holes::{HoleKind, HoleSettings, HoleShape, Impact, holes_near},
     level::Level,
     math::{boxes_overlap, clip_segment, distance_to_segment, hash_u32, safe_recip, slab},
     reach::reaches,
@@ -485,13 +485,13 @@ fn hole_key(kind: &HoleKind) -> u64 {
             end.y.to_bits(),
             end.z.to_bits(),
         ],
-        HoleKind::Explosion { center, radius } => [
+        HoleKind::Explosion { center, radius, crisp } => [
             2,
             center.x.to_bits(),
             center.y.to_bits(),
             center.z.to_bits(),
             radius.to_bits(),
-            0,
+            crisp as u32,
             0,
         ],
     };
@@ -920,10 +920,16 @@ impl<L: Level> Smokes<L> {
         self.impact(Impact::Explosion { center, radius, tick });
     }
 
-    /// A bullet or an explosion: what [`Self::bullet`] or
-    /// [`Self::explosion`] does with its fields. Ignored when holes are off.
-    /// For catching up from [`Self::impacts`], whatever kinds of impact a
-    /// later version adds.
+    /// [`Self::explosion`] with a crisp edge, opening right behind the
+    /// shockwave: see [`Impact::CrispExplosion`]. Ignored when holes are off.
+    pub fn crisp_explosion(&mut self, center: Vec3, radius: Option<f32>, tick: u64) {
+        self.impact(Impact::CrispExplosion { center, radius, tick });
+    }
+
+    /// A bullet or an explosion: what [`Self::bullet`], [`Self::explosion`]
+    /// or [`Self::crisp_explosion`] does with its fields. Ignored when holes
+    /// are off. For catching up from [`Self::impacts`], whatever kinds of
+    /// impact a later version adds.
     pub fn impact(&mut self, impact: Impact) {
         let units = self.config.units;
         let Some(holes) = self.internal.holes else {
@@ -934,10 +940,13 @@ impl<L: Level> Smokes<L> {
                 start: units.to_internal(start),
                 end: units.to_internal(end),
             },
-            Impact::Explosion { center, radius, .. } => HoleKind::Explosion {
-                center: units.to_internal(center),
-                radius: radius.map_or(holes.explosion_radius, |r| units.length_to_internal(r)),
-            },
+            Impact::Explosion { center, radius, .. } | Impact::CrispExplosion { center, radius, .. } => {
+                HoleKind::Explosion {
+                    center: units.to_internal(center),
+                    radius: radius.map_or(holes.explosion_radius, |r| units.length_to_internal(r)),
+                    crisp: matches!(impact, Impact::CrispExplosion { .. }),
+                }
+            }
         };
         let entry = HoleEntry {
             tick: impact.tick(),
@@ -1104,7 +1113,7 @@ impl<L: Level> Smokes<L> {
         };
         let rate = self.config.tick_rate;
         for h in self.holes.iter_mut().take_while(|h| h.tick <= tick) {
-            let HoleKind::Explosion { center, radius } = h.kind else {
+            let HoleKind::Explosion { center, radius, .. } = h.kind else {
                 continue;
             };
             if h.kind.shape((tick - h.tick) as f32 / rate, &settings).is_none() {
@@ -1816,7 +1825,7 @@ impl<'a> View<'a> {
         let inv = safe_recip(rd);
         let (mut lower, mut upper) = (0.0f32, 0.0f32);
         let mut crossed = false;
-        let mut buf = [HoleShape::NONE; HOLE_BUFFER];
+        let mut buf = None;
         let end = units.to_internal(to);
         let candidates = self.broad.candidates(a.min(end) - BROAD_PAD, a.max(end) + BROAD_PAD);
         let settled = visit_candidates(self.states, candidates, |state| {
@@ -1965,6 +1974,7 @@ impl<'a> View<'a> {
         let rd = delta / len;
         let inv = safe_recip(rd);
         let facet_rule = self.config.tuning.facet_rule;
+        let mut buf = None;
         let end = units.to_internal(to);
         let candidates = self.broad.candidates(a.min(end) - BROAD_PAD, a.max(end) + BROAD_PAD);
         visit_candidates(self.states, candidates, |state| {
@@ -1985,7 +1995,6 @@ impl<'a> View<'a> {
             let shape = &filled.shape;
             // Only the holes that could matter along this segment; the rest
             // would change nothing.
-            let mut buf = [HoleShape::NONE; HOLE_BUFFER];
             let stopped = match &shape.facets {
                 Some(f) if filled.spec.style == Style::Crystal => CrystalField {
                     bins: &f.bins,

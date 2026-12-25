@@ -294,6 +294,9 @@ struct GpuHole {
     a: Vec4,
     /// xyz: capsule end, w: strength.
     b: Vec4,
+    /// Volumetric only. x: how far from the capsule's middle line it takes
+    /// all of its strength, y: from where on it takes nothing.
+    edge: Vec4,
 }
 
 #[derive(ShaderType, Clone, Copy, Default)]
@@ -1570,9 +1573,11 @@ fn prepare_smoke(
         *dst = slot;
     }
     for (dst, src) in g.holes.iter_mut().zip(frame.holes.iter()) {
+        let (inner, outer) = src.drawn_edge(config.voxel_size);
         *dst = GpuHole {
             a: src.a.extend(src.radius),
             b: src.b.extend(src.strength),
+            edge: Vec4::new(inner, outer, 0.0, 0.0),
         };
     }
     let light_count = frame.lights.len().min(MAX_LIGHTS);

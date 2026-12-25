@@ -41,6 +41,9 @@ struct SmokeHole {
     a: vec4<f32>,
     // xyz: capsule end, w: strength
     b: vec4<f32>,
+    // Volumetric only. x: how far from the capsule's middle line it takes all
+    // of its strength, y: from where on it takes nothing
+    edge: vec4<f32>,
 }
 
 struct SmokeLight {

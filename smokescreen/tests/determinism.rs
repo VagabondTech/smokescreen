@@ -3,9 +3,9 @@
 //! segment queries over their lifetimes (with bullets and explosions along
 //! the way) and hash every result; in metres, in Z-up inches, and once more
 //! with the faceted core rule and volumetric samples half a voxel apart; and
-//! apart from those, with the faceted chord rule, and with explosions that
-//! walls stop. The hashes must be the same on every platform the game ships
-//! on: run this in CI on each.
+//! apart from those, with the faceted chord rule, with explosions that walls
+//! stop, and with crisp ones. The hashes must be the same on every platform
+//! the game ships on: run this in CI on each.
 
 mod common;
 
@@ -37,10 +37,11 @@ fn run(units: Units, rule: FacetRule, steps: VolumeSteps, hash: &mut Fnv) -> u32
     let mut config = Config::new(units, 128.0);
     config.tuning.facet_rule = rule;
     config.tuning.volume_steps = steps;
-    run_with(config, hash)
+    run_with(config, false, hash)
 }
 
-fn run_with(config: Config, hash: &mut Fnv) -> u32 {
+/// With `crisp`, its explosions are crisp ones.
+fn run_with(config: Config, crisp: bool, hash: &mut Fnv) -> u32 {
     let units = config.units;
     let mut smokes = Smokes::new(config, common::level_in(units));
     let pops = common::pops();
@@ -74,7 +75,11 @@ fn run_with(config: Config, hash: &mut Fnv) -> u32 {
         }
         if tick % 397 == 100 {
             let c = units.from_internal(rng.point(lo, hi));
-            smokes.explosion(c, None, tick);
+            if crisp {
+                smokes.crisp_explosion(c, None, tick);
+            } else {
+                smokes.explosion(c, None, tick);
+            }
         }
         if tick % 8 == 0 {
             // 10,000 queries over the run: about 30 every 8 ticks.
@@ -161,11 +166,30 @@ fn determinism_hash_walls() {
         let holes = config.tuning.holes.as_mut().unwrap();
         holes.explosion_radius *= 3.0;
         holes.explosion_through_walls = false;
-        assert_eq!(run_with(config, &mut hash), 10_000);
+        assert_eq!(run_with(config, false, &mut hash), 10_000);
     }
     println!("determinism hash with walls that stop explosions: {:#018x}", hash.0);
     if EXPECTED_WALLS != 0 {
         assert_eq!(hash.0, EXPECTED_WALLS, "results differ from the recorded platform");
+    }
+}
+
+/// Recorded on aarch64-apple-darwin, like `EXPECTED`. The runs with crisp
+/// explosions have a hash of their own too.
+const EXPECTED_CRISP: u64 = 0x0862_717f_5d43_d279;
+
+/// Crisp explosions (`Smokes::crisp_explosion`), a grenade's size and up.
+#[test]
+fn determinism_hash_crisp_explosions() {
+    let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
+    for (units, wider) in [(Units::METRES_Y_UP, 1.3), (common::z_up_inches(), 3.0)] {
+        let mut config = Config::new(units, 128.0);
+        config.tuning.holes.as_mut().unwrap().explosion_radius *= wider;
+        assert_eq!(run_with(config, true, &mut hash), 10_000);
+    }
+    println!("determinism hash with crisp explosions: {:#018x}", hash.0);
+    if EXPECTED_CRISP != 0 {
+        assert_eq!(hash.0, EXPECTED_CRISP, "results differ from the recorded platform");
     }
 }
 

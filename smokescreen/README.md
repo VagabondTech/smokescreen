@@ -48,7 +48,8 @@ smokescreen = "0.2"
 - **Three styles.** Volumetric (a soft density), crystal (separate
   polyhedra) and faceted (tumbling polyhedral puffs merged like metaballs).
 - **Holes.** Bullets carve tunnels and explosions clear spheres, as events
-  with ticks; they close and refill over time.
+  with ticks; they close and refill over time. An explosion's edge is soft,
+  or crisp and right behind its shockwave (`crisp_explosion`).
 - **The rule.** `occlusion(a, b)` is the amount of cloud along a segment,
   every cloud added up; `blocks_sight(a, b)` is whether that reaches
   `Tuning::sight_threshold`. `density_at(p)` is the density at a point,

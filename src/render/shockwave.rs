@@ -424,16 +424,14 @@ mod tests {
 
     use super::*;
 
-    /// A preset's clearing opens right behind the wave of the same name: not
-    /// ahead of it, and not so far behind that the wave has run through
-    /// smoke that then stays where it is.
+    /// A preset's clearing opens right behind the wave of the same name, from
+    /// the first tick until it's fully open: never ahead of it, and not so far
+    /// behind that the wave runs through smoke that then stays where it is.
     #[test]
     fn a_blasts_clearing_opens_behind_its_wave() {
-        // A grenade's trails further: it stops short of blowing away all of
-        // the smoke it goes off in.
-        for (explosion, wave, behind) in [
-            (SmokeExplosion::grenade(Vec3::ZERO), Shockwave::grenade(), 2.5),
-            (SmokeExplosion::bomb(Vec3::ZERO), Shockwave::bomb(), 0.9),
+        for (explosion, wave) in [
+            (SmokeExplosion::grenade(Vec3::ZERO), Shockwave::grenade()),
+            (SmokeExplosion::bomb(Vec3::ZERO), Shockwave::bomb()),
         ] {
             let level = Arc::new(FlatGround::new(0.0, UpAxis::Y)) as SharedLevel;
             let config = SmokePlugin::default().config;
@@ -441,21 +439,27 @@ mod tests {
             let mut smokes = Smokes::new(config, level);
             smokes.pop(CloudSpec::new(Vec3::ZERO, 0, 1, Style::Volumetric));
             let at = 4 * rate as u64;
-            smokes.explosion(explosion.center, explosion.radius, at);
-            // It opens within an eighth of a second. It starts out as wide as
-            // the flash, so not from the very first tick.
-            for tick in 2..=(0.12 * rate) as u64 {
+            assert!(explosion.crisp);
+            smokes.crisp_explosion(explosion.center, explosion.radius, at);
+            let mut opening = 0;
+            for tick in 1..=(0.2 * rate) as u64 {
                 let view = smokes.view(at + tick);
-                let cloud = view.clouds().next().expect("a grown smoke");
-                // Volumetric smoke is half as thick there as it was.
-                let edge = 0.72 * cloud.state.holes[0].radius;
+                let hole = view.clouds().next().expect("a grown smoke").state.holes[0];
+                if Some(hole.radius) == explosion.radius {
+                    break;
+                }
+                // Where volumetric smoke is half as thick as it was, and the
+                // other looks cut theirs.
+                let edge = 0.5 * (hole.inner + hole.outer);
                 let front = wave.reach * front(tick as f32 / rate / wave.lifetime);
                 let gap = front - edge;
-                assert!(
-                    (-0.2..behind).contains(&gap),
-                    "{explosion:?}, tick {tick}: {gap} m behind"
-                );
+                assert!((0.0..0.6).contains(&gap), "{explosion:?}, tick {tick}: {gap} m behind");
+                opening = tick;
             }
+            assert!(
+                (5..20).contains(&opening),
+                "{explosion:?} takes {opening} ticks to open"
+            );
         }
     }
 }

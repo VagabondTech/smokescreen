@@ -34,26 +34,34 @@ fuel. Its map is lit by a low, late sun under a darker sky now, so that fire
 and muzzle flashes stand out.
 
 **Blasts that clear as much smoke as they look like they should.**
-`SmokeExplosion::grenade` clears smoke out to 4.5 m and
-`SmokeExplosion::bomb` out to 14 m, right behind the `Shockwave` of the same
-name. A grenade now opens up most of the smoke it goes off in, and a bomb
-blows away the ones beside it. That opens lines of sight too: with
-volumetric smoke, half a second after a grenade in its middle, 59 % of them
-instead of 6 %. No results change: an explosion that doesn't say how wide it
-is still clears 3.5 m. The demo throws both.
+`SmokeExplosion::grenade` clears smoke out to 3.6 m and
+`SmokeExplosion::bomb` out to 11.2 m, with a crisp edge that runs right
+behind the `Shockwave` of the same name. A grenade now opens up most of the
+smoke it goes off in, and a bomb blows away the ones beside it. That opens
+lines of sight too: with volumetric smoke, half a second after a grenade in
+its middle, 98 % of them instead of 6 %. No results change: an explosion you
+build yourself is as wide and as soft as it was. The demo throws both.
 
+- `SmokeExplosion::crisp` gives an explosion of any size that edge. In the
+  core it's `Smokes::crisp_explosion`, and a new kind of `Impact`,
+  `Impact::CrispExplosion`. Without it, a clearing opens a little later than
+  the wave passes, and thin smoke is left in a wide belt round it. The noise
+  takes most of that, so volumetric smoke looks emptier than the rule has it
+  and bots stay blocked where players see through: 0.3 s after a grenade of
+  this size, on 35 % of the smoke on screen. With a crisp edge it's 3 %, and
+  2 % in a smoke nobody has touched. `SmokeSettings::noise_within_rule`
+  takes care of either, if your bots or server use the rule.
 - They cost a little for the 5 s until they've closed. On the M4 each smoke
   held open adds up to 0.06 ms a frame, and sight checks through four of
-  them take 2.7 times as long, or 17 times with the exact faceted rule.
+  them take three times as long, or 16 times with the exact faceted rule. A
+  crisp edge costs no more than a soft one.
+- Sight checks that meet no hole are quicker: by about 8 % on the M4, but
+  not measurably with the exact faceted rule.
 - Walls don't stop them, as they never stopped an explosion, unless you ask:
   with the new `HoleSettings::explosion_through_walls` off, one leaves alone
   every smoke it has no straight line to, such as the one in the next room.
   A smoke that hangs on both sides of a wall still clears on both. It's on by
   default, so no results change, and off in the demo.
-- In volumetric smoke a clearing looks emptier than the rule has it, the
-  more so the wider it is: the noise takes most of the thin smoke round it.
-  All players see the same, but bots and servers still count many lines as
-  blocked. If yours use the rule, set `SmokeSettings::noise_within_rule`.
 
 **A smoke beside the player no longer costs a pass over the whole screen.**
 Volumetric and faceted smoke is drawn only over the screen rectangle its
