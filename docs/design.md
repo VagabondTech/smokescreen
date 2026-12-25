@@ -166,6 +166,18 @@ A `Fireball` (`src/fire.rs`) and a `Shockwave` (`src/shockwave.rs`) are looks, s
 - **Near and far.** A ray crosses the shell twice, so there are two textures, each with how far off that side is. The bend, at full resolution, then settles for each pixel which side is in front of what's drawn there. Deciding that at a quarter of the resolution left teeth along every wall.
 - **Bend.** The picture is read and written back whole, once, after everything in the world and TAA, and before bloom and tone mapping. What's in front of the wave, such as a gun in hand, isn't bent, nor smeared over what's behind it.
 
+**The smoke a blast clears** isn't theirs but the core's: an explosion's hole, which picture and rule have alike. `SmokeExplosion::grenade` (4.5 m) and `bomb` (14 m) are sized to go with the waves.
+
+- **Behind the wave.** Volumetric smoke is half as thick as it was at 0.72 of a clearing's radius. From its second tick until it's fully open, 0.12 s after the blast, that edge follows a grenade's wave by 0.6 to 2.4 m, and a bomb's by at most 0.8 m (`a_blasts_clearing_opens_behind_its_wave`). At the 3.5 m of `HoleSettings`, a grenade's fell 3.1 m behind, and at the demo's old 6 m a bomb's 6.5 m: the wave ran through smoke that then stayed where it was.
+- **What it opens.** Of 180 lines at eye height through a grown smoke, from all round and up to 2.5 m off its middle, half a second after the blast (`explosion_presets_open_the_smokes_in_reach` checks the presets open at least half and 30 %):
+
+| Open | Volumetric | Faceted | Crystal |
+|---|---|---|---|
+| before the blast | 2 % | 7 % | 12 % |
+| a grenade in the middle, 3.5 → 4.5 m | 6 → 59 % | 46 → 99 % | 86 → 100 % |
+| a bomb 8 m off, 6 → 14 m | 2 → 36 % | 7 → 100 % | 12 → 98 % |
+| a bomb 12 m off, 6 → 14 m | 2 → 8 % | 7 → 20 % | 12 → 24 % |
+
 ## The performance dial
 
 Every camera has one number, `SmokeCamera::quality`, from 0 (cheapest) to 1 (best) in six steps, applied to whichever of the volumetric and faceted styles is on screen (crystal smoke is ordinary geometry and has no dial):
@@ -243,7 +255,7 @@ A step may change how precisely smoke is drawn, never its shape. The shape decid
 
 On an Apple M4 at 1920×1080 the sweep finds the same: nothing missing beyond the band at any step or distance, and close up the cheapest step adds 4,370 pixels around 1.3 million of smoke.
 
-Volumetric smoke has no hard silhouette, so for it the demo's `agreement` run at each step (`SMOKE_DEMO_TIER`) records how much of the scene shows through every pixel, and `tools/fairness.py --volumetric` compares each step's with the best step's, away from the smoke's outline. The noise, sampled at fewer and longer steps, falls a little differently: most at the two cheapest steps, which march at a quarter of the resolution, and on small, far smokes, where a few pixels are a large share. The tool fails if more than 1 % of a view's smoke pixels let more than 0.3 more of the scene through at any step, enough to make out something the best step hides. In the demo's four views at 960×540, grown, 0.8 s into the bloom and halfway through the fade, at most 0.65 % do: 11 of the far smoke's 1,694 pixels halfway through the fade, at the cheapest step (0.51 % with `NoiseWithinRule::Filled`, 0.18 % with `Capped`). Close up, at most 15 of 287,639 do. Smaller differences are more common. The share of the smoke's pixels that let more than a tenth more of the scene through, at the worst step and age:
+Volumetric smoke has no hard silhouette, so for it the demo's `agreement` run at each step (`SMOKE_DEMO_TIER`) records how much of the scene shows through every pixel, and `tools/fairness.py --volumetric` compares each step's with the best step's, away from the smoke's outline. The noise, sampled at fewer and longer steps, falls a little differently: most at the two cheapest steps, which march at a quarter of the resolution, and on small, far smokes, where a few pixels are a large share. The tool fails if more than 1 % of a view's smoke pixels let more than 0.3 more of the scene through at any step, enough to make out something the best step hides. In the demo's four views at 960×540, grown, 0.8 s into the bloom and halfway through the fade, at most 0.65 % do: 11 of the far smoke's 1,694 pixels halfway through the fade, at the cheapest step (0.51 % with `NoiseWithinRule::Filled`, 0.18 % with `Capped`). Close up, at most 15 of 287,639 do. A blast's clearing (`SMOKE_DEMO_SWEEP_BLAST`) comes closer to the bound, as it leaves a small smoke thin all over: at eight moments from 0.05 to 2.8 s after it, at most 0.98 % with a grenade's (18 of the far smoke's 1,840 pixels, at 0.3 s and the cheapest step) and 0.47 % with a bomb's. Smaller differences are more common. The share of the smoke's pixels that let more than a tenth more of the scene through, at the worst step and age:
 
 | View (smoke pixels) | Minimum and lower | Low, medium and high |
 |---|---|---|
@@ -288,6 +300,17 @@ Either way the stretches the empty-space skip steps over count as cloud the nois
 | front | 43,444 | 1,670 / 1,055 | 0 / 0 | 13,073 | 3,838 / 3,342 | 0 / 0 |
 | close | 277,262 | 27,004 / 15,445 | 0 / 0 | 71,272 | 27,449 / 22,687 | 0 / 0 |
 | edge | 69,741 | 4,862 / 1,831 | 0 / 0 | 11,973 | 5,232 / 3,837 | 0 / 0 |
+
+A blast thins volumetric smoke over the outer 55 % of its radius: 2.5 m of it round a grenade's clearing, 7.7 m round a bomb's. The noise leaves hardly any of smoke that thin, so the clearing looks emptier than the rule has it, as a cloud does when it fades. The same count for the presets' blasts, the grenade in the middle of the smoke and the bomb 8 m beside it (`SMOKE_DEMO_SWEEP_BLAST`):
+
+| View | Blocked, 0.3 s after a grenade | More than 1 % / 30 % show through | `Capped` or `Filled` | Blocked, 0.3 s after a bomb | More than 1 % / 30 % | `Capped` or `Filled` |
+|---|---|---|---|---|---|---|
+| far | 5,964 | 4,097 / 3,805 | 0 / 0 | 5,514 | 3,469 / 2,979 | 0 / 0 |
+| front | 26,116 | 21,874 / 20,625 | 0 / 0 | 22,571 | 16,485 / 13,900 | 0 / 0 |
+| close | 164,431 | 155,546 / 147,010 | 0 / 0 | 112,856 | 90,953 / 72,936 | 0 / 0 |
+| edge | 26,545 | 20,408 / 19,809 | 0 / 0 | 9,687 | 5,781 / 4,888 | 0 / 0 |
+
+In the front view that's 35 % of the smoke's pixels after the grenade and 23 % after the bomb, against 2 % in a grown cloud. 2.5 s after, as the clearings close, it's 15 and 18 %. Without the noise, nothing the rule blocks shows through a clearing in any of the three looks.
 
 With either, every other step of the dial gives the same zeros, grown, 0.8 s into the bloom and at 16.5 s; what is left lies in the one-pixel band along the edges of the blocked area, widest at the two cheapest steps, where the march runs at a quarter of the resolution. Off, the setting costs nothing: each mode has its own march pipelines. Marching what the skip steps over instead of charging it (going back whenever a jump lands in smoke) made the picture without the noise agree with the rule to within 0.5 %, but cost 12–17 % close up at the top two steps on an Apple M4 and changed nothing visible with the noise on, which erodes that thin smoke anyway.
 

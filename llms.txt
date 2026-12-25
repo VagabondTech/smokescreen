@@ -215,16 +215,13 @@ fn forward_impacts(
         });
     }
     if keys.just_pressed(KeyCode::KeyH) {
-        // An HE grenade: clears a sphere (3.5 m by default) that refills over about 5 s.
-        explosions.write(SmokeExplosion {
-            center: Vec3::new(0.0, 0.5, 3.0),
-            ..default()
-        });
+        // An HE grenade: clears a sphere, out to 4.5 m, that refills over about 5 s.
+        explosions.write(SmokeExplosion::grenade(Vec3::new(0.0, 0.5, 3.0)));
     }
 }
 ```
 
-Holes count in the rule: a tunnel opens a line of sight until it closes. `Tuning::holes` sets their sizes and times (`None` turns them off), and `Tuning::max_holes_per_cloud` (16) how many count per smoke, the newest first. A message with a `tick` (`SmokeBullet { start, end, tick: Some(t) }`) lands on that tick instead of the current one: the shot's own, for a shot heard late or replayed. `radius: Some(r)` sets an explosion's size.
+Holes count in the rule: a tunnel opens a line of sight until it closes. `Tuning::holes` sets their sizes and times (`None` turns them off), and `Tuning::max_holes_per_cloud` (16) how many count per smoke, the newest first. A message with a `tick` (`SmokeBullet { start, end, tick: Some(t) }`) lands on that tick instead of the current one: the shot's own, for a shot heard late or replayed. `SmokeExplosion::grenade(center)` clears smoke out to 4.5 m and `SmokeExplosion::bomb(center)` to 14 m, for a world in metres. `radius: Some(r)` sets any other size, and `None` is `HoleSettings::explosion_radius`, 3.5 m. Walls don't stop an explosion's clearing. Volumetric smoke's noise makes a wide one look emptier than the rule has it: if bots or a server use the rule, set `noise_within_rule`.
 
 ### Explosions: a grenade's blast, and a bomb that ticks
 
@@ -238,10 +235,11 @@ struct Bomb;
 /// Fire that fills the level as smoke does, out of doorways and windows, and the shockwave ahead
 /// of it, which bends what's seen through it. Looks only: they block no sight and hurt nobody.
 /// The light a blast throws on the level is yours to add.
-fn grenade_goes_off(mut commands: Commands) {
-    let place = Transform::from_xyz(0.0, 0.1, 6.0);
-    commands.spawn((Fireball::grenade(), place));
-    commands.spawn((Shockwave::grenade(), place));
+fn grenade_goes_off(mut commands: Commands, mut explosions: MessageWriter<SmokeExplosion>) {
+    let place = Vec3::new(0.0, 0.1, 6.0);
+    commands.spawn((Fireball::grenade(), Shockwave::grenade(), Transform::from_translation(place)));
+    // This one is a rule: it clears the smoke right behind the wave, and so opens lines of sight.
+    explosions.write(SmokeExplosion::grenade(place));
 }
 
 /// Spawned waiting, their way is worked out in the background, so they go off without a hitch.
@@ -251,10 +249,16 @@ fn bomb_planted(mut commands: Commands) {
     commands.spawn((Bomb, Shockwave::bomb().with_fuse(Fuse::Waiting), place));
 }
 
-/// `Fuse::At(tick)` instead sets them off on the server's tick, in step with everyone else's.
-fn time_is_up(mut fires: Query<&mut Fireball, With<Bomb>>, mut waves: Query<&mut Shockwave, With<Bomb>>) {
-    for mut fire in &mut fires {
+/// `Fuse::At(tick)` instead sets them off on the server's tick, in step with everyone else's
+/// (with `tick: Some(tick)` in the `SmokeExplosion`).
+fn time_is_up(
+    mut fires: Query<(&mut Fireball, &Transform), With<Bomb>>,
+    mut waves: Query<&mut Shockwave, With<Bomb>>,
+    mut explosions: MessageWriter<SmokeExplosion>,
+) {
+    for (mut fire, place) in &mut fires {
         fire.fuse = Fuse::Now;
+        explosions.write(SmokeExplosion::bomb(place.translation));
     }
     for mut wave in &mut waves {
         wave.fuse = Fuse::Now;

@@ -32,6 +32,23 @@ which ticks for two seconds where it lands. Try one in the building. The
 README has clips of a bomb in there, a grenade, a bomb outdoors and burning
 fuel.
 
+**Blasts that clear as much smoke as they look like they should.**
+`SmokeExplosion::grenade` clears smoke out to 4.5 m and
+`SmokeExplosion::bomb` out to 14 m, right behind the `Shockwave` of the same
+name. A grenade now opens up most of the smoke it goes off in, and a bomb
+blows away the ones beside it. That opens lines of sight too: with
+volumetric smoke, half a second after a grenade in its middle, 59 % of them
+instead of 6 %. No results change: an explosion that doesn't say how wide it
+is still clears 3.5 m. The demo throws both.
+
+- They cost a little for the 5 s until they've closed. On the M4 each smoke
+  held open adds up to 0.06 ms a frame, and sight checks through four of
+  them take 2.7 times as long, or 17 times with the exact faceted rule.
+- In volumetric smoke a clearing looks emptier than the rule has it, the
+  more so the wider it is: the noise takes most of the thin smoke round it.
+  All players see the same, but bots and servers still count many lines as
+  blocked. If yours use the rule, set `SmokeSettings::noise_within_rule`.
+
 **A smoke beside the player no longer costs a pass over the whole screen.**
 Volumetric and faceted smoke is drawn only over the screen rectangle its
 box covers, but a box that reached behind the camera counted as the whole
