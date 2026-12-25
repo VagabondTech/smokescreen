@@ -104,10 +104,14 @@
 //!   need.
 //!
 //! The simulation's results follow the core's rule: 0.2 releases avoid
-//! changing them where they can, but run the same version on every machine
-//! in a match. So do serialised forms, which follow the types. A scene file
-//! saved by an earlier 0.2 release still loads: a field it lacks takes its
-//! default. Items hidden from these docs may change in any release.
+//! changing them where they can, but run the same version of `smokescreen`
+//! on every machine in a match. Each version of this crate depends on exactly
+//! one, so a server built on `smokescreen` alone should pin the one its
+//! clients have. Serialised forms follow the types, so they need the same
+//! version at both ends: of this crate, for [`SmokeBullet`] and
+//! [`SmokeExplosion`]. A scene file saved by an earlier 0.2 release still
+//! loads: a field it lacks takes its default. Items hidden from these docs may
+//! change in any release.
 //!
 //! The README in the repository root has a longer guide: presets, level
 //! setup, gameplay queries, networking and tuning. For coding assistants,

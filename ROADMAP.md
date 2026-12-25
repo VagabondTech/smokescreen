@@ -54,8 +54,9 @@ both).
   a smaller API with serde and Reflect, and new simulation results, not in
   lockstep with 0.1), then `bevy_smokescreen` alone at 0.2.1 (2026-12-17:
   the first volumetric or faceted smoke comes into view without a hitch,
-  and a `basic` example). Tags `v0.1.0`, `v0.1.1`, `v0.2.0` and `v0.2.1`;
-  API docs on docs.rs.
+  and a `basic` example), and both at 0.2.2 (2026-12-26: fire and
+  shockwaves, and blasts that clear more smoke). Tags `v0.1.0`, `v0.1.1`,
+  `v0.2.0`, `v0.2.1` and `v0.2.2`; API docs on docs.rs.
 - **Touch controls** for the browser demo: drag to look, a thumb stick to
   move, tap to shoot. Checked on an iPhone 15 Pro (Safari 26).
 

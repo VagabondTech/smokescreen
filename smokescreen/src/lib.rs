@@ -64,7 +64,8 @@
 //! - **Results.** 0.2 releases avoid changing results where they can (a
 //!   change shows in the `determinism` test's hashes, and the changelog
 //!   says so), but to be safe, run the same version on every machine in a
-//!   match.
+//!   match. Clients with `bevy_smokescreen` have the one it depends on,
+//!   exactly: pin that one on the server.
 //! - **The API.** Later 0.2 releases may add to it without breaking code
 //!   written the way these docs write it. Enums marked `#[non_exhaustive]`
 //!   may gain variants, so match them with a `_` arm. The settings structs

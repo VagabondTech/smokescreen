@@ -88,10 +88,12 @@ smokescreen = "0.2"
   holds is not part of the API, so between machines send the `CloudSpec`.
 - Releases within 0.2 avoid changing results where they can (a change
   shows in the determinism hashes, and the changelog says so), but to be
-  safe, run the same version on every machine in a match. Later 0.2
-  releases may add enum variants (match with `_`) and fields to the
-  settings structs (build them from their constructors or `Default`);
-  `CloudSpec` and `Impact` gain fields only in a new 0.x.
+  safe, run the same version on every machine in a match. Clients with
+  `bevy_smokescreen` have the one it depends on, exactly: pin that one on
+  the server (`cargo tree -i smokescreen` shows it). Later 0.2 releases
+  may add enum variants (match with `_`) and fields to the settings
+  structs (build them from their constructors or `Default`); `CloudSpec`
+  and `Impact` gain fields only in a new 0.x.
 
 ## Determinism
 
