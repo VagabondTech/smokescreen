@@ -30,9 +30,11 @@ use bevy::{
 
 use crate::{
     SmokeCamera, SmokeResolution,
+    fire::FireFrame,
     noise::NOISE_SIZE,
     render::{MeasuredDepths, SmokeFrame},
     setup::{Mistake, SetupWarnings},
+    shockwave::WaveFrame,
 };
 
 /// Number of steps on the dial.
@@ -684,7 +686,7 @@ type CameraAmbient = Or<(
 )>;
 
 /// Picks every smoke camera's tier for this frame.
-#[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn update_smoke_quality(
     mut cameras: Query<(
         Entity,
@@ -697,19 +699,23 @@ pub(crate) fn update_smoke_quality(
     other_cameras: Query<&Camera, (With<Camera3d>, Without<SmokeCamera>)>,
     lit_cameras: Query<(Entity, Has<AmbientLight>), (With<SmokeCamera>, CameraAmbient)>,
     frame: Res<SmokeFrame>,
+    fires: Res<FireFrame>,
+    waves: Res<WaveFrame>,
     diagnostics: Option<Res<DiagnosticsStore>>,
     depths: Option<Res<MeasuredDepths>>,
     warnings: Res<SetupWarnings>,
 ) {
     // Volumetric or faceted smoke is ready to draw: what only those need.
     let drawn = !frame.slots.is_empty();
-    if drawn
+    // Blasts need the same camera.
+    let marched = drawn || !fires.0.is_empty() || !waves.0.is_empty();
+    if marched
         && !warnings.warned(Mistake::NoSmokeCamera)
         && !cameras.iter().any(|(.., camera, _, _)| camera.is_active)
         && other_cameras.iter().any(|camera| camera.is_active)
     {
         warnings.warn(Mistake::NoSmokeCamera, || {
-            "No active camera has SmokeCamera, so volumetric and faceted smoke isn't drawn. Add SmokeCamera to the Camera3d that should see smoke: commands.spawn((Camera3d::default(), SmokeCamera::default())). Crystal smoke is plain meshes and needs nothing."
+            "No active camera has SmokeCamera, so volumetric and faceted smoke, fires and shockwaves aren't drawn. Add SmokeCamera to the Camera3d that should see them: commands.spawn((Camera3d::default(), SmokeCamera::default())). Crystal smoke is plain meshes and needs nothing."
                 .into()
         });
     }
@@ -737,10 +743,10 @@ pub(crate) fn update_smoke_quality(
     for (entity, settings, mut quality, camera, transform, projection) in &mut cameras {
         let quality = quality.as_mut();
         let max_tier = tier_from_quality(settings.quality);
-        if drawn && matches!(projection, Some(Projection::Orthographic(_))) {
+        if marched && matches!(projection, Some(Projection::Orthographic(_))) {
             warnings.warn(Mistake::Orthographic, || {
                 format!(
-                    "SmokeCamera is on an orthographic camera ({entity}), and volumetric and faceted smoke is drawn only through perspective cameras. Use a perspective projection there, or the crystal style, which any camera draws."
+                    "SmokeCamera is on an orthographic camera ({entity}), and volumetric and faceted smoke, fires and shockwaves are drawn only through perspective cameras. Use a perspective projection there, or for smoke the crystal style, which any camera draws."
                 )
             });
         }

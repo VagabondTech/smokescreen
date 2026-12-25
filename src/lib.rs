@@ -251,10 +251,8 @@ impl Plugin for SmokePlugin {
         if let Err(e) = self.config.validate() {
             panic!("SmokePlugin: {e}");
         }
-        let world = Smokes::new(
-            self.config.clone(),
-            Arc::new(FlatGround::new(0.0, self.config.units.up)) as SharedLevel,
-        );
+        let ground = Arc::new(FlatGround::new(0.0, self.config.units.up)) as SharedLevel;
+        let world = Smokes::new(self.config.clone(), ground.clone());
         let internal = world.internal_tuning();
         if internal.max_clouds > render::MAX_SLOTS {
             warn!(
@@ -280,6 +278,7 @@ impl Plugin for SmokePlugin {
 
         app.insert_resource(config)
             .insert_resource(world)
+            .insert_resource(StandIn(ground))
             .insert_resource(uploads)
             .init_resource::<SmokeClock>()
             .init_resource::<SmokeSettings>()
@@ -396,6 +395,10 @@ impl Plugin for SmokePlugin {
 
 /// A level shared between the simulation and lighting threads.
 pub type SharedLevel = Arc<dyn Level + Send + Sync>;
+
+/// The flat ground the world starts with, until it's given a level.
+#[derive(Resource)]
+struct StandIn(SharedLevel);
 
 /// Fixed configuration derived from [`SmokePlugin`]: what the renderer sizes
 /// its buffers by. Lengths in metres (the core's internal frame).
@@ -752,12 +755,13 @@ pub struct SmokeExplosion {
 /// Add to any `Camera3d` that should see smoke. Holds the camera's
 /// performance dial.
 ///
-/// Volumetric and faceted smoke is drawn only through cameras with it, and
-/// only perspective ones; the plugin warns if no active camera has it, or if
-/// one is orthographic. Crystal smoke is plain meshes, drawn by any camera.
+/// Volumetric and faceted smoke, fires and shockwaves are drawn only through
+/// cameras with it, and only perspective ones; the plugin warns if no active
+/// camera has it, or if one is orthographic. Crystal smoke is plain meshes,
+/// drawn by any camera.
 ///
 /// Have it active while your game loads: its first frame compiles what draws
-/// volumetric and faceted smoke.
+/// them.
 ///
 /// ```no_run
 /// # use bevy_smokescreen::prelude::*;
@@ -2755,6 +2759,30 @@ mod tests {
         assert!(!warned(&app, Mistake::NoSmokeCamera));
     }
 
+    /// Blasts need a smoke camera as smoke does, a perspective one, with no
+    /// smoke about too.
+    #[test]
+    fn a_blast_no_camera_draws_is_warned() {
+        let flat = || Projection::Orthographic(OrthographicProjection::default_3d());
+        let blasts: [fn(&mut World); 2] = [
+            |world| _ = world.spawn(Fireball::bomb().with_fuse(Fuse::Waiting)),
+            |world| _ = world.spawn(Shockwave::bomb().with_fuse(Fuse::Waiting)),
+        ];
+        for blast in blasts {
+            let mut app = headless_app();
+            app.world_mut().spawn(Camera3d::default());
+            blast(app.world_mut());
+            assert!(run_until_warned(&mut app, Mistake::NoSmokeCamera));
+
+            let mut app = headless_app();
+            app.world_mut()
+                .spawn((Camera3d::default(), SmokeCamera::default(), flat()));
+            blast(app.world_mut());
+            assert!(run_until_warned(&mut app, Mistake::Orthographic));
+            assert!(!warned(&app, Mistake::NoSmokeCamera));
+        }
+    }
+
     /// Whether a smoke camera with `light` is warned about its ambient light.
     fn ambient_warned(light: impl Bundle, ambient_override: Option<LinearRgba>) -> bool {
         let mut app = headless_app();
@@ -2804,6 +2832,24 @@ mod tests {
         app.world_mut().spawn((Smoke::grenade(), Transform::default()));
         app.update();
         assert!(warned(&app, Mistake::NoLevel));
+    }
+
+    /// A game may give the world a level of its own, without a `SmokeLevel`.
+    #[test]
+    fn a_blast_with_no_level_is_warned() {
+        for own in [false, true] {
+            let mut app = headless_app();
+            if own {
+                let level = Arc::new(FlatGround::default());
+                app.world_mut().resource_mut::<SmokeWorld>().set_level(level);
+            }
+            app.world_mut().spawn((Camera3d::default(), SmokeCamera::default()));
+            app.world_mut().spawn(Fireball::bomb().with_fuse(Fuse::Waiting));
+            for _ in 0..3 {
+                app.update();
+            }
+            assert_eq!(warned(&app, Mistake::NoLevel), !own);
+        }
     }
 
     #[test]

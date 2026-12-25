@@ -23,7 +23,7 @@ pub(crate) enum Mistake {
     NoTimings,
     /// Several directional lights, and not exactly one `SmokeSun`.
     Sun,
-    /// A smoke popped with no level.
+    /// A smoke popped, or a blast was drawn, with no level.
     NoLevel,
     /// A source or a volume bigger than the fill grid.
     TooBig,

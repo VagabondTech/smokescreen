@@ -67,7 +67,7 @@ fn setup(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials
 ```
 
 - `SmokePlugin::default()` simulates in Y-up metres at 128 ticks a second with the default rules. `SmokePlugin::new(config)` takes other units and rules (recipe "Your own units").
-- `SmokeCamera` goes on every `Camera3d` that should see volumetric or faceted smoke. Crystal smoke is plain meshes, which any camera draws.
+- `SmokeCamera` goes on every `Camera3d` that should see volumetric or faceted smoke, fires or shockwaves. Crystal smoke is plain meshes, which any camera draws.
 - `SmokeSun` marks the light that lights volumetric and faceted smoke. With only one directional light it can be left out.
 - `SmokeObstacle` meshes are voxelised in the background whenever one is added, moved or removed, and new smokes wait for the first level. With no level at all, smoke knows only a flat ground at height 0 and passes through walls.
 - A `Smoke` pops where its entity is, and the entity despawns itself when the cloud is gone.
@@ -795,12 +795,12 @@ fn main() {
 
 Each is logged once per app, with what to do. If a log shows one:
 
-- "No active camera has SmokeCamera": add `SmokeCamera` to the `Camera3d` that should see smoke.
+- "No active camera has SmokeCamera": add `SmokeCamera` to the `Camera3d` that should see smoke, fires and shockwaves.
 - "SmokeCamera is on an orthographic camera": use a perspective projection there, or crystal smoke.
 - "The camera … has its own AmbientLight" or "… is lit by an environment map": set `SmokeSettings::ambient_override`.
 - "SmokeCamera::budget_ms needs GPU timings": add `RenderDiagnosticsPlugin`, on Vulkan or DX12.
 - "… directional lights have SmokeSun" or "… directional lights and none has SmokeSun": keep `SmokeSun` on exactly one.
-- "A smoke popped with no level": mark the level's meshes, floor included, with `SmokeObstacle`, or insert a `SmokeLevel` before smokes pop; for open ground on purpose, `SmokeLevel::new(FlatGround::new(height, UpAxis::Y))`.
+- "A smoke popped with no level" or "A blast went off with no level": mark the level's meshes, floor included, with `SmokeObstacle`, or insert a `SmokeLevel` before smokes pop and blasts are spawned; for open ground on purpose, `SmokeLevel::new(FlatGround::new(height, UpAxis::Y))`.
 - "A smoke's box source …", "A smoke's line source …" or "A smoke asks for a volume of …, more than its fill grid holds": a smaller source or several smokes, or a larger `grid_dims` or `voxel_size`.
 - "A smoke popped inside solid level geometry": pop smokes in open air, on or just above the floor. If every smoke does this, check that the level's meshes face outwards.
 - "More smokes are alive than Tuning::max_clouds": fewer at once, or a larger `max_clouds` (past 32, crystal smoke only).

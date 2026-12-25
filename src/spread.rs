@@ -23,7 +23,9 @@ use bevy::{
 use smokescreen::{CloudSpec, Level, Units};
 
 use crate::{
-    Fireball, SharedLevel, Shockwave, Smoke, SmokeClock, SmokeConfig, SmokeLevel, SmokeWorld, obstacles::ObstacleBuild,
+    Fireball, SharedLevel, Shockwave, Smoke, SmokeClock, SmokeConfig, SmokeLevel, SmokeWorld, StandIn,
+    obstacles::ObstacleBuild,
+    setup::{Mistake, SetupWarnings},
 };
 
 /// When a [`Fireball`](crate::Fireball) or a [`Shockwave`](crate::Shockwave)
@@ -607,8 +609,14 @@ pub(crate) fn set_off<T: Spreads>(
     }
 }
 
-/// Works out the way of each new one, off the main thread. Only for drawing.
-pub(crate) fn find_ways<T: Spreads>(mut blasts: Query<(&T, &mut Spread<T>)>, world: Res<SmokeWorld>) {
+/// Works out the way of each new one, on a worker thread (Bevy has none in a
+/// browser: there it's done in one go between two frames). Only for drawing.
+pub(crate) fn find_ways<T: Spreads>(
+    mut blasts: Query<(&T, &mut Spread<T>)>,
+    world: Res<SmokeWorld>,
+    stand_in: Res<StandIn>,
+    warnings: Res<SetupWarnings>,
+) {
     for (blast, mut spread) in &mut blasts {
         if spread.way.is_some() {
             continue;
@@ -619,6 +627,12 @@ pub(crate) fn find_ways<T: Spreads>(mut blasts: Query<(&T, &mut Spread<T>)>, wor
                 spread.working = None;
             }
             continue;
+        }
+        if Arc::ptr_eq(world.level(), &stand_in.0) {
+            warnings.warn(Mistake::NoLevel, || {
+                "A blast went off with no level: fires and shockwaves only know a flat ground at height 0 and pass through walls. Mark the level's meshes, floor included, with SmokeObstacle, or insert a SmokeLevel before blasts are spawned. For open ground on purpose, insert SmokeLevel::new(FlatGround::new(height, UpAxis::Y))."
+                    .into()
+            });
         }
         let config = world.config();
         let (units, level_voxel, level) = (config.units, config.tuning.voxel_size, world.level().clone());
