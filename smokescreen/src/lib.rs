@@ -18,7 +18,8 @@
 //!   function of its [`CloudSpec`] (origin, pop tick, seed, style, source,
 //!   volume, timeline), the [`Level`], the [`Tuning`] and `t`.
 //! - **Holes.** Bullets and explosions are events with a tick too
-//!   ([`Smokes::bullet`], [`Smokes::explosion`]); `Tuning::holes = None` turns
+//!   ([`Smokes::bullet`], [`Smokes::explosion`],
+//!   [`Smokes::crisp_explosion`]); `Tuning::holes = None` turns
 //!   them off. [`Smokes::impacts`] gives back every one a world keeps, as it
 //!   was given, for a late joiner.
 //! - **The rule.** [`Smokes::occlusion`] is the amount of cloud along a

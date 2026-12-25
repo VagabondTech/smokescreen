@@ -68,6 +68,11 @@ fn specs_and_impacts_come_back_exactly() {
             radius: Some(-0.0),
             tick: 77,
         },
+        Impact::CrispExplosion {
+            center: odd,
+            radius: Some(4.5),
+            tick: 78,
+        },
     ];
     for impact in &impacts {
         let (back, bytes) = round_trip(impact);
@@ -103,6 +108,7 @@ fn a_late_joiner_fed_from_bytes_agrees() {
         }
         if tick % 61 == 0 {
             server.explosion(point(&mut rng), (tick % 2 == 0).then_some(90.0), tick);
+            server.crisp_explosion(point(&mut rng), Some(180.0), tick + 7);
         }
         server.advance(tick);
     }

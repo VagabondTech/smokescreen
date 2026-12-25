@@ -2845,7 +2845,7 @@ fn agreement_run(
                 virtual_time.pause();
                 if let Some((explosion, ago)) = &run.blast {
                     let went_off = clock.tick - (ago * world.config().tick_rate) as u64;
-                    world.explosion(explosion.center, explosion.radius, went_off);
+                    world.crisp_explosion(explosion.center, explosion.radius, went_off);
                 }
                 // What the report needs to know: the amount of full-density
                 // cloud a volumetric smoke's light passes through is

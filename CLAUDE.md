@@ -90,10 +90,10 @@ cargo run --example presets                 # every preset and look; also basic,
    line and a box source, holes, metres and Z-up inches, the exact and core
    facet rules, both volumetric steps); the metres and inches runs again
    under the chord rule, apart (`EXPECTED_CHORDS`, so adding that rule left
-   `EXPECTED` alone), and with explosions that walls stop
-   (`EXPECTED_WALLS`); and separately a level voxelised from meshes with
-   clouds filled in it (`EXPECTED_MESHES`).
-   All four must match on every platform. If you change results on purpose,
+   `EXPECTED` alone), with explosions that walls stop (`EXPECTED_WALLS`) and
+   with crisp ones (`EXPECTED_CRISP`); and separately a level voxelised from
+   meshes with clouds filled in it (`EXPECTED_MESHES`).
+   All five must match on every platform. If you change results on purpose,
    re-record them and check them on x86-64 *and* aarch64 (CI runs macOS ARM,
    Linux and Windows).
    Locally, aarch64 under emulation:
@@ -123,8 +123,10 @@ cargo run --example presets                 # every preset and look; also basic,
    falls a little differently from step to step:
    `tools/fairness.py --volumetric` fails if more than 1 % of a view's smoke
    pixels let 0.3 more of the scene through than at the best step; the
-   demo's views reach 0.65 %, the far smoke mid-fade at the cheapest step,
-   and 0.98 % with a grenade's clearing in it, `SMOKE_DEMO_SWEEP_BLAST`).
+   demo's views reach 0.65 %, the far smoke mid-fade at the cheapest step.
+   With a blast's clearing in it, `SMOKE_DEMO_SWEEP_BLAST`, that smoke is
+   down to some hundred pixels, and passes 1 % at a few moments, 1.35 % at
+   most: judge a change by several of them).
    Then against the rule: the faceted and crystal pictures never show
    through anything the rule blocks. The volumetric noise does, most while a
    cloud fades or a blast thins it, unless
@@ -140,7 +142,10 @@ cargo run --example presets                 # every preset and look; also basic,
    and convert per view.
 7. **Holes are events with ticks.** Renderers read hole shapes from
    `CloudState::holes` (and crystal puff sizes from `CloudState::live`);
-   never re-implement the timing curves in shaders.
+   never re-implement the timing curves in shaders. Volumetric holes are
+   drawn with `HoleShape::drawn_edge`: a crisp explosion's edge a little
+   further in than the rule's, as the voxels round it off and the rule would
+   block what shows through.
 8. **Samples skip solid voxels.** Volumetric density is the trilinear
    average of the *open* voxels' densities only (`grid::sample_open` over
    the cloud's `DensityTable`: density per voxel first, then interpolated,

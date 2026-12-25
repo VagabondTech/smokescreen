@@ -485,13 +485,13 @@ fn hole_key(kind: &HoleKind) -> u64 {
             end.y.to_bits(),
             end.z.to_bits(),
         ],
-        HoleKind::Explosion { center, radius } => [
+        HoleKind::Explosion { center, radius, crisp } => [
             2,
             center.x.to_bits(),
             center.y.to_bits(),
             center.z.to_bits(),
             radius.to_bits(),
-            0,
+            crisp as u32,
             0,
         ],
     };
@@ -920,10 +920,16 @@ impl<L: Level> Smokes<L> {
         self.impact(Impact::Explosion { center, radius, tick });
     }
 
-    /// A bullet or an explosion: what [`Self::bullet`] or
-    /// [`Self::explosion`] does with its fields. Ignored when holes are off.
-    /// For catching up from [`Self::impacts`], whatever kinds of impact a
-    /// later version adds.
+    /// [`Self::explosion`] with a crisp edge, opening right behind the
+    /// shockwave: see [`Impact::CrispExplosion`]. Ignored when holes are off.
+    pub fn crisp_explosion(&mut self, center: Vec3, radius: Option<f32>, tick: u64) {
+        self.impact(Impact::CrispExplosion { center, radius, tick });
+    }
+
+    /// A bullet or an explosion: what [`Self::bullet`], [`Self::explosion`]
+    /// or [`Self::crisp_explosion`] does with its fields. Ignored when holes
+    /// are off. For catching up from [`Self::impacts`], whatever kinds of
+    /// impact a later version adds.
     pub fn impact(&mut self, impact: Impact) {
         let units = self.config.units;
         let Some(holes) = self.internal.holes else {
@@ -934,10 +940,13 @@ impl<L: Level> Smokes<L> {
                 start: units.to_internal(start),
                 end: units.to_internal(end),
             },
-            Impact::Explosion { center, radius, .. } => HoleKind::Explosion {
-                center: units.to_internal(center),
-                radius: radius.map_or(holes.explosion_radius, |r| units.length_to_internal(r)),
-            },
+            Impact::Explosion { center, radius, .. } | Impact::CrispExplosion { center, radius, .. } => {
+                HoleKind::Explosion {
+                    center: units.to_internal(center),
+                    radius: radius.map_or(holes.explosion_radius, |r| units.length_to_internal(r)),
+                    crisp: matches!(impact, Impact::CrispExplosion { .. }),
+                }
+            }
         };
         let entry = HoleEntry {
             tick: impact.tick(),
@@ -1104,7 +1113,7 @@ impl<L: Level> Smokes<L> {
         };
         let rate = self.config.tick_rate;
         for h in self.holes.iter_mut().take_while(|h| h.tick <= tick) {
-            let HoleKind::Explosion { center, radius } = h.kind else {
+            let HoleKind::Explosion { center, radius, .. } = h.kind else {
                 continue;
             };
             if h.kind.shape((tick - h.tick) as f32 / rate, &settings).is_none() {

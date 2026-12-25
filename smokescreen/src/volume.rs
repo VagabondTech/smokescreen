@@ -183,7 +183,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        grid::{EMPTY_VOXEL, occupancy},
+        CloudSpec, Config, FlatGround, Smokes, Style, Units,
+        grid::{EMPTY_VOXEL, occupancy, sample_open},
         math::hash_u32,
         timeline::shape_density,
     };
@@ -254,6 +255,78 @@ mod tests {
                 assert!((got - want).abs() < 1e-5, "{got} against {want} at {p:?}");
                 assert_eq!(with_cells.density(p).to_bits(), got.to_bits(), "at {p:?}");
             }
+        }
+    }
+
+    /// A renderer cuts smoke voxel by voxel, in bytes, and the GPU fills in
+    /// between. Drawn that way (`HoleShape::drawn_edge`), a crisp edge still
+    /// hides what the rule blocks: of the lines it only just blocks, few have
+    /// less cloud in the picture than that takes. Drawn where the rule has
+    /// it, far more would. Nor does it hide much that the rule leaves open.
+    #[test]
+    fn a_crisp_edge_drawn_by_voxels_hides_what_the_rule_blocks() {
+        // A grenade's clearing in the middle of a smoke, open and closing,
+        // and a bomb's from beside it.
+        let (inside, beside) = (Vec3::Y * 0.1, Vec3::new(-8.0, 0.1, 0.0));
+        for (center, radius, after) in [(inside, 4.5, 64), (inside, 4.5, 320), (beside, 14.0, 64)] {
+            let mut smokes = Smokes::new(Config::new(Units::default(), 128.0), FlatGround::default());
+            smokes.pop(CloudSpec::new(Vec3::ZERO, 0, 5, Style::Volumetric));
+            smokes.crisp_explosion(center, Some(radius), 512);
+            let threshold = smokes.config().tuning.sight_threshold;
+            let view = smokes.view(512 + after);
+            let field = view.clouds().next().and_then(|c| c.volume_field()).expect("a cloud");
+            let (grid, hole) = (field.grid, field.holes[0]);
+            let baked = |(inner, outer): (f32, f32)| -> Vec<u8> {
+                let hole = HoleShape { inner, outer, ..hole };
+                let d = grid.dims;
+                let byte = |i: u32| {
+                    let at = UVec3::new(i % d.x, i / d.x % d.y, i / (d.x * d.y));
+                    let center = grid.min + (at.as_vec3() + 0.5) * grid.voxel_size;
+                    let density = field.density.values()[grid.distance[i as usize] as usize];
+                    (density * hole_attenuation(center, &[hole]) * 255.0).round() as u8
+                };
+                (0..d.x * d.y * d.z).map(byte).collect()
+            };
+            let drawn = baked(hole.drawn_edge(grid.voxel_size));
+            let undrawn = baked((hole.inner, hole.outer));
+            let unit: [f32; 256] = core::array::from_fn(|byte| byte as f32 / 255.0);
+            let sample = |voxels: &[u8], p| {
+                let (min, size) = (grid.min, grid.voxel_size);
+                sample_open(voxels, &unit, &grid.occupancy, min, size, grid.dims, p)
+            };
+            let (mut blocked, mut thinner, mut thinner_undrawn, mut open, mut thicker) = (0, 0, 0, 0, 0);
+            for k in 0..20_000u32 {
+                let r = |s: u32| (hash_u32(k.wrapping_mul(7) ^ s) >> 8) as f32 / (1u32 << 24) as f32;
+                // From somewhere round the smoke through it, to the ground.
+                let away = Vec3::new(r(1) - 0.5, 0.0, r(2) - 0.5).normalize_or(Vec3::X);
+                let eye = away * (4.0 + 12.0 * r(3)) + Vec3::Y * (1.0 + r(4));
+                let at = Vec3::new(8.0 * r(5) - 4.0, 0.1 + 3.4 * r(6), 8.0 * r(7) - 4.0);
+                let dir = (at - eye).normalize();
+                let len = if dir.y < -0.01 { -eye.y / dir.y } else { 30.0 };
+                let mut rule = 0.0;
+                field.amount(eye, dir, 0.0, len, &mut rule, &|_| false);
+                let picture = |voxels: &[u8]| {
+                    let n = (len / 0.03).ceil();
+                    let along = |i: u32| eye + dir * ((i as f32 + 0.5) * len / n);
+                    (0..n as u32).map(|i| sample(voxels, along(i))).sum::<f32>() * len / n
+                };
+                if (threshold..1.1 * threshold).contains(&rule) {
+                    blocked += 1;
+                    thinner += (picture(&drawn) < 0.99 * threshold) as u32;
+                    thinner_undrawn += (picture(&undrawn) < 0.99 * threshold) as u32;
+                } else if (0.8 * threshold..0.9 * threshold).contains(&rule) {
+                    open += 1;
+                    thicker += (picture(&drawn) >= threshold) as u32;
+                }
+            }
+            let what = format!("radius {radius}, {after} ticks after");
+            assert!(blocked > 200 && open > 200, "{what}: {blocked} blocked, {open} open");
+            assert!(20 * thinner < blocked, "{what}: {thinner} of {blocked} thinner");
+            assert!(
+                3 * thinner < thinner_undrawn,
+                "{what}: {thinner}, not {thinner_undrawn}"
+            );
+            assert!(50 * thicker < open, "{what}: {thicker} of {open} thicker");
         }
     }
 }

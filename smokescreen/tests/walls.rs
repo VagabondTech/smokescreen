@@ -534,16 +534,21 @@ fn amounts<L: Level>(smokes: &mut Smokes<L>, units: Units, tick: u64) -> Vec<u32
 fn explosions_leave_smokes_behind_walls_alone() {
     let (tick, blast) = (5 * 128, 4 * 128 + 64);
     for style in [Style::Volumetric, Style::Faceted, Style::Crystal] {
-        let after = |config: Config, explosion: Option<Vec3>| {
+        let after = |config: Config, explosion: Option<Vec3>, crisp: bool| {
             let mut smokes = Smokes::new(config, common::level());
             // Inside the room behind the doorway.
             smokes.pop(CloudSpec::new(Vec3::new(3.0, 0.0, 9.0), 0, 5, style));
             if let Some(at) = explosion {
-                smokes.explosion(at, Some(8.0), blast);
+                let radius = Some(8.0);
+                if crisp {
+                    smokes.crisp_explosion(at, radius, blast);
+                } else {
+                    smokes.explosion(at, radius, blast);
+                }
             }
             amounts(&mut smokes, Units::METRES_Y_UP, tick)
         };
-        let calm = after(config(), None);
+        let calm = after(config(), None, false);
         for (place, at, stopped) in [
             ("inside the room", Vec3::new(-3.0, 0.1, 10.0), false),
             ("in front of the doorway", Vec3::new(0.0, 0.1, 3.0), false),
@@ -555,13 +560,15 @@ fn explosions_leave_smokes_behind_walls_alone() {
                 true,
             ),
         ] {
-            let through = after(config(), Some(at));
-            assert!(through != calm, "{style:?}: a blast {place} does nothing");
-            let with_walls = after(stopped_by_walls(config()), Some(at));
-            assert!(
-                with_walls == if stopped { &calm } else { &through }.clone(),
-                "{style:?}: a blast {place}"
-            );
+            for crisp in [false, true] {
+                let through = after(config(), Some(at), crisp);
+                assert!(through != calm, "{style:?}: a blast {place} does nothing");
+                let with_walls = after(stopped_by_walls(config()), Some(at), crisp);
+                assert!(
+                    with_walls == if stopped { &calm } else { &through }.clone(),
+                    "{style:?}: a blast {place}, crisp: {crisp}"
+                );
+            }
         }
     }
 }

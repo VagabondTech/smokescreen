@@ -954,18 +954,8 @@ mod tests {
             .collect();
         let bins = Bins::build(&puffs, 0.3, 0.6);
         let holes = vec![
-            HoleShape {
-                a: Vec3::new(-1.0, 1.2, 1.0),
-                b: Vec3::new(4.0, 1.5, 1.6),
-                radius: 0.38,
-                strength: 1.0,
-            },
-            HoleShape {
-                a: Vec3::new(2.0, 2.0, 2.0),
-                b: Vec3::new(2.0, 2.0, 2.0),
-                radius: 0.9,
-                strength: 0.8,
-            },
+            HoleShape::soft(Vec3::new(-1.0, 1.2, 1.0), Vec3::new(4.0, 1.5, 1.6), 0.38, 1.0),
+            HoleShape::soft(Vec3::splat(2.0), Vec3::splat(2.0), 0.9, 0.8),
         ];
         (puffs, live, bins, holes)
     }
@@ -1082,12 +1072,7 @@ mod tests {
         let holes: Vec<HoleShape> = (0..41)
             .map(|i| {
                 let c = Vec3::new(i as f32 * 0.25 + if i % 3 == 0 { 0.05 } else { 0.0 }, 0.0, 0.0);
-                HoleShape {
-                    a: c,
-                    b: c,
-                    radius: 0.08,
-                    strength: 1.0,
-                }
+                HoleShape::soft(c, c, 0.08, 1.0)
             })
             .collect();
         let (ro, rd) = (Vec3::new(-1.0, 0.0, 0.0), Vec3::X);
