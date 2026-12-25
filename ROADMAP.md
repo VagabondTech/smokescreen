@@ -151,6 +151,14 @@ both).
 
 The README's tables come from `cargo bench -p smokescreen`. The weak spots:
 
+- **A fire's frame time.** Close up at the best step a bomb's costs 1.9 ms
+  on an Apple M4, about three times a smoke's, for about a second, and
+  every fire in view adds its own. 1.6 ms of it is the march, at half
+  resolution. At a quarter, as the smoke marches that close, it costs
+  about half, but the jitter's grain shows: finer steps near the skin, or
+  smoothing the grain in the composite, may make up for that. Working out
+  the smoke's light takes 0.3 ms of the march, and looking for smokes in
+  front next to nothing without any.
 - **Volumetric frame time.** Close up at the best step, the smoke now
   costs 0.75 ms on an Apple M4 (5.6 in 0.1.1): each smoke gets a dispatch
   of its own, the composite reads depth only where the smoke texels

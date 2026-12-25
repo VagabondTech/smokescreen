@@ -46,7 +46,8 @@
 //!    resolution. Crystal smokes are ordinary meshes, one entity per puff,
 //!    drawn and shadowed by Bevy's PBR renderer.
 //!
-//! One dial per camera sets the cost of volumetric and faceted smoke:
+//! One dial per camera sets the cost of volumetric and faceted smoke, and of
+//! fire:
 //! [`SmokeCamera::quality`], or [`SmokeCamera::budget_ms`] to turn it
 //! automatically to fit a millisecond budget. See [`quality`].
 //!
@@ -780,7 +781,8 @@ pub struct SmokeCamera {
     /// step the budget controller may use.
     pub quality: f32,
     /// Keep this camera's smoke passes under this many milliseconds of GPU
-    /// time by turning the dial every frame. Needs
+    /// time by turning the dial every frame. Fires and shockwaves come on top:
+    /// they're over too soon to steer by. Needs
     /// `bevy::render::diagnostic::RenderDiagnosticsPlugin` for GPU timings.
     pub budget_ms: Option<f32>,
     /// Vary the step jitter every frame. Turn on with TAA, which then

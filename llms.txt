@@ -262,7 +262,7 @@ fn time_is_up(mut fires: Query<&mut Fireball, With<Bomb>>, mut waves: Query<&mut
 }
 ```
 
-`Fireball::fuel()` is a burning car's, which swells and rolls instead of being thrown out. `with_force` is what's between them: 0 burns, 1 explodes. `with_volume` (cubic world units), `with_times` (seconds burning, seconds until its smoke is gone), `with_soot` (its smoke's colour) and `with_seed` shape a fire; `with_reach` (world units, seconds to get there) and `with_strength` a shockwave. The entities despawn when they're over, unless `despawn_when_done` is false.
+`Fireball::fuel()` is a burning car's, which swells and rolls instead of being thrown out. `with_force` is what's between them: 0 burns, 1 explodes. `with_volume` (cubic world units), `with_times` (seconds burning, seconds until its smoke is gone), `with_soot` (its smoke's colour) and `with_seed` shape a fire; `with_reach` (world units, seconds to get there) and `with_strength` a shockwave. The entities despawn when they're over, unless `despawn_when_done` is false. On an Apple M4 at 1920×1080 a bomb's fire adds 1 to 2 ms a frame for about a second, a grenade's 0.2 to 0.3 ms, and a shockwave up to 0.9 ms; every fire in view adds its own.
 
 ### Bot line of sight and muffled sound
 
