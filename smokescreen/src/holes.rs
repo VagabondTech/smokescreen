@@ -25,6 +25,18 @@ pub struct HoleSettings {
     pub explosion_refill: f32,
     /// Fraction of density removed at the centre of an explosion.
     pub explosion_strength: f32,
+    /// Whether an explosion also clears clouds behind walls, such as one in
+    /// the next room. `true` by default. With `false`, it leaves a cloud
+    /// alone unless a straight line from where it went off reaches some of it
+    /// within the radius. That's one answer for the whole cloud: one that
+    /// hangs on both sides of a wall clears on both. An explosion more than a
+    /// few voxels deep in something solid clears nothing.
+    ///
+    /// It's worked out once for each cloud near each explosion. Behind a wall
+    /// that can take thousands of [`Level::is_blocked`](crate::Level::is_blocked)
+    /// queries at once: if yours are slow, voxelise the level first
+    /// ([`VoxelObstacles::from_level`](crate::VoxelObstacles::from_level)).
+    pub explosion_through_walls: bool,
 }
 
 impl HoleSettings {
@@ -38,6 +50,7 @@ impl HoleSettings {
             explosion_hold: 0.5,
             explosion_refill: 5.0,
             explosion_strength: 0.98,
+            explosion_through_walls: true,
         }
     }
 

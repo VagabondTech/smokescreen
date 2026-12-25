@@ -3,8 +3,9 @@
 //! segment queries over their lifetimes (with bullets and explosions along
 //! the way) and hash every result; in metres, in Z-up inches, and once more
 //! with the faceted core rule and volumetric samples half a voxel apart; and
-//! apart from those, with the faceted chord rule. The hashes must be the
-//! same on every platform the game ships on: run this in CI on each.
+//! apart from those, with the faceted chord rule, and with explosions that
+//! walls stop. The hashes must be the same on every platform the game ships
+//! on: run this in CI on each.
 
 mod common;
 
@@ -36,6 +37,11 @@ fn run(units: Units, rule: FacetRule, steps: VolumeSteps, hash: &mut Fnv) -> u32
     let mut config = Config::new(units, 128.0);
     config.tuning.facet_rule = rule;
     config.tuning.volume_steps = steps;
+    run_with(config, hash)
+}
+
+fn run_with(config: Config, hash: &mut Fnv) -> u32 {
+    let units = config.units;
     let mut smokes = Smokes::new(config, common::level_in(units));
     let pops = common::pops();
     let mut ids = Vec::new();
@@ -138,6 +144,28 @@ fn determinism_hash_chords() {
     println!("chord rule determinism hash: {:#018x}", hash.0);
     if EXPECTED_CHORDS != 0 {
         assert_eq!(hash.0, EXPECTED_CHORDS, "results differ from the recorded platform");
+    }
+}
+
+/// Recorded on aarch64-apple-darwin, like `EXPECTED`. The runs whose
+/// explosions walls stop have a hash of their own too.
+const EXPECTED_WALLS: u64 = 0x3b5a_a798_dd46_b0ab;
+
+/// Explosions that walls stop (`HoleSettings::explosion_through_walls` off),
+/// wide enough that each is near several clouds.
+#[test]
+fn determinism_hash_walls() {
+    let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
+    for units in [Units::METRES_Y_UP, common::z_up_inches()] {
+        let mut config = Config::new(units, 128.0);
+        let holes = config.tuning.holes.as_mut().unwrap();
+        holes.explosion_radius *= 3.0;
+        holes.explosion_through_walls = false;
+        assert_eq!(run_with(config, &mut hash), 10_000);
+    }
+    println!("determinism hash with walls that stop explosions: {:#018x}", hash.0);
+    if EXPECTED_WALLS != 0 {
+        assert_eq!(hash.0, EXPECTED_WALLS, "results differ from the recorded platform");
     }
 }
 

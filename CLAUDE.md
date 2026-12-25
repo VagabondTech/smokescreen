@@ -90,11 +90,12 @@ cargo run --example presets                 # every preset and look; also basic,
    line and a box source, holes, metres and Z-up inches, the exact and core
    facet rules, both volumetric steps); the metres and inches runs again
    under the chord rule, apart (`EXPECTED_CHORDS`, so adding that rule left
-   `EXPECTED` alone); and separately a level voxelised from meshes with
-   clouds filled in it.
-   `EXPECTED`, `EXPECTED_CHORDS` and `EXPECTED_MESHES` must match on every
-   platform. If you change results on purpose, re-record them and check
-   them on x86-64 *and* aarch64 (CI runs macOS ARM, Linux and Windows).
+   `EXPECTED` alone), and with explosions that walls stop
+   (`EXPECTED_WALLS`); and separately a level voxelised from meshes with
+   clouds filled in it (`EXPECTED_MESHES`).
+   All four must match on every platform. If you change results on purpose,
+   re-record them and check them on x86-64 *and* aarch64 (CI runs macOS ARM,
+   Linux and Windows).
    Locally, aarch64 under emulation:
    ```sh
    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
@@ -154,9 +155,10 @@ cargo run --example presets                 # every preset and look; also basic,
    thing, and `VoxelObstacles` must keep answering `is_blocked` and
    `is_inside` exactly as its source would at the tuning's voxel size: the
    fill asks at points computed from each voxel's lattice index in the
-   caller's units (`FillJob::level_center`), and `VoxelObstacles` computes
-   its cells' centres the same way (`Lattice::centre`); keep the two in
-   step to the last bit. `tests/walls.rs` covers all of it.
+   caller's units (`fill::level_center`; `reach.rs` asks there too), and
+   `VoxelObstacles` computes its cells' centres the same way
+   (`Lattice::centre`); keep the two in step to the last bit.
+   `tests/walls.rs` covers all of it.
 9. **Every cloud that counts is drawn.** `Tuning::max_clouds` (default 32)
    caps the clouds the rule counts; the renderer has 32 slots. Crystal
    clouds need no slot.
@@ -172,6 +174,7 @@ cargo run --example presets                 # every preset and look; also basic,
 | `smokescreen/src/facets.rs` | Polyhedra, puffs, bins, the blended faceted SDF and its exact integrator |
 | `smokescreen/src/chords.rs` | Crystal, faceted-chord and faceted-core rules: exact chords through convex pieces; `ChordBounds`, the exact faceted rule's bounds for `blocks_sight`; `hole_spans`, the holes along a line |
 | `smokescreen/src/holes.rs`, `timeline.rs` | Hole events (`Impact`, as given) and shapes; a cloud's life, the density model and `DensityTable` |
+| `smokescreen/src/reach.rs` | Whether an explosion has a straight line to a cloud (`HoleSettings::explosion_through_walls` off) |
 | `smokescreen/src/level.rs` | `Level` trait, `FlatGround`, `BoxObstacles`, `VoxelObstacles` (from boxes, a closure or triangles, with winding numbers for which side of a mesh is solid; to and from bytes) |
 | `smokescreen/src/light.rs` | Sun and sky visibility per voxel, for renderers |
 | `smokescreen/tests/` | `fill`, `queries` (late joiners too), `styles`, `walls`, `determinism`, `serde` (only with the feature) |

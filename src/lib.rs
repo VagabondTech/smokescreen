@@ -737,7 +737,8 @@ pub struct SmokeBullet {
 }
 
 /// An explosion inside or near smoke: a cleared sphere that refills over
-/// about 5 s. It opens lines of sight until then, and walls don't stop it.
+/// about 5 s. It opens lines of sight until then. Walls don't stop it, unless
+/// [`HoleSettings::explosion_through_walls`] is off.
 ///
 /// [`SmokeExplosion::grenade`] and [`SmokeExplosion::bomb`] go with the
 /// presets of [`Fireball`] and [`Shockwave`]:

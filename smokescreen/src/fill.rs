@@ -391,6 +391,14 @@ enum Stage {
     Done,
 }
 
+/// The centre of a voxel of the world lattice in the caller's units and
+/// frame, as the level is asked about it: from its index, so it is the very
+/// point [`crate::VoxelObstacles`] asks its source about.
+#[inline]
+pub(crate) fn level_center(voxel: IVec3, level_voxel: f32, units: &Units) -> Vec3 {
+    units.dir_from_internal((voxel.as_vec3() + 0.5) * level_voxel)
+}
+
 /// The level, seen in the internal frame.
 struct Probe<'a, L: Level + ?Sized> {
     level: &'a L,
@@ -607,13 +615,11 @@ impl FillJob {
         self.min + (c.as_vec3() + 0.5) * self.v
     }
 
-    /// A voxel's centre in the caller's units and frame, as the level is
-    /// asked about it: from its index on the world lattice, so it is the
-    /// very point [`crate::VoxelObstacles`] asks its source about.
+    /// A voxel's centre as the level is asked about it (see
+    /// [`level_center`]).
     #[inline]
     fn level_center<L: Level + ?Sized>(&self, c: IVec3, probe: &Probe<L>) -> Vec3 {
-        let lattice = ((self.first + c).as_vec3() + 0.5) * self.spec.level_voxel;
-        probe.units.dir_from_internal(lattice)
+        level_center(self.first + c, self.spec.level_voxel, probe.units)
     }
 
     /// Is a voxel solid? The outermost layer always is, so trilinear
