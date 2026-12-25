@@ -315,6 +315,18 @@ cargo run --example presets                 # every preset and look; also basic,
   timings (`every_blast_in_view_is_in_the_timings`). Every game compiles their
   pipelines on a camera's first frame, blasts or no blasts: only make those
   the camera uses (`a_blast_in_view_is_marched_until_it_is_over` counts them).
+- Up close a fire is marched at a quarter of the resolution whatever the
+  dial says, and an average over 3x3 rays evens its grain out before the
+  composite (`resolution` in `src/render/fire.rs`, `fire_smooth.wesl`). Two
+  things hold that up. Its skin must be deep enough in the march's pixels
+  (`SKIN_PIXELS`): thinner, the average is less true than half the resolution
+  with its grain. And the jitter must be interleaved gradient noise: a 3x3
+  magic square of shares, exactly even over any nine rays, showed as a comb
+  of teeth wherever a fire meets the ground at a slant. To judge a change to
+  a fire's look, hold it still and compare it with a march of far shorter
+  steps that skips nothing, also with walls in it and under a roof that isn't
+  drawn. The grain moves with the fire's age, so two clips compare only at
+  the same tick.
 - Crystal puffs are plugin-owned entities (`CrystalPuff`). `sync_crystals`
   runs after transform propagation, so it writes `GlobalTransform` itself.
   It runs before Bevy's `VisibilityPropagate`, `CalculateBounds` and

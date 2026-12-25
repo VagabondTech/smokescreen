@@ -804,6 +804,7 @@ pub(crate) fn build(app: &mut App, config: SmokeConfig, uploads: SmokeUploads) -
     embedded_asset!(app, "shaders/smoke_facet_composite.wesl");
     embedded_asset!(app, "shaders/smoke_depth.wesl");
     embedded_asset!(app, "shaders/fire_march.wesl");
+    embedded_asset!(app, "shaders/fire_smooth.wesl");
     embedded_asset!(app, "shaders/shock_march.wesl");
     embedded_asset!(app, "shaders/shock_bend.wesl");
 
@@ -883,8 +884,12 @@ pub(crate) fn build(app: &mut App, config: SmokeConfig, uploads: SmokeUploads) -
     true
 }
 
-fn fire_shader(asset_server: &AssetServer) -> Handle<Shader> {
-    load_embedded_asset!(asset_server, "shaders/fire_march.wesl")
+/// What marches fires, and what evens their grain out.
+fn fire_shaders(asset_server: &AssetServer) -> [Handle<Shader>; 2] {
+    [
+        load_embedded_asset!(asset_server, "shaders/fire_march.wesl"),
+        load_embedded_asset!(asset_server, "shaders/fire_smooth.wesl"),
+    ]
 }
 
 /// How shockwaves bend the light, and what bends the picture by it.
@@ -2770,7 +2775,12 @@ mod tests {
     }
 
     /// What draws fires and shockwaves, but for the smoke's own composite.
-    const BLAST_PIPELINES: [&str; 3] = ["fire_march_pipeline", "shock_march_pipeline", "shock_bend_pipeline"];
+    const BLAST_PIPELINES: [&str; 4] = [
+        "fire_march_pipeline",
+        "fire_smooth_pipeline",
+        "shock_march_pipeline",
+        "shock_bend_pipeline",
+    ];
 
     /// Runs frames until the ways of this many fires and waves are found.
     fn until_found(app: &mut App, fires: usize, waves: usize) {
@@ -2797,6 +2807,13 @@ mod tests {
         let mut waves = world.query::<&shockwave::ViewWaves>();
         let waves = waves.iter(world).map(shockwave::ViewWaves::count).sum();
         (fires, waves)
+    }
+
+    /// How many of the fires the camera draws have their grain evened out.
+    fn fires_evened_out(app: &mut App) -> usize {
+        let world = app.sub_app_mut(RenderApp).world_mut();
+        let mut fires = world.query::<&fire::ViewFires>();
+        fires.iter(world).map(fire::ViewFires::smooth_count).sum()
     }
 
     /// A fire and a shockwave in view are drawn from the frame they go off to
@@ -2832,6 +2849,10 @@ mod tests {
                 // The clock counts whole ticks, so it may be a frame out.
                 if ![11, 12, 23, 24].contains(&frame) {
                     assert_eq!(blasts_drawn(&mut app), drawn, "{msaa:?}: frame {frame}");
+                }
+                // From 10 m away its skin is soon many pixels deep.
+                if (2..=20).contains(&frame) {
+                    assert_eq!(fires_evened_out(&mut app), 1, "{msaa:?}: frame {frame}");
                 }
             }
             assert_eq!(

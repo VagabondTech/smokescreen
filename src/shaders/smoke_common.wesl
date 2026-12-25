@@ -94,13 +94,15 @@ struct SmokeView {
     march: vec4<f32>,
     // smoke-buffer rectangle to march: min.xy, max.xy (exclusive)
     rect: vec4<u32>,
-    // x: max steps, y: jitter frame, z: the slot a SINGLE_SMOKE march reads
+    // x: max steps, y: jitter frame, z: the slot a SINGLE_SMOKE march reads.
+    // A fire's y: 1 if its grain is evened out (`fire_smooth.wesl`)
     params: vec4<u32>,
     // Faceted. x: coarse divisor, y: max steps, z: shadow steps, w: flags
     // (one of them for the volumetric composite)
     facet: vec4<u32>,
     // Faceted. x: hit tolerance (pixels), y: angle of one pixel (radians),
-    // z: shading tolerance
+    // z: shading tolerance. A fire's x: how far off its far side is (m), y:
+    // angle of one pixel of its march
     facet_f: vec4<f32>,
     // Faceted coarse rectangle: min.xy, max.xy (exclusive), coarse pixels
     facet_rect: vec4<u32>,
@@ -115,6 +117,11 @@ const FLAG_DEBUG_TRANSMITTANCE: u32 = 8u;
 // What was marched is as the screen shows it already (a fire, on an LDR
 // camera): the composite leaves its brightness alone.
 const FLAG_AS_SHOWN: u32 = 16u;
+
+// What a fire's march adds to how much of the scene shows, where the scene
+// stopped the ray before it had seen all of the fire: that pixel hangs on how
+// far off the scene is there. `fire_smooth.wesl` takes it off again.
+const STOPPED: f32 = 2.0;
 
 // smoothstep with a well-defined result for any edge order.
 fn sstep(e0: f32, e1: f32, x: f32) -> f32 {

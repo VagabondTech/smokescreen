@@ -17,6 +17,10 @@
 // within a few steps of its surface. Deep inside it is hot, its skin is
 // cooler, and what has gone dark is smoke, lit by the sun and the sky.
 //
+// Neighbouring rays start at different shares of a step, so that its length
+// shows as grain and not as bands. Where the fire's skin is many pixels deep,
+// `fire_smooth.wesl` evens the grain out.
+//
 // It's laid over the smokes' picture, so a ray that found fire then goes back
 // over the way there, and adds up the smoke that hides it.
 //
@@ -24,8 +28,8 @@
 // frame.
 
 import package::shaders::smoke_common::{
-    SmokeGlobals, SmokeSlot, SmokeView, FLAG_AS_SHOWN, STYLE_FACETED, ray_aabb, interleaved_gradient_noise, remap,
-    sstep
+    SmokeGlobals, SmokeSlot, SmokeView, FLAG_AS_SHOWN, STOPPED, STYLE_FACETED, ray_aabb, interleaved_gradient_noise,
+    remap, sstep
 };
 
 // `render/fire.rs`: `GpuFire`.
@@ -36,9 +40,8 @@ struct Fire {
     grid_dims: vec4<f32>,
     // xyz: a box around all of it, w: seconds since it was lit
     bounds_min: vec4<f32>,
-    // w: seconds it burns for
     bounds_max: vec4<f32>,
-    // xyz: where it was lit, w: seconds until the last smoke is gone
+    // xyz: where it was lit
     middle: vec4<f32>,
     // rgb: its smoke's colour, w: how bright the fire is
     soot: vec4<f32>,
@@ -48,6 +51,7 @@ struct Fire {
     sun: vec4<f32>,
     // rgb: the sky's light, w: how far out the fire gets here (m)
     sky: vec4<f32>,
+    now: Now,
 }
 
 @group(0) @binding(0) var<uniform> fire: Fire;
@@ -79,7 +83,7 @@ const SMOKE_STEPS: f32 = 24.0;
 const SMOKE_OPAQUE: f32 = 0.05;
 const SMOKE_THICK: f32 = 3.0;
 
-// The fire at its age: the same for every ray.
+// The fire at its age: the same for every ray (`Now` in `render/fire.rs`).
 struct Now {
     // Its age as a share of how long it burns.
     u: f32,
@@ -102,31 +106,8 @@ struct Now {
     rolled: f32,
     // Per metre, at its thickest.
     extinction: f32,
-}
-
-fn fire_now() -> Now {
-    var now: Now;
-    let reach = fire.grid_dims.w;
-    let age = fire.bounds_min.w;
-    let force = fire.sun.w;
-    let u = age / fire.bounds_max.w;
-    now.u = u;
-    let end = max(fire.middle.w / fire.bounds_max.w, 0.6);
-    let spread = 1.0 - exp(-mix(6.5, 8.5, force) * u);
-    now.front = fire.sky.w * mix(0.86 * spread + 0.04 * min(u, 1.5), 0.56 * spread + 0.05 * min(u, 2.4), force);
-    now.heat = mix(1.62 * exp(-2.1 * u), 1.95 * exp(-4.3 * u), force);
-    now.after = clamp((u - 0.35) / (end - 0.35), 0.0, 1.0);
-    now.lump = reach * mix(0.17 * (0.35 + 0.65 * spread), 0.30 * spread, force);
-    now.size = reach * (mix(0.45, 0.12, force) + mix(0.55, 0.88, force) * spread + 0.10 * force * u);
-    now.streaks = force * (1.0 - 0.45 * sstep(0.25, 1.1, u));
-    now.hollow = force * 0.85 * sstep(0.10, 1.0, u);
-    now.sunk = force * 1.7 * age * age;
-    now.rolled = 0.20 * (1.0 - force) * u;
-    // Thrown out, it thins as it goes.
-    let rolling = 26.0 - 17.0 * sstep(0.3, 1.0, u);
-    let thrown = 26.0 * exp(-2.0 * max(u - 0.25, 0.0)) * (1.0 - sstep(0.55, 1.0, now.after));
-    now.extinction = mix(rolling, thrown, force) / reach;
-    return now;
+    // How deep its skin is, from clear air to its thickest (m).
+    skin: f32,
 }
 
 // xyz: the last corner on the way to a point, w: how far that way is (m).
@@ -279,12 +260,13 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
     let hit = ray_aabb(ro, inv_rd, fire.bounds_min.xyz, fire.bounds_max.xyz);
     var t = max(hit.x, 0.0);
     let t_end = min(hit.y, t_scene);
+    let stopped = select(0.0, STOPPED, view.params.y != 0u && t_scene < hit.y);
     if (t_end <= t) {
-        textureStore(fire_out, px, vec4<f32>(0.0, 0.0, 0.0, 1.0));
+        textureStore(fire_out, px, vec4<f32>(0.0, 0.0, 0.0, 1.0 + stopped));
         return;
     }
 
-    let now = fire_now();
+    let now = fire.now;
     let reach = fire.grid_dims.w;
     let to_sun = fire.to_sun.xyz;
     let sun = fire.sun.rgb * view.march.x / 3.14159;
@@ -316,8 +298,13 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
         let travelled = way_to(p, now);
         let smooth_in = now.front - travelled.w;
         if (smooth_in < -1.3 * now.lump) {
-            // Where it never gets is no nearer to it than where it gets to last.
-            let gap = min(travelled.w, fire.sky.w) - now.front - 1.1 * now.lump;
+            // The fire is no nearer than as the crow flies from where it was
+            // lit. Closer in than that, a voxel at a time: the way round to a
+            // point behind a wall is long, with the fire right beside it, and
+            // the game may not draw that wall (a roof it hides, say).
+            let furthest = now.front + 1.1 * now.lump;
+            let straight = distance(p + vec3<f32>(0.0, now.sunk, 0.0), fire.middle.xyz);
+            let gap = max(straight - furthest, min(travelled.w - furthest, fire.grid_min.w));
             t = on_grid(t + max(0.5 * dt, 0.8 * gap), base, jitter);
             continue;
         }
@@ -339,7 +326,7 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Its smoke is eaten away from its skin and its hollows inwards.
         inside -= (1.0 - force) * now.after * reach * (0.16 + 0.80 * now.after * (1.0 - 0.45 * big - 0.2 * small));
         // No edge is sharper than the march's pixels can show.
-        let soft = max(mix(0.22, 0.10, force) * now.lump + 0.10 * reach * now.after, 1.7 * t * view.facet_f.y);
+        let soft = max(now.skin, 1.7 * t * view.facet_f.y);
         var thick = clamp(inside / soft, 0.0, 1.0);
         // The blast has emptied its middle, less behind the longest streaks.
         thick *= mix(1.0, sstep(now.hollow - 0.35, now.hollow + 0.10, travelled.w / now.front + 0.14 * big + 0.10 * small),
@@ -384,11 +371,12 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
         t += dt;
     }
     if (through > 0.999) {
-        textureStore(fire_out, px, vec4<f32>(0.0, 0.0, 0.0, 1.0));
+        textureStore(fire_out, px, vec4<f32>(0.0, 0.0, 0.0, 1.0 + stopped));
         return;
     }
     let clear = past_smokes(ro, rd, inv_rd, far / (1.0 - through), jitter);
-    if (through < OPAQUE_BELOW) {
+    let opaque = through < OPAQUE_BELOW;
+    if (opaque) {
         colour /= 1.0 - through;
         through = 0.0;
     }
@@ -396,5 +384,7 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
         // An HDR camera's tone mapping comes later: undo about what it does.
         colour *= fire.soot.w / max(1.0 - 0.92 * luminance(colour), 0.05);
     }
-    textureStore(fire_out, px, vec4<f32>(colour * clear, 1.0 - (1.0 - through) * clear));
+    // How far off the scene is makes no difference to an opaque one.
+    let shows = 1.0 - (1.0 - through) * clear + select(stopped, 0.0, opaque);
+    textureStore(fire_out, px, vec4<f32>(colour * clear, shows));
 }
