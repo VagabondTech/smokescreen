@@ -8,8 +8,11 @@
 //!   right mouse button. WASD: move, Space/C: up/down, Shift: fast
 //! - Left mouse: shoot (bullets carve tunnels through smoke)
 //! - G: throw a smoke grenade; it pops where it comes to rest
-//! - H: throw an HE grenade (it clears a sphere that refills)
-//! - X: clear all smokes
+//! - H: throw an HE grenade: fire, a shockwave, and a sphere cleared in the
+//!   smoke, which refills
+//! - E: throw a bomb; it ticks for two seconds where it comes to rest.
+//!   Indoors, its fire bursts out of the doors and windows
+//! - X: clear all smokes, grenades and bombs
 //! - F: cycle the style: volumetric, faceted, crystal (re-throws current smokes).
 //!   In a browser it skips the experimental faceted look, which costs 20–40
 //!   times what a volumetric smoke does to draw; `?style=faceted` still
@@ -240,6 +243,7 @@ fn main() {
                 fly_camera,
                 weapons,
                 fly_grenades,
+                tick_bombs,
                 quality_keys,
                 style_key,
                 clear_smokes,
@@ -288,7 +292,7 @@ fn main() {
             "video" => {
                 app.insert_resource(Video::new(dir, size))
                     .init_resource::<Sightlines>()
-                    .add_systems(Startup, setup_bots)
+                    .add_systems(Startup, setup_props)
                     .add_systems(
                         Update,
                         (video_script.in_set(Step::Script), draw_sightlines.in_set(Step::Act)),
@@ -482,7 +486,7 @@ fn setup_level(
             Transform::from_translation(center),
         ));
         if i == roof {
-            entity.insert(Roof);
+            entity.insert(Prop::Roof);
         }
         obstacle_boxes.push(ObstacleBox::from_center_size(center, size));
     }
@@ -510,9 +514,16 @@ fn setup_level(
     ));
 }
 
-/// The building's roof, hidden for the video's cutaway (it still blocks smoke).
-#[derive(Component)]
-struct Roof;
+/// What the video's clips hide and show.
+#[derive(Component, Clone, Copy, PartialEq, Debug)]
+enum Prop {
+    /// The building's roof, hidden for the cutaway (it still blocks smoke).
+    Roof,
+    /// The sight line clip's bots and their target.
+    Bots,
+    /// The drum that burns in the fuel clip.
+    Drum,
+}
 
 /// A square of `size` metres made of `slab`-metre slabs, each a slightly
 /// different shade (vertex colours times the material's colour).
@@ -633,7 +644,7 @@ fn setup_camera_and_hud(mut commands: Commands, target: Res<ShotTarget>) {
     commands.spawn((
         Text::new(
             "Click to look around (Esc lets go), or hold RMB  WASD move  Space/C up/down  Shift fast\n\
-             LMB shoot  G smoke grenade  H HE grenade  X clear  F style\n\
+             LMB shoot  G smoke grenade  H HE grenade  E bomb (try it indoors)  X clear  F style\n\
              1-6 quality dial  B budget mode  [ ] budget -/+  M MSAA  T TAA  F1 hide help",
         ),
         TextFont {
@@ -730,6 +741,8 @@ struct Actions {
     smoke: bool,
     /// Throw an HE grenade from the camera.
     explode: bool,
+    /// Throw a bomb from the camera.
+    bomb: bool,
     /// An explosion right here.
     explode_at: Option<Vec3>,
     cycle_style: bool,
@@ -762,6 +775,7 @@ fn weapons(
     }
     actions.smoke |= keys.just_pressed(KeyCode::KeyG);
     actions.explode |= keys.just_pressed(KeyCode::KeyH);
+    actions.bomb |= keys.just_pressed(KeyCode::KeyE);
 
     for dir in std::mem::take(&mut actions.shoot) {
         shoot(&mut commands, &level, &mut bullets, &mut effects, origin, dir);
@@ -774,6 +788,9 @@ fn weapons(
     }
     if std::mem::take(&mut actions.explode) {
         throw(&mut commands, &grenades, GrenadeKind::He, hand, velocity);
+    }
+    if std::mem::take(&mut actions.bomb) {
+        throw(&mut commands, &grenades, GrenadeKind::Bomb, hand, velocity);
     }
     if let Some(p) = actions.explode_at.take() {
         explode(&mut commands, &mut explosions, p);
@@ -817,8 +834,14 @@ fn shoot(
     ));
 }
 
-/// An HE explosion at `p`: a cleared sphere in the smoke and a flash.
+/// An HE grenade goes off at `p`: fire, a shockwave, a cleared sphere in the
+/// smoke and a flash.
 fn explode(commands: &mut Commands, explosions: &mut MessageWriter<SmokeExplosion>, p: Vec3) {
+    commands.spawn((
+        Fireball::grenade(),
+        Shockwave::grenade(),
+        Transform::from_translation(p),
+    ));
     explosions.write(SmokeExplosion { center: p, ..default() });
     commands.spawn((
         PointLight {
@@ -839,13 +862,15 @@ fn explode(commands: &mut Commands, explosions: &mut MessageWriter<SmokeExplosio
 
 // ---------------------------------------------------------------------------
 // Grenades: thrown, bounced off the level, then a smoke pops where one comes
-// to rest, or an HE goes off after its fuse.
+// to rest, or an HE goes off after its fuse. A bomb starts ticking where it
+// comes to rest.
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum GrenadeKind {
     Smoke,
     He,
+    Bomb,
 }
 
 #[derive(Component)]
@@ -859,15 +884,29 @@ struct Grenade {
     on_floor: f32,
 }
 
+/// A bomb that has come to rest and ticks.
+#[derive(Component)]
+struct Bomb {
+    /// Seconds until it goes off.
+    left: f32,
+}
+
+/// The lamp on a bomb, which blinks while it ticks.
+#[derive(Component)]
+struct Lamp;
+
 #[derive(Resource)]
 struct GrenadeAssets {
     smoke: (Handle<Mesh>, Handle<StandardMaterial>),
     he: (Handle<Mesh>, Handle<StandardMaterial>),
+    bomb: (Handle<Mesh>, Handle<StandardMaterial>),
+    lamp: (Handle<Mesh>, Handle<StandardMaterial>),
 }
 
 const GRENADE_RADIUS: f32 = 0.07;
 const GRAVITY: f32 = 9.81;
 const HE_FUSE: f32 = 1.6;
+const BOMB_FUSE: f32 = 2.0;
 
 fn setup_grenades(
     mut commands: Commands,
@@ -891,15 +930,34 @@ fn setup_grenades(
             meshes.add(no_uvs(Sphere::new(GRENADE_RADIUS))),
             material(Color::srgb(0.2, 0.22, 0.2)),
         ),
+        bomb: (
+            meshes.add(no_uvs(Cuboid::new(0.36, 2.0 * GRENADE_RADIUS, 0.24))),
+            material(Color::srgb(0.16, 0.17, 0.13)),
+        ),
+        lamp: (
+            meshes.add(no_uvs(Sphere::new(0.035))),
+            materials.add(StandardMaterial {
+                base_color: Color::BLACK,
+                emissive: LinearRgba::rgb(1500.0, 20.0, 10.0),
+                ..default()
+            }),
+        ),
     });
 }
 
-fn throw(commands: &mut Commands, assets: &GrenadeAssets, kind: GrenadeKind, from: Vec3, velocity: Vec3) {
+fn throw<'a>(
+    commands: &'a mut Commands,
+    assets: &GrenadeAssets,
+    kind: GrenadeKind,
+    from: Vec3,
+    velocity: Vec3,
+) -> EntityCommands<'a> {
     let (mesh, material) = match kind {
         GrenadeKind::Smoke => &assets.smoke,
         GrenadeKind::He => &assets.he,
+        GrenadeKind::Bomb => &assets.bomb,
     };
-    commands.spawn((
+    let mut thrown = commands.spawn((
         Mesh3d(mesh.clone()),
         MeshMaterial3d(material.clone()),
         Transform::from_translation(from),
@@ -910,6 +968,33 @@ fn throw(commands: &mut Commands, assets: &GrenadeAssets, kind: GrenadeKind, fro
             still: 0.0,
             on_floor: 0.0,
         },
+    ));
+    if kind == GrenadeKind::Bomb {
+        thrown.with_child((
+            Lamp,
+            Mesh3d(assets.lamp.0.clone()),
+            MeshMaterial3d(assets.lamp.1.clone()),
+            PointLight {
+                intensity: 100_000.0,
+                range: 12.0,
+                color: Color::srgb(1.0, 0.1, 0.05),
+                shadow_maps_enabled: false,
+                ..default()
+            },
+            Transform::from_xyz(0.0, GRENADE_RADIUS + 0.02, 0.0),
+        ));
+    }
+    thrown
+}
+
+/// A bomb starts ticking, `left` seconds from going off. Its blast waits on
+/// it: the way that takes through the level is worked out meanwhile, so it
+/// goes off without a hitch.
+fn plant(bomb: &mut EntityCommands, left: f32) {
+    bomb.remove::<Grenade>().insert((
+        Bomb { left },
+        Fireball::bomb().with_fuse(Fuse::Waiting),
+        Shockwave::bomb().with_fuse(Fuse::Waiting),
     ));
 }
 
@@ -966,8 +1051,11 @@ fn fly_grenades(
                 }
             }
         }
-        // Tumble while flying.
-        let spin = v.cross(Vec3::Y).normalize_or_zero();
+        // Tumble while flying; a bomb only turns, so it lands flat.
+        let spin = match grenade.kind {
+            GrenadeKind::Bomb => Vec3::Y,
+            _ => v.cross(Vec3::Y).normalize_or_zero(),
+        };
         if spin != Vec3::ZERO {
             transform.rotate(Quat::from_axis_angle(spin, -v.length() * dt * 2.0));
         }
@@ -978,21 +1066,81 @@ fn fly_grenades(
         } else {
             0.0
         };
-        let go_off = match grenade.kind {
-            GrenadeKind::Smoke => grenade.still > 0.3 || grenade.age > 8.0,
+        let landed = match grenade.kind {
+            GrenadeKind::Smoke | GrenadeKind::Bomb => grenade.still > 0.3 || grenade.age > 8.0,
             GrenadeKind::He => grenade.age > HE_FUSE,
         };
-        if !go_off {
+        if !landed {
             continue;
         }
-        commands.entity(entity).despawn();
         match grenade.kind {
             GrenadeKind::Smoke => {
+                commands.entity(entity).despawn();
                 let floor = p - Vec3::Y * GRENADE_RADIUS;
                 commands.spawn((Smoke::default(), Transform::from_translation(floor)));
             }
-            GrenadeKind::He => explode(&mut commands, &mut explosions, p),
+            GrenadeKind::He => {
+                commands.entity(entity).despawn();
+                explode(&mut commands, &mut explosions, p);
+            }
+            GrenadeKind::Bomb => plant(&mut commands.entity(entity), BOMB_FUSE),
         }
+    }
+}
+
+/// Bombs tick, their lamps blinking, and go off: fire, a shockwave, a big
+/// cleared sphere in the smoke and a bright flash.
+#[allow(clippy::type_complexity)]
+fn tick_bombs(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut bombs: Query<(Entity, &mut Bomb, &mut Fireball, &mut Shockwave, &Transform, &Children)>,
+    mut lamps: Query<&mut Visibility, With<Lamp>>,
+    mut explosions: MessageWriter<SmokeExplosion>,
+) {
+    for (entity, mut bomb, mut fire, mut wave, transform, children) in &mut bombs {
+        bomb.left -= time.delta_secs();
+        if bomb.left > 0.0 {
+            // Faster in the last second.
+            let blinks = if bomb.left < 1.0 { 8.0 } else { 3.0 };
+            let lit = (bomb.left * blinks).fract() < 0.5;
+            for child in children {
+                if let Ok(mut lamp) = lamps.get_mut(*child) {
+                    lamp.set_if_neq(if lit { Visibility::Inherited } else { Visibility::Hidden });
+                }
+            }
+            continue;
+        }
+        fire.fuse = Fuse::Now;
+        wave.fuse = Fuse::Now;
+        // Only the blast is left, and the plugin despawns that once it's over.
+        commands
+            .entity(entity)
+            .remove::<(Bomb, Mesh3d, MeshMaterial3d<StandardMaterial>)>()
+            .despawn_children();
+        let p = transform.translation;
+        explosions.write(SmokeExplosion {
+            center: p,
+            radius: Some(6.0),
+            ..default()
+        });
+        commands.spawn((
+            PointLight {
+                intensity: 0.0,
+                range: 40.0,
+                color: Color::srgb(1.0, 0.6, 0.25),
+                // It mostly goes off indoors: the light comes out of the doors
+                // and windows as the fire does.
+                shadow_maps_enabled: true,
+                ..default()
+            },
+            Transform::from_translation(p + Vec3::Y),
+            Flash {
+                age: 0.0,
+                life: 0.7,
+                peak: 40_000_000.0,
+            },
+        ));
     }
 }
 
@@ -1134,6 +1282,7 @@ fn mark_ready(mut frames: Local<u32>) {
 enum ToolButton {
     Smoke,
     He,
+    Bomb,
     Clear,
     Style,
     Quality,
@@ -1147,47 +1296,53 @@ const BUTTON: Color = Color::srgba(0.08, 0.09, 0.11, 0.72);
 const BUTTON_HOVERED: Color = Color::srgba(0.22, 0.25, 0.3, 0.85);
 
 fn setup_toolbar(mut commands: Commands) {
-    let buttons = [
-        ToolButton::Smoke,
-        ToolButton::He,
-        ToolButton::Clear,
-        ToolButton::Style,
-        ToolButton::Quality,
+    let rows = [
+        [ToolButton::Smoke, ToolButton::He, ToolButton::Bomb],
+        [ToolButton::Clear, ToolButton::Style, ToolButton::Quality],
     ];
     commands
         .spawn(Node {
             position_type: PositionType::Absolute,
             top: px(10),
             right: px(12),
-            // On a narrow screen the buttons wrap onto more rows.
             max_width: percent(50),
-            flex_wrap: FlexWrap::Wrap,
-            justify_content: JustifyContent::FlexEnd,
-            column_gap: px(6),
+            flex_direction: FlexDirection::Column,
             row_gap: px(6),
             ..default()
         })
         .with_children(|bar| {
-            for button in buttons {
-                bar.spawn((
-                    button,
-                    Node {
-                        padding: UiRect::axes(px(10), px(6)),
-                        border_radius: BorderRadius::all(px(5)),
-                        ..default()
-                    },
-                    BackgroundColor(BUTTON),
-                    RelativeCursorPosition::default(),
-                ))
-                .with_child((
-                    // Written by `update_toolbar`.
-                    Text::default(),
-                    TextFont {
-                        font_size: FontSize::Px(14.0),
-                        ..default()
-                    },
-                    ToolLabel(button),
-                ));
+            for row in rows {
+                bar.spawn(Node {
+                    // On a narrow screen a row wraps onto more of them.
+                    flex_wrap: FlexWrap::Wrap,
+                    justify_content: JustifyContent::FlexEnd,
+                    column_gap: px(6),
+                    row_gap: px(6),
+                    ..default()
+                })
+                .with_children(|bar| {
+                    for button in row {
+                        bar.spawn((
+                            button,
+                            Node {
+                                padding: UiRect::axes(px(10), px(6)),
+                                border_radius: BorderRadius::all(px(5)),
+                                ..default()
+                            },
+                            BackgroundColor(BUTTON),
+                            RelativeCursorPosition::default(),
+                        ))
+                        .with_child((
+                            // Written by `update_toolbar`.
+                            Text::default(),
+                            TextFont {
+                                font_size: FontSize::Px(14.0),
+                                ..default()
+                            },
+                            ToolLabel(button),
+                        ));
+                    }
+                });
             }
         });
 }
@@ -1215,6 +1370,7 @@ fn press(button: ToolButton, actions: &mut Actions) {
     match button {
         ToolButton::Smoke => actions.smoke = true,
         ToolButton::He => actions.explode = true,
+        ToolButton::Bomb => actions.bomb = true,
         ToolButton::Clear => actions.clear = true,
         ToolButton::Style => actions.cycle_style = true,
         ToolButton::Quality => actions.cycle_quality = true,
@@ -1246,6 +1402,7 @@ fn tool_label(button: ToolButton, style: SmokeStyle, tier: &str, small: bool, to
         ToolButton::Smoke => ("Smoke grenade".into(), "G"),
         ToolButton::He if small => ("HE".into(), "H"),
         ToolButton::He => ("HE grenade".into(), "H"),
+        ToolButton::Bomb => ("Bomb".into(), "E"),
         ToolButton::Clear => ("Clear".into(), "X"),
         ToolButton::Style if small => (capitalised(style_name(style)), "F"),
         ToolButton::Style => (format!("Style: {}", style_name(style)), "F"),
@@ -1279,10 +1436,10 @@ fn style_name(style: SmokeStyle) -> &'static str {
     }
 }
 
-/// Smokes and grenades: what clearing removes.
-type Clearable = Or<(With<Smoke>, With<Grenade>)>;
+/// Smokes, grenades and ticking bombs: what clearing removes.
+type Clearable = Or<(With<Smoke>, With<Grenade>, With<Bomb>)>;
 
-/// X (or the toolbar): every smoke and grenade goes.
+/// X (or the toolbar): every smoke, grenade and bomb goes.
 fn clear_smokes(
     mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
@@ -2814,9 +2971,15 @@ enum Event {
     /// A bullet from one point towards another.
     Bullet(Vec3, Vec3),
     Explode(Vec3),
-    Roof(bool),
-    /// Bots and their sight lines.
-    Bots(bool),
+    /// A bomb lies here, this many seconds from going off.
+    Bomb(Vec3, f32),
+    /// Fuel goes up here.
+    Fuel(Vec3),
+    /// How fast the world runs from now on: 0.1 is ten times slower.
+    Speed(f32),
+    /// The bots come with their sight lines.
+    Show(Prop),
+    Hide(Prop),
 }
 
 /// The bots' eyes and the head they look at, for the sight line clip.
@@ -2959,7 +3122,7 @@ fn clips() -> Vec<Clip> {
             // (much smaller animations).
             camera: CameraPath::Keys(vec![(0.0, Vec3::new(3.5, 32.0, -3.0), Vec3::new(3.5, 0.0, 3.5))]),
             events: vec![
-                (-0.5, Event::Roof(false)),
+                (-0.5, Event::Hide(Prop::Roof)),
                 (
                     0.0,
                     Event::Smoke(
@@ -2988,7 +3151,7 @@ fn clips() -> Vec<Clip> {
             length: 12.0,
             camera: CameraPath::Keys(vec![(0.0, Vec3::new(19.0, 10.0, -32.5), Vec3::new(20.0, 0.6, -18.0))]),
             events: vec![
-                (-0.5, Event::Bots(true)),
+                (-0.5, Event::Show(Prop::Bots)),
                 (
                     0.8,
                     Event::Smoke(Smoke::default().with_seed(2), Vec3::new(20.0, 0.0, -18.0)),
@@ -3005,8 +3168,79 @@ fn clips() -> Vec<Clip> {
                 (6.3, 12.0, "A bullet's tunnel opens a line of sight until it closes"),
             ],
         },
+        Clip {
+            name: "blast",
+            style: Volumetric,
+            pre_roll: 0.5,
+            length: 10.0,
+            camera: CameraPath::Keys(vec![(0.0, BLAST_EYE.0, BLAST_EYE.1)]),
+            events: vec![
+                (-0.5, Event::Bomb(BOMB, 1.5)),
+                (2.7, Event::Bomb(BOMB, 0.3)),
+                // Slowest until the shockwave has gone past the camera.
+                (3.0, Event::Speed(0.05)),
+                (5.6, Event::Speed(0.2)),
+            ],
+            captions: vec![
+                (
+                    0.0,
+                    2.7,
+                    "A bomb goes off indoors: fire bursts out of the door and the window",
+                ),
+                (
+                    2.7,
+                    10.0,
+                    "Slowed down: the shockwave comes out first and bends the view",
+                ),
+            ],
+        },
+        Clip {
+            name: "grenade",
+            style: Volumetric,
+            pre_roll: 0.5,
+            length: 5.2,
+            camera: CameraPath::Keys(vec![(0.0, Vec3::new(1.4, 1.5, -6.6), Vec3::new(-0.6, 0.9, -1.6))]),
+            events: vec![
+                (0.4, Event::Explode(Vec3::new(-0.6, 0.1, -1.6))),
+                (1.5, Event::Explode(Vec3::new(-0.6, 0.1, -1.6))),
+                (1.5, Event::Speed(0.2)),
+            ],
+            captions: vec![],
+        },
+        Clip {
+            name: "bomb",
+            style: Volumetric,
+            pre_roll: 0.5,
+            length: 5.6,
+            camera: CameraPath::Keys(vec![(0.0, Vec3::new(4.5, 2.6, -21.0), Vec3::new(-0.4, 2.8, -4.0))]),
+            events: vec![
+                (-0.5, Event::Bomb(Vec3::new(-0.6, GRENADE_RADIUS, -4.0), 0.9)),
+                (1.7, Event::Bomb(Vec3::new(-0.6, GRENADE_RADIUS, -4.0), 0.2)),
+                (1.9, Event::Speed(0.33)),
+            ],
+            captions: vec![],
+        },
+        Clip {
+            name: "fuel",
+            style: Volumetric,
+            pre_roll: 0.5,
+            length: 3.4,
+            camera: CameraPath::Keys(vec![(0.0, Vec3::new(3.5, 2.2, -16.5), Vec3::new(-0.6, 2.8, -4.0))]),
+            events: vec![
+                (-0.5, Event::Show(Prop::Drum)),
+                (0.5, Event::Hide(Prop::Drum)),
+                (0.5, Event::Fuel(DRUM)),
+            ],
+            captions: vec![],
+        },
     ]
 }
+
+/// The drum of fuel, standing in the yard.
+const DRUM: Vec3 = Vec3::new(-0.6, 0.45, -4.0);
+/// Where the bomb lies in the blast clip: indoors, seen through the doorway.
+const BOMB: Vec3 = Vec3::new(-2.6, GRENADE_RADIUS, 8.2);
+const BLAST_EYE: (Vec3, Vec3) = (Vec3::new(-6.3, 2.4, -6.8), Vec3::new(-1.8, 1.6, 6.0));
 
 #[derive(Resource)]
 struct Video {
@@ -3042,15 +3276,11 @@ impl Video {
 #[derive(Component)]
 struct Caption;
 
-/// The sight line clip's bots and their target.
-#[derive(Component)]
-struct Bot;
-
 /// Whether to draw the bots' sight lines.
 #[derive(Resource, Default)]
 struct Sightlines(bool);
 
-fn setup_bots(
+fn setup_props(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -3068,9 +3298,16 @@ fn setup_bots(
             MeshMaterial3d(material.clone()),
             Transform::from_translation(eye - Vec3::Y * 0.8),
             Visibility::Hidden,
-            Bot,
+            Prop::Bots,
         ));
     }
+    commands.spawn((
+        Mesh3d(meshes.add(no_uvs(Cylinder::new(0.3, 0.9)))),
+        MeshMaterial3d(materials.add(Color::srgb(0.62, 0.1, 0.07))),
+        Transform::from_translation(DRUM),
+        Visibility::Hidden,
+        Prop::Drum,
+    ));
     let pad = video.caption_size * 0.5;
     commands
         .spawn((
@@ -3122,7 +3359,7 @@ fn video_script(
     mut camera: Query<(&mut Transform, &mut FlyCam, &mut SmokeCamera)>,
     mut ui: Query<&mut Visibility, (With<Node>, Without<Caption>)>,
     mut caption: Query<(&mut Visibility, Option<&mut Text>), With<Caption>>,
-    mut props: Query<(&mut Visibility, Has<Roof>), (Or<(With<Roof>, With<Bot>)>, Without<Node>, Without<Caption>)>,
+    mut props: Query<(&mut Visibility, &Prop), (Without<Node>, Without<Caption>)>,
     things: Query<Entity, Clearable>,
     (grenades, level, mut bullets, mut effects): (
         Res<GrenadeAssets>,
@@ -3130,6 +3367,7 @@ fn video_script(
         MessageWriter<SmokeBullet>,
         ResMut<Effects>,
     ),
+    mut virtual_time: ResMut<Time<Virtual>>,
     mut finish: ResMut<Finish>,
 ) {
     let Ok((mut transform, mut cam, mut smoke_cam)) = camera.single_mut() else {
@@ -3178,9 +3416,10 @@ fn video_script(
             commands.entity(entity).despawn();
         }
         default_style.0 = clip.style;
+        virtual_time.set_relative_speed(1.0);
         sightlines.0 = false;
-        for (mut v, roof) in &mut props {
-            *v = if roof {
+        for (mut v, prop) in &mut props {
+            *v = if *prop == Prop::Roof {
                 Visibility::Inherited
             } else {
                 Visibility::Hidden
@@ -3204,19 +3443,38 @@ fn video_script(
             Event::Shoot(points) => actions.shoot.extend(points.iter().map(|p| *p - eye)),
             Event::Bullet(from, to) => shoot(&mut commands, &level, &mut bullets, &mut effects, from, to - from),
             Event::Explode(p) => actions.explode_at = Some(p),
-            Event::Roof(on) => {
-                for (mut v, roof) in &mut props {
-                    if roof {
-                        *v = if on { Visibility::Inherited } else { Visibility::Hidden };
-                    }
+            Event::Bomb(p, left) => plant(
+                &mut throw(&mut commands, &grenades, GrenadeKind::Bomb, p, Vec3::ZERO),
+                left,
+            ),
+            Event::Fuel(p) => {
+                commands.spawn((Fireball::fuel(), Transform::from_translation(p)));
+                commands.spawn((
+                    PointLight {
+                        intensity: 0.0,
+                        range: 40.0,
+                        color: Color::srgb(1.0, 0.55, 0.2),
+                        shadow_maps_enabled: true,
+                        ..default()
+                    },
+                    Transform::from_translation(p + Vec3::Y * 2.0),
+                    Flash {
+                        age: 0.0,
+                        life: 1.6,
+                        peak: 15_000_000.0,
+                    },
+                ));
+            }
+            Event::Speed(speed) => virtual_time.set_relative_speed(speed),
+            Event::Show(shown) => {
+                sightlines.0 |= shown == Prop::Bots;
+                for (mut v, _) in props.iter_mut().filter(|(_, prop)| **prop == shown) {
+                    *v = Visibility::Inherited;
                 }
             }
-            Event::Bots(on) => {
-                sightlines.0 = on;
-                for (mut v, roof) in &mut props {
-                    if !roof {
-                        *v = if on { Visibility::Inherited } else { Visibility::Hidden };
-                    }
+            Event::Hide(hidden) => {
+                for (mut v, _) in props.iter_mut().filter(|(_, prop)| **prop == hidden) {
+                    *v = Visibility::Hidden;
                 }
             }
         }

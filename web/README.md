@@ -15,9 +15,10 @@ Mac and other GPUs are still to be tried (see `ROADMAP.md`).
 
 Click the scene to look around with the mouse (Esc lets go of it), or hold
 the right mouse button. WASD moves, Space and C go up and down. G throws a
-smoke grenade, H an HE grenade, the left mouse button shoots, X clears the
-smokes and F changes the style; the buttons at the top right do the same.
-The help at the bottom left lists the rest.
+smoke grenade, H an HE grenade and E a bomb, which ticks for two seconds
+where it lands: try it in the building. The left mouse button shoots, X
+clears the smokes and F changes the style; the buttons at the top right do
+the same. The help at the bottom left lists the rest.
 
 F and the Style button switch between volumetric and crystal smoke. The
 experimental faceted look is left out here: it costs 20–40 times what a
