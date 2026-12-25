@@ -55,6 +55,8 @@ build yourself is as wide and as soft as it was. The demo throws both.
   held open adds up to 0.06 ms a frame, and sight checks through four of
   them take three times as long, or 16 times with the exact faceted rule. A
   crisp edge costs no more than a soft one.
+- Sight checks that meet no hole are quicker: by about 8 % on the M4, but
+  not measurably with the exact faceted rule.
 - Walls don't stop them, as they never stopped an explosion, unless you ask:
   with the new `HoleSettings::explosion_through_walls` off, one leaves alone
   every smoke it has no straight line to, such as the one in the next room.

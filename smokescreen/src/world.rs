@@ -8,7 +8,7 @@ use crate::{
     chords::{ChordBounds, ChordField, CoreField, CrystalField},
     facets::{FacetField, FacetRule, FacetSettings, LivePuff},
     fill::{CloudShape, FillJob, FillSpec, Source, Work},
-    holes::{HOLE_BUFFER, HoleKind, HoleSettings, HoleShape, Impact, holes_near},
+    holes::{HoleKind, HoleSettings, HoleShape, Impact, holes_near},
     level::Level,
     math::{boxes_overlap, clip_segment, distance_to_segment, hash_u32, safe_recip, slab},
     reach::reaches,
@@ -1825,7 +1825,7 @@ impl<'a> View<'a> {
         let inv = safe_recip(rd);
         let (mut lower, mut upper) = (0.0f32, 0.0f32);
         let mut crossed = false;
-        let mut buf = [HoleShape::NONE; HOLE_BUFFER];
+        let mut buf = None;
         let end = units.to_internal(to);
         let candidates = self.broad.candidates(a.min(end) - BROAD_PAD, a.max(end) + BROAD_PAD);
         let settled = visit_candidates(self.states, candidates, |state| {
@@ -1974,6 +1974,7 @@ impl<'a> View<'a> {
         let rd = delta / len;
         let inv = safe_recip(rd);
         let facet_rule = self.config.tuning.facet_rule;
+        let mut buf = None;
         let end = units.to_internal(to);
         let candidates = self.broad.candidates(a.min(end) - BROAD_PAD, a.max(end) + BROAD_PAD);
         visit_candidates(self.states, candidates, |state| {
@@ -1994,7 +1995,6 @@ impl<'a> View<'a> {
             let shape = &filled.shape;
             // Only the holes that could matter along this segment; the rest
             // would change nothing.
-            let mut buf = [HoleShape::NONE; HOLE_BUFFER];
             let stopped = match &shape.facets {
                 Some(f) if filled.spec.style == Style::Crystal => CrystalField {
                     bins: &f.bins,

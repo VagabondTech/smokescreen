@@ -246,6 +246,10 @@ impl HoleShape {
 /// Most holes a query filters on the stack; beyond this it uses them all.
 pub(crate) const HOLE_BUFFER: usize = 32;
 
+/// Room for them, `None` until a query meets a cloud with holes: setting it
+/// up takes long enough to show in the time of a query that doesn't.
+pub(crate) type HoleBuffer = Option<[HoleShape; HOLE_BUFFER]>;
+
 /// The holes that could touch a ray (see [`HoleShape::near_ray`]), copied
 /// into `buf`; or all of them if there are more than it holds. Order is kept,
 /// so results are exactly those of using every hole.
@@ -257,11 +261,12 @@ pub(crate) fn holes_near<'a>(
     t0: f32,
     t1: f32,
     grow: impl Fn(&HoleShape) -> f32,
-    buf: &'a mut [HoleShape; HOLE_BUFFER],
+    buf: &'a mut HoleBuffer,
 ) -> &'a [HoleShape] {
-    if holes.len() > HOLE_BUFFER {
+    if holes.is_empty() || holes.len() > HOLE_BUFFER {
         return holes;
     }
+    let buf = buf.get_or_insert_with(|| [HoleShape::NONE; HOLE_BUFFER]);
     let mut n = 0;
     for h in holes {
         if h.near_ray(ro, inv, t0, t1, grow(h)) {

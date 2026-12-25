@@ -112,7 +112,9 @@ cargo run --example presets                 # every preset and look; also basic,
    `any_budget_gives_the_same_cloud` check the result is the same whatever
    the budget.
 4. **Queries allocate nothing** (`queries_do_not_allocate`). Use stack
-   buffers (`holes::HOLE_BUFFER`, `chords::Intervals`).
+   buffers (`holes::HoleBuffer`, `chords::Intervals`), and set a large one
+   up only once it's needed: the one for holes alone took 8 % of a check
+   that met none.
 5. **Fairness.** First between players: everyone must see the same smoke,
    whatever their quality-dial step, and whatever their machine's clock
    says: what is drawn follows the drawn tick only (the volumetric noise
