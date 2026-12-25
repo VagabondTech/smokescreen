@@ -77,7 +77,8 @@ struct SmokeGlobals {
     // For `SmokeSettings::noise_within_rule`. NOISE_CAPPED, x: how much cloud
     // (m at full density) the noise may take from a line of sight.
     // NOISE_FILLED: from y to z metres of cloud the opacity the noise took is
-    // filled back in.
+    // filled back in. w: which of them it is, for the smoke before a fire: 1,
+    // 2, or 0 for neither.
     fairness: vec4<f32>,
 }
 
@@ -111,6 +112,9 @@ const FLAG_TRACED_SHADOWS: u32 = 1u;
 const FLAG_TRACED_OCCLUSION: u32 = 2u;
 const FLAG_DEBUG_SILHOUETTE: u32 = 4u;
 const FLAG_DEBUG_TRANSMITTANCE: u32 = 8u;
+// What was marched is as the screen shows it already (a fire, on an LDR
+// camera): the composite leaves its brightness alone.
+const FLAG_AS_SHOWN: u32 = 16u;
 
 // smoothstep with a well-defined result for any edge order.
 fn sstep(e0: f32, e1: f32, x: f32) -> f32 {

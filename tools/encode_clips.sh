@@ -3,9 +3,10 @@
 # WebP): 25 frames a second, lossy, with a keyframe at least every 10 frames.
 # Without the keyframes lossy WebP drifts: it re-encodes only the parts of a
 # frame that changed, and the small errors build up (an explosion's glow stays
-# on the walls).
+# on the walls). It also takes small changes for none, which breaks up a
+# shockwave's faint ring: in the clips of blasts every frame is a keyframe.
 #
-#   SMOKE_DEMO_SCRIPT=video SMOKE_DEMO_SIZE=1280x720 SMOKE_DEMO_CAPTURE=clips \
+#   SMOKE_DEMO_SCRIPT=video SMOKE_DEMO_SIZE=1920x1080 SMOKE_DEMO_CAPTURE=clips \
 #       cargo run --release --example demo
 #   tools/encode_clips.sh clips docs/media
 #
@@ -23,13 +24,17 @@ for clip in "$src"/*/; do
     name=$(basename "$clip")
     case $name in
         hero) width=960 ;;
-        cutaway | rooms | ledge) width=640 ;;
+        cutaway | rooms | ledge | grenade | bomb | fuel) width=640 ;;
         *) width=800 ;;
+    esac
+    case $name in
+        blast | grenade | bomb | fuel) keyframes=1 ;;
+        *) keyframes=10 ;;
     esac
     frames=$(mktemp -d)
     ffmpeg -loglevel error -framerate 30 -i "$clip/%05d.png" \
         -vf "fps=25,scale=$width:-2:flags=lanczos" "$frames/%05d.png"
-    img2webp -loop 0 -lossy -q "$quality" -m 4 -kmin 1 -kmax 10 -d 40 \
+    img2webp -loop 0 -lossy -q "$quality" -m 4 -kmin 1 -kmax "$keyframes" -d 40 \
         "$frames"/*.png -o "$out/$name.webp" > /dev/null 2>&1
     rm -f "$frames"/*.png
     rmdir "$frames"

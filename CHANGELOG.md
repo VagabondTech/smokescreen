@@ -5,6 +5,33 @@ versions) are marked **results**.
 
 ## Unreleased
 
+**Fire.** `Fireball` is a blast's fire: it fills the level as smoke does,
+stops at walls, and bursts out of doorways and windows. Its `force` goes from
+burning fuel, which swells and rolls (`Fireball::fuel`), to a high explosive,
+which is thrown out at once in streaks and gone within about a second
+(`Fireball::bomb`, `Fireball::grenade`). A smoke in front of a fire hides it,
+but for the holes in it. On an Apple M4 at 1080p a bomb's takes 1 to 2 ms a
+frame to draw at the best step, about three times what a smoke in the same
+place does, for about a second; a hand grenade's takes 0.2 to 0.3 ms.
+
+**Shockwaves.** `Shockwave` is the shell of squeezed air ahead of a blast. It
+comes out of doorways as a sound would, and bends what's seen through it. That
+takes a copy of the picture each frame one is in view, up to 0.9 ms on the M4
+all told, and nothing otherwise.
+
+A flood fill of their own finds the way out for both, on a worker thread (in
+a browser, which has none for Bevy, on the main one) and ahead of time if you
+like (`Fuse::Waiting`, for a bomb that ticks). After that they're drawn from
+their age alone, so they play the same in a replay. They are looks: no rule or
+result changes. What draws them is compiled on a camera's first frame, as the
+smokes' is: that adds about 0.3 s to a game's very first launch on the M4, and
+0.01 s to later ones, blasts or no blasts.
+
+The demo shows both: its HE grenades go off with them, and E throws a bomb,
+which ticks for two seconds where it lands. Try one in the building. The
+README has clips of a bomb in there, a grenade, a bomb outdoors and burning
+fuel.
+
 **A smoke beside the player no longer costs a pass over the whole screen.**
 Volumetric and faceted smoke is drawn only over the screen rectangle its
 box covers, but a box that reached behind the camera counted as the whole

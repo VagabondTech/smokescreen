@@ -198,7 +198,8 @@ fn sample_open(slot: SmokeSlot, p: vec3<f32>) -> f32 {
     return textureSampleLevel(open_atlas, linear_clamp, atlas_uvw(slot, p), 0.0).r;
 }
 
-// Carve the coarse voxel density into billows and wisps.
+// Carve the coarse voxel density into billows and wisps. `as_drawn` in
+// `fire_march.wesl` does it to the smokes before a fire: keep them in step.
 fn detail_density(base: f32, p: vec3<f32>, slot: SmokeSlot) -> f32 {
     let time = globals.noise.w;
     let freq = globals.noise.x;

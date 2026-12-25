@@ -26,6 +26,10 @@
 //!   field. It costs many times what volumetric smoke costs to draw, and more
 //!   again with bullet tunnels.
 //!
+//! Explosions find their way through the level as smoke does: a [`Fireball`]
+//! is a blast's fire, and a [`Shockwave`] the squeezed air ahead of it, which
+//! bends what's seen through it. Both are looks only.
+//!
 //! The work is split so that each piece runs where it is cheapest:
 //!
 //! 1. **Fill (core, CPU, a little every tick).** A Dijkstra fill spreads
@@ -42,7 +46,8 @@
 //!    resolution. Crystal smokes are ordinary meshes, one entity per puff,
 //!    drawn and shadowed by Bevy's PBR renderer.
 //!
-//! One dial per camera sets the cost of volumetric and faceted smoke:
+//! One dial per camera sets the cost of volumetric and faceted smoke, and of
+//! fire:
 //! [`SmokeCamera::quality`], or [`SmokeCamera::budget_ms`] to turn it
 //! automatically to fit a millisecond budget. See [`quality`].
 //!
@@ -112,11 +117,14 @@
 #![warn(missing_docs)]
 
 mod crystal;
+mod fire;
 mod noise;
 mod obstacles;
 pub mod quality;
 mod render;
 mod setup;
+mod shockwave;
+mod spread;
 
 use std::sync::Arc;
 
@@ -133,8 +141,10 @@ use bevy::{
 };
 
 pub use crystal::CrystalPuff;
+pub use fire::Fireball;
 pub use obstacles::SmokeObstacle;
 pub use quality::{FacetOcclusion, FacetQuality, FacetShadows, SmokeQuality, VolumetricQuality};
+pub use shockwave::Shockwave;
 pub use smokescreen;
 /// How a smoke is shaped: soft volumetric density, merged facets, or
 /// separate crystals.
@@ -150,6 +160,7 @@ pub use smokescreen::{
     HoleSettings, Impact, Level, ObstacleBox, Polyhedron, ShapeMix, Smokes, Tuning, Units, UpAxis, VolumeSteps,
     VoxelBytesError, VoxelObstacles,
 };
+pub use spread::Fuse;
 
 use render::{FrameFacet, FrameLight, FrameSlot, SlotUpload, SmokeFrame, SmokeUploads};
 use setup::{Mistake, SetupWarnings, shown};
@@ -158,11 +169,11 @@ use smokescreen::light::{LightRays, visibility};
 /// What most apps use: `use bevy_smokescreen::prelude::*;`.
 pub mod prelude {
     pub use crate::{
-        BoxObstacles, CrystalPuff, DefaultSmokeStyle, FacetQuality, FacetRule, FacetSettings, FlatGround,
-        NoiseWithinRule, ObstacleBox, Polyhedron, ShapeMix, Smoke, SmokeBullet, SmokeCamera, SmokeClock, SmokeEnded,
-        SmokeExplosion, SmokeLevel, SmokeObstacle, SmokePlugin, SmokePopped, SmokeQuality, SmokeResolution,
-        SmokeSettings, SmokeSource, SmokeStyle, SmokeSun, SmokeSystems, SmokeView, SmokeVision, SmokeWorld, Units,
-        UpAxis, VolumeSteps, VolumetricQuality, VoxelObstacles,
+        BoxObstacles, CrystalPuff, DefaultSmokeStyle, FacetQuality, FacetRule, FacetSettings, Fireball, FlatGround,
+        Fuse, NoiseWithinRule, ObstacleBox, Polyhedron, ShapeMix, Shockwave, Smoke, SmokeBullet, SmokeCamera,
+        SmokeClock, SmokeEnded, SmokeExplosion, SmokeLevel, SmokeObstacle, SmokePlugin, SmokePopped, SmokeQuality,
+        SmokeResolution, SmokeSettings, SmokeSource, SmokeStyle, SmokeSun, SmokeSystems, SmokeView, SmokeVision,
+        SmokeWorld, Units, UpAxis, VolumeSteps, VolumetricQuality, VoxelObstacles,
     };
 }
 
@@ -241,10 +252,8 @@ impl Plugin for SmokePlugin {
         if let Err(e) = self.config.validate() {
             panic!("SmokePlugin: {e}");
         }
-        let world = Smokes::new(
-            self.config.clone(),
-            Arc::new(FlatGround::new(0.0, self.config.units.up)) as SharedLevel,
-        );
+        let ground = Arc::new(FlatGround::new(0.0, self.config.units.up)) as SharedLevel;
+        let world = Smokes::new(self.config.clone(), ground.clone());
         let internal = world.internal_tuning();
         if internal.max_clouds > render::MAX_SLOTS {
             warn!(
@@ -270,6 +279,7 @@ impl Plugin for SmokePlugin {
 
         app.insert_resource(config)
             .insert_resource(world)
+            .insert_resource(StandIn(ground))
             .insert_resource(uploads)
             .init_resource::<SmokeClock>()
             .init_resource::<SmokeSettings>()
@@ -278,6 +288,8 @@ impl Plugin for SmokePlugin {
             .init_resource::<SmokeLighting>()
             .init_resource::<SmokeEntities>()
             .init_resource::<SmokeFrame>()
+            .init_resource::<fire::FireFrame>()
+            .init_resource::<shockwave::WaveFrame>()
             .init_resource::<SetupWarnings>()
             .init_resource::<crystal::CrystalClouds>()
             .init_resource::<obstacles::ObstacleBuild>()
@@ -302,6 +314,9 @@ impl Plugin for SmokePlugin {
             .register_type::<CrystalPuff>()
             .register_type::<SmokeBullet>()
             .register_type::<SmokeExplosion>()
+            .register_type::<Fireball>()
+            .register_type::<Shockwave>()
+            .register_type::<Fuse>()
             // A clock inserted with the app, for Startup systems.
             .add_systems(PreStartup, prepare_views)
             .add_systems(PreUpdate, (advance_clock, prepare_views).chain())
@@ -323,6 +338,8 @@ impl Plugin for SmokePlugin {
                     apply_impacts,
                     advance_world,
                     retire_smokes,
+                    (spread::set_off::<Fireball>, spread::set_off::<Shockwave>),
+                    spread::retire_blasts,
                     prepare_views,
                     warn_of_clouds,
                 )
@@ -350,6 +367,10 @@ impl Plugin for SmokePlugin {
                             .before(AssetEventSystems),
                         light_clouds,
                         build_frame,
+                        spread::find_ways::<Fireball>,
+                        spread::find_ways::<Shockwave>,
+                        fire::build_fire_frame,
+                        shockwave::build_wave_frame,
                         quality::update_smoke_quality,
                     )
                         .chain()
@@ -375,6 +396,10 @@ impl Plugin for SmokePlugin {
 
 /// A level shared between the simulation and lighting threads.
 pub type SharedLevel = Arc<dyn Level + Send + Sync>;
+
+/// The flat ground the world starts with, until it's given a level.
+#[derive(Resource)]
+struct StandIn(SharedLevel);
 
 /// Fixed configuration derived from [`SmokePlugin`]: what the renderer sizes
 /// its buffers by. Lengths in metres (the core's internal frame).
@@ -472,8 +497,9 @@ pub struct SmokeClock {
     /// `tick`. `None` draws `tick`.
     pub draw_tick: Option<u64>,
     /// How far the frame is past the drawn tick, from 0 to 1: your
-    /// interpolation fraction. Only the volumetric noise reads it, so that it
-    /// moves smoothly between ticks; left at 0, it moves once a tick.
+    /// interpolation fraction. Only the volumetric noise, fires and shockwaves
+    /// read it, so that they move smoothly between ticks; left at 0, they move
+    /// once a tick.
     pub draw_fraction: f32,
     /// Count `tick` and `draw_fraction` from `Time<Virtual>` every frame.
     pub auto: bool,
@@ -730,12 +756,13 @@ pub struct SmokeExplosion {
 /// Add to any `Camera3d` that should see smoke. Holds the camera's
 /// performance dial.
 ///
-/// Volumetric and faceted smoke is drawn only through cameras with it, and
-/// only perspective ones; the plugin warns if no active camera has it, or if
-/// one is orthographic. Crystal smoke is plain meshes, drawn by any camera.
+/// Volumetric and faceted smoke, fires and shockwaves are drawn only through
+/// cameras with it, and only perspective ones; the plugin warns if no active
+/// camera has it, or if one is orthographic. Crystal smoke is plain meshes,
+/// drawn by any camera.
 ///
 /// Have it active while your game loads: its first frame compiles what draws
-/// volumetric and faceted smoke.
+/// them.
 ///
 /// ```no_run
 /// # use bevy_smokescreen::prelude::*;
@@ -754,7 +781,8 @@ pub struct SmokeCamera {
     /// step the budget controller may use.
     pub quality: f32,
     /// Keep this camera's smoke passes under this many milliseconds of GPU
-    /// time by turning the dial every frame. Needs
+    /// time by turning the dial every frame. Fires and shockwaves come on top:
+    /// they're over too soon to steer by. Needs
     /// `bevy::render::diagnostic::RenderDiagnosticsPlugin` for GPU timings.
     pub budget_ms: Option<f32>,
     /// Vary the step jitter every frame. Turn on with TAA, which then
@@ -2733,6 +2761,30 @@ mod tests {
         assert!(!warned(&app, Mistake::NoSmokeCamera));
     }
 
+    /// Blasts need a smoke camera as smoke does, a perspective one, with no
+    /// smoke about too.
+    #[test]
+    fn a_blast_no_camera_draws_is_warned() {
+        let flat = || Projection::Orthographic(OrthographicProjection::default_3d());
+        let blasts: [fn(&mut World); 2] = [
+            |world| _ = world.spawn(Fireball::bomb().with_fuse(Fuse::Waiting)),
+            |world| _ = world.spawn(Shockwave::bomb().with_fuse(Fuse::Waiting)),
+        ];
+        for blast in blasts {
+            let mut app = headless_app();
+            app.world_mut().spawn(Camera3d::default());
+            blast(app.world_mut());
+            assert!(run_until_warned(&mut app, Mistake::NoSmokeCamera));
+
+            let mut app = headless_app();
+            app.world_mut()
+                .spawn((Camera3d::default(), SmokeCamera::default(), flat()));
+            blast(app.world_mut());
+            assert!(run_until_warned(&mut app, Mistake::Orthographic));
+            assert!(!warned(&app, Mistake::NoSmokeCamera));
+        }
+    }
+
     /// Whether a smoke camera with `light` is warned about its ambient light.
     fn ambient_warned(light: impl Bundle, ambient_override: Option<LinearRgba>) -> bool {
         let mut app = headless_app();
@@ -2782,6 +2834,24 @@ mod tests {
         app.world_mut().spawn((Smoke::grenade(), Transform::default()));
         app.update();
         assert!(warned(&app, Mistake::NoLevel));
+    }
+
+    /// A game may give the world a level of its own, without a `SmokeLevel`.
+    #[test]
+    fn a_blast_with_no_level_is_warned() {
+        for own in [false, true] {
+            let mut app = headless_app();
+            if own {
+                let level = Arc::new(FlatGround::default());
+                app.world_mut().resource_mut::<SmokeWorld>().set_level(level);
+            }
+            app.world_mut().spawn((Camera3d::default(), SmokeCamera::default()));
+            app.world_mut().spawn(Fireball::bomb().with_fuse(Fuse::Waiting));
+            for _ in 0..3 {
+                app.update();
+            }
+            assert_eq!(warned(&app, Mistake::NoLevel), !own);
+        }
     }
 
     #[test]
@@ -2909,6 +2979,29 @@ mod tests {
         assert!(app.world().resource::<SmokeFrame>().slots.is_empty());
         assert_eq!(app.world().resource::<SmokeUploads>().len(), 0);
         assert!(app.world().resource::<SetupWarnings>().none());
+    }
+
+    /// A server draws no blasts, but code shared with the game may spawn them
+    /// there: they go when they're over all the same.
+    #[test]
+    fn a_server_takes_blasts_away_when_they_are_over() {
+        let mut app = server_app(true);
+        let place = Transform::from_xyz(5.0, 0.1, -3.0);
+        let fire = app.world_mut().spawn((Fireball::grenade(), place)).id();
+        let wave = app.world_mut().spawn((Shockwave::grenade(), place)).id();
+        let planted = app
+            .world_mut()
+            .spawn((Fireball::bomb().with_fuse(Fuse::Waiting), place))
+            .id();
+        // A second, a tick a frame.
+        for tick in 0..128 {
+            app.world_mut().resource_mut::<SmokeClock>().tick = tick;
+            app.update();
+            let there = |entity| app.world().get_entity(entity).is_ok();
+            // The fire is over after 96 ticks, the wave after 20.48.
+            assert_eq!((there(fire), there(wave)), (tick < 96, tick < 21), "tick {tick}");
+            assert!(there(planted), "tick {tick}");
+        }
     }
 
     /// On a server with Bevy's asset and mesh plugins, `SmokeObstacle`

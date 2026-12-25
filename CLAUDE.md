@@ -175,12 +175,15 @@ cargo run --example presets                 # every preset and look; also basic,
 | `smokescreen/tests/` | `fill`, `queries` (late joiners too), `styles`, `walls`, `determinism`, `serde` (only with the feature) |
 | `src/lib.rs` | Plugin, `Smoke` and presets, `SmokePopped` and `SmokeEnded`, `SmokeVision`, `SmokeClock`, systems |
 | `src/render.rs` | Atlas, uploads, bake, raymarch, faceted passes, composite |
+| `src/fire.rs`, `src/shockwave.rs` | `Fireball` and `Shockwave`, and what a frame's picture needs of each. Looks: nothing of them is in the core or in any rule |
+| `src/spread.rs` | How both find their way out: `Fuse`, and a flood fill of their own on worker threads, which keeps the corners the way turned round |
+| `src/render/` | Drawing them: `blast.rs` is what they share, `fire.rs`, `shockwave.rs` |
 | `src/crystal.rs` | Crystal meshes and the per-frame puff sync |
 | `src/obstacles.rs` | `SmokeObstacle`: voxelises marked meshes into the level |
 | `src/quality.rs` | The dial, the budget controller, and the march's resolution by distance (`march_resolution`, kept in `SmokeQuality`) |
 | `src/setup.rs` | Warnings for setup mistakes: `SetupWarnings` logs each once per app (the plugin tests read it); the checks sit in the systems that already see each mistake, so none costs a frame anything |
 | `src/shaders/` | WGSL (`.wesl`); `smoke_common.wesl` mirrors the `Gpu*` structs and limits in `render.rs` |
-| `examples/` | `basic` (the README's quick start without the bot: keep the two alike), `minimal`, `presets`, `demo` (also scripted captures and the README's clips), `viewmodel`, `units` |
+| `examples/` | `basic` (the README's quick start without the bot: keep the two alike), `minimal`, `presets`, `blasts`, `demo` (also scripted captures and the README's clips), `viewmodel`, `units` |
 | `tools/` | `agreement.py`, `fairness.py`: reports from the demo's captures |
 | `web/` | The page that hosts the browser build of the demo |
 | `docs/design.md` | How it works, measurements; keep it in step with the code |
@@ -297,6 +300,21 @@ cargo run --example presets                 # every preset and look; also basic,
   worth 4–11 % there). Groups that need more fall back on the 32-slot
   kernel. The kernels share the one-smoke path's text through
   `@if(SINGLE_SMOKE)`: keep it shared, so they draw the same pixels.
+- Blasts are set off and despawned in `SmokeSystems::Simulate`, which runs on
+  servers too: only finding their ways and drawing them needs a renderer.
+  Everything about them goes by the drawn tick (`spread::age`), so an entity
+  goes once its fire and its wave are both over as drawn, not as simulated.
+- A fire is drawn after the smokes, so its march works out how much of it the
+  ones in front hide, from their baked density cut as `detail_density` cuts it
+  (`as_drawn` in `fire_march.wesl`: keep the two in step). By the uncut cloud,
+  as it first was, no fire showed in a hole, and a strip of sky stood between
+  a fire and the edge of the smoke before it.
+- However many fires are in view, one pass marches them and one lays them over
+  the scene, and so for shockwaves. Bevy's diagnostics count one span of a
+  name a frame, so with a pass each only one of them would show in the
+  timings (`every_blast_in_view_is_in_the_timings`). Every game compiles their
+  pipelines on a camera's first frame, blasts or no blasts: only make those
+  the camera uses (`a_blast_in_view_is_marched_until_it_is_over` counts them).
 - Crystal puffs are plugin-owned entities (`CrystalPuff`). `sync_crystals`
   runs after transform propagation, so it writes `GlobalTransform` itself.
   It runs before Bevy's `VisibilityPropagate`, `CalculateBounds` and
