@@ -181,6 +181,10 @@ pub(super) fn prepare_fires(
     mut specialized: ResMut<SpecializedRenderPipelines<OverlaySpecializer>>,
     pipeline_cache: Res<PipelineCache>,
 ) {
+    // Without compute shaders nothing draws them.
+    let Some(specializer) = specializer else {
+        return;
+    };
     let each = fires.0.iter().map(|fire| (fire.id, &*fire.way));
     ways.0.keep(&device, &queue, each);
     uniforms.fires.clear();
@@ -189,7 +193,6 @@ pub(super) fn prepare_fires(
         let tier = quality.map_or_else(|| tier_from_quality(settings.quality), |q| q.tier);
         let (divisor, step) = MARCH[tier.min(TIERS - 1)];
         let prepared = (|| {
-            let specializer = specializer.as_ref()?;
             if fires.0.iter().all(|fire| fire.age < 0.0) {
                 return None;
             }
@@ -213,7 +216,7 @@ pub(super) fn prepare_fires(
                     hdr: camera.hdr,
                     format: view.target_format,
                 };
-                specialized.specialize(&pipeline_cache, specializer, key)
+                specialized.specialize(&pipeline_cache, &specializer, key)
             });
             // The angle of one of the march's pixels.
             let pixel = 2.0 / (eye.zoom * eye.size.y as f32) * divisor;

@@ -206,13 +206,14 @@ pub(super) fn prepare_shockwaves(
     pipelines: Option<Res<WavePipelines>>,
     pipeline_cache: Res<PipelineCache>,
 ) {
+    // Without compute shaders nothing draws them.
+    let Some(pipelines) = pipelines else {
+        return;
+    };
     let each = waves.0.iter().map(|wave| (wave.id, &*wave.way));
     ways.0.keep(&device, &queue, each);
     uniforms.waves.clear();
     uniforms.views.clear();
-    let Some(pipelines) = pipelines else {
-        return;
-    };
     for (entity, view, camera, msaa) in &views {
         let msaa = msaa.samples() > 1;
         let bend = *benders.0.entry((view.target_format, msaa)).or_insert_with(|| {

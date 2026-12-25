@@ -323,10 +323,8 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
             let open = clamp(0.55 + 0.28 * big + 0.16 * small, 0.12, 1.0);
             shade = fire.soot.rgb * (sun * facing * facing * 1.15 + sky * open * 0.9)
                 + ember * (0.3 + 0.7 * deep) * (1.0 - open * 0.6);
-            {
-                // As the game's own tone mapping would show it, near enough.
-                shade = shade / (1.0 + luminance(shade));
-            }
+            // As the game's own tone mapping would show it, near enough.
+            shade = shade / (1.0 + luminance(shade));
         }
         let seen = mix(shade, fire_colour(hot), burning);
 
