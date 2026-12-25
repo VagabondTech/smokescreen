@@ -150,7 +150,7 @@ A `Fireball` (`src/fire.rs`) and a `Shockwave` (`src/shockwave.rs`) are looks, s
 - **From its age alone.** A point is inside when the fire has had time to reach it. The tiling noise pushes the surface in and out in lumps, and is stretched with the front, so the lumps go out as the fire does.
 - **Thrown or burning.** `Fireball::force` turns the noise's place from where a point is into which way it is from the last corner. At 1 the lumps are streaks, drawn out from the middle and breaking up as they slow; the blast empties its middle; and all of it thins and sinks. At 0 they're round, and roll upwards. Close to a corner, where all directions meet, it eases back to round, or the noise would be finer than the steps.
 - **March.** Per camera and fire, at half resolution or less, from where the ray meets the front: clear air is skipped by the distance to it. Burning, a ray ends within a few steps of the surface. Smoke is the dear part, as rays go a long way through it, so its steps are longer. After a skip a ray lands back on its own jittered grid of steps: straight from the skip, neighbouring rays would line up and show as grain. The jitter moves on the fire's age, not a frame count, so everyone drawing the same tick sees the same grain.
-- **Composite.** The smoke's own, after the smokes, the farthest fire first.
+- **Composite.** The smoke's own, after the smokes, the farthest fire first. Each fire in view is marched into a texture of its own, so one pass marches them all and one lays them all over the scene: on a tile-based GPU every pass over the picture loads and stores all of it, and Bevy's diagnostics count only one pass of a name a frame.
 - **Behind a smoke.** The smokes are on the picture by then, so a ray that found fire goes back over the way there: through each smoke's baked density, up to 24 steps and until it's as thick as the smoke's own march draws opaque, and that much less of the fire shows. So a smoke hides a fire behind it pixel by pixel, one that reaches round its edge shows there, and a blast that cleared itself a hole shows through that. It adds up the cloud the rule counts, without the noise, which would cost two more reads a step and only frays the edge.
 - **Light.** None of its own on the level: the game gives the blast a `PointLight`.
 
@@ -314,7 +314,9 @@ You can read the same diagnostics in your own game; `bevy_smokescreen::quality::
 
 **Memory:** about 24 MB for the atlases and noise with the default 32 slots (lower `Tuning::max_clouds` for less), plus about 10 MB of faceted puff buffers. Per camera, add:
 - volumetric: one RGBA16F buffer at smoke resolution (7 MB at 1080p and ⅔ resolution);
-- faceted, at reduced resolution: a full-resolution RGBA16F layer (16 MB at 1080p), the coarse samples (8 MB at 2×2), and a retrace queue of 4 bytes per pixel shared by all cameras (8 MB).
+- faceted, at reduced resolution: a full-resolution RGBA16F layer (16 MB at 1080p), the coarse samples (8 MB at 2×2), and a retrace queue of 4 bytes per pixel shared by all cameras (8 MB);
+- each fire in view: one RGBA16F buffer at its march's resolution (1 MB at 1080p at the dial's cheapest steps, 4 MB at its best);
+- shockwaves in view: two at a quarter of the resolution (2 MB at 1080p), however many there are.
 
 Set `temporal_jitter: true` when the camera uses TAA. The jitter then changes every frame and TAA averages it into a smoother result than a higher step count would give.
 

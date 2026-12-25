@@ -1,8 +1,12 @@
 //! Draws fires ([`crate::fire`]), after the smokes. Per camera, each fire is
 //! raymarched at reduced resolution inside the part of the screen it can
-//! reach (`fire_march.wesl`), less what the smokes before it hide, then laid
-//! over the scene by the smoke's own depth-aware composite, the farthest
-//! first.
+//! reach (`fire_march.wesl`), less what the smokes before it hide, into a
+//! texture of its own. Then they are laid over the scene by the smoke's own
+//! depth-aware composite, the farthest first.
+//!
+//! One pass marches them all, and one lays them all: on a tile-based GPU each
+//! pass over the picture loads and stores all of it, and Bevy's diagnostics
+//! count only one pass of a name a frame.
 
 use super::{
     blast::{Eye, Ways},
@@ -60,7 +64,6 @@ pub(super) struct FireUniforms {
 /// The fires one camera sees, the farthest first.
 #[derive(Component)]
 pub(super) struct ViewFires {
-    texture: CachedTexture,
     msaa: bool,
     composite: OverlayPipelines,
     draws: Vec<FireDraw>,
@@ -75,6 +78,8 @@ impl ViewFires {
 }
 
 struct FireDraw {
+    /// What its march writes and its composite reads.
+    texture: CachedTexture,
     way: TextureView,
     fire_offset: u32,
     view_offset: u32,
@@ -235,6 +240,13 @@ pub(super) fn prepare_fires(
                     march.facet.w = if camera.hdr { 0 } else { FLAG_AS_SHOWN };
                     march.facet_f.y = pixel;
                     Some(FireDraw {
+                        texture: cached_texture(
+                            &mut texture_cache,
+                            &device,
+                            "fire",
+                            eye.low(divisor),
+                            TextureFormat::Rgba16Float,
+                        ),
                         way: ways.0.get(fire.id)?.clone(),
                         fire_offset,
                         view_offset: uniforms.views.push(&march),
@@ -244,13 +256,6 @@ pub(super) fn prepare_fires(
                 })
                 .collect();
             Some(ViewFires {
-                texture: cached_texture(
-                    &mut texture_cache,
-                    &device,
-                    "fire",
-                    eye.low(divisor),
-                    TextureFormat::Rgba16Float,
-                ),
                 msaa: msaa_on,
                 composite,
                 draws,
@@ -303,51 +308,65 @@ pub(super) fn fire_pass(
     let device = ctx.render_device().clone();
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
-    let composite_group = device.create_bind_group(
-        "fire_composite",
-        &pipeline_cache.get_bind_group_layout(&specializer.composite_layouts[msaa]),
-        &BindGroupEntries::sequential((view_binding.clone(), depth_view, &fires.texture.default_view)),
-    );
-    for draw in &fires.draws {
-        let march_group = device.create_bind_group(
-            "fire_march",
-            &pipeline_cache.get_bind_group_layout(&pipelines.layouts[msaa]),
-            &BindGroupEntries::sequential((
-                fire_binding.clone(),
-                view_binding.clone(),
-                depth_view,
-                &draw.way,
-                &gpu.linear_clamp,
-                &gpu.noise_view,
-                &gpu.linear_repeat,
-                &fires.texture.default_view,
-                globals.clone(),
-                &gpu.lit_view,
-                &gpu.open_view,
-            )),
-        );
-        let span = diagnostics.time_span(ctx.command_encoder(), "fire_march");
-        {
-            let mut pass = ctx.command_encoder().begin_compute_pass(&ComputePassDescriptor {
-                label: Some("fire_march"),
-                timestamp_writes: None,
-            });
+    let march_layout = pipeline_cache.get_bind_group_layout(&pipelines.layouts[msaa]);
+    let composite_layout = pipeline_cache.get_bind_group_layout(&specializer.composite_layouts[msaa]);
+    let groups: Vec<_> = fires
+        .draws
+        .iter()
+        .map(|draw| {
+            let texture = &draw.texture.default_view;
+            let march = device.create_bind_group(
+                "fire_march",
+                &march_layout,
+                &BindGroupEntries::sequential((
+                    fire_binding.clone(),
+                    view_binding.clone(),
+                    depth_view,
+                    &draw.way,
+                    &gpu.linear_clamp,
+                    &gpu.noise_view,
+                    &gpu.linear_repeat,
+                    texture,
+                    globals.clone(),
+                    &gpu.lit_view,
+                    &gpu.open_view,
+                )),
+            );
+            let composite = device.create_bind_group(
+                "fire_composite",
+                &composite_layout,
+                &BindGroupEntries::sequential((view_binding.clone(), depth_view, texture)),
+            );
+            (march, composite)
+        })
+        .collect();
+
+    let span = diagnostics.time_span(ctx.command_encoder(), "fire_march");
+    {
+        let mut pass = ctx.command_encoder().begin_compute_pass(&ComputePassDescriptor {
+            label: Some("fire_march"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(march);
+        for (draw, (group, _)) in fires.draws.iter().zip(&groups) {
             let r = draw.rect;
-            let groups = (UVec2::new(r.z, r.w) - UVec2::new(r.x, r.y) + MARCH_WORKGROUP - 1) / MARCH_WORKGROUP;
-            pass.set_pipeline(march);
-            pass.set_bind_group(0, &march_group, &[draw.fire_offset, draw.view_offset]);
-            pass.dispatch_workgroups(groups.x.max(1), groups.y.max(1), 1);
+            let tiles = (UVec2::new(r.z, r.w) - UVec2::new(r.x, r.y) + MARCH_WORKGROUP - 1) / MARCH_WORKGROUP;
+            pass.set_bind_group(0, group, &[draw.fire_offset, draw.view_offset]);
+            pass.dispatch_workgroups(tiles.x.max(1), tiles.y.max(1), 1);
         }
-        span.end(ctx.command_encoder());
-        let span = diagnostics.time_span(ctx.command_encoder(), "fire_composite");
-        {
-            let mut pass = overlay_pass!(ctx, target, resolved, "fire_composite");
-            pass.set_pipeline(composite);
-            pass.set_bind_group(0, &composite_group, &[draw.view_offset]);
+    }
+    span.end(ctx.command_encoder());
+
+    let span = diagnostics.time_span(ctx.command_encoder(), "fire_composite");
+    {
+        let mut pass = overlay_pass!(ctx, target, resolved, "fire_composite");
+        pass.set_pipeline(composite);
+        for (draw, (_, group)) in fires.draws.iter().zip(&groups) {
             let s = draw.scissor;
+            pass.set_bind_group(0, group, &[draw.view_offset]);
             pass.set_scissor_rect(s.x, s.y, s.z, s.w);
             pass.draw(0..3, 0..1);
         }
-        span.end(ctx.command_encoder());
     }
+    span.end(ctx.command_encoder());
 }

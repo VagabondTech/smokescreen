@@ -2605,6 +2605,7 @@ mod tests {
             log::LogPlugin,
             render::{
                 RenderPlugin,
+                diagnostic::RenderDiagnosticsPlugin,
                 error_handler::RenderErrorHandler,
                 pipelined_rendering::PipelinedRenderingPlugin,
                 renderer::{RenderAdapterInfo, RenderInstance},
@@ -2657,6 +2658,7 @@ mod tests {
                     exit_condition: ExitCondition::DontExit,
                     ..default()
                 }),
+            RenderDiagnosticsPlugin,
             crate::SmokePlugin::default(),
         ))
         // Bevy logs what wgpu refuses and stops drawing.
@@ -2763,66 +2765,112 @@ mod tests {
         }
     }
 
-    /// A fire and a shockwave in view are drawn, with pipelines made before
-    /// there were any, and nothing of them is left once they're over.
+    /// Runs frames until the ways of this many fires and waves are found.
+    fn until_found(app: &mut App, fires: usize, waves: usize) {
+        for _ in 0..4000 {
+            app.update();
+            let world = app.world();
+            let found = (
+                world.resource::<crate::fire::FireFrame>().0.len(),
+                world.resource::<crate::shockwave::WaveFrame>().0.len(),
+            );
+            if found == (fires, waves) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("never found");
+    }
+
+    /// How many fires and waves the camera draws.
+    fn blasts_drawn(app: &mut App) -> (usize, usize) {
+        let world = app.sub_app_mut(RenderApp).world_mut();
+        let mut fires = world.query::<&fire::ViewFires>();
+        let fires = fires.iter(world).map(fire::ViewFires::count).sum();
+        let mut waves = world.query::<&shockwave::ViewWaves>();
+        let waves = waves.iter(world).map(shockwave::ViewWaves::count).sum();
+        (fires, waves)
+    }
+
+    /// A fire and a shockwave in view are drawn from the frame they go off to
+    /// their last, with pipelines made before there were any.
     #[test]
     fn a_blast_in_view_is_marched_until_it_is_over() {
+        use crate::{Fireball, Fuse, Shockwave};
         for (msaa, hdr) in [(Msaa::Sample4, true), (Msaa::Off, false)] {
             let (mut app, _) = noop_app(msaa, hdr);
             let before = smoke_pipelines(&mut app);
             for ours in ["fire_march_pipeline", "shock_march_pipeline", "shock_bend_pipeline"] {
                 assert!(before.iter().any(|(label, _)| label == ours), "{msaa:?}: no {ours}");
             }
-            let drawn = |app: &mut App| {
-                let world = app.sub_app_mut(RenderApp).world_mut();
-                let mut views = world.query::<&fire::ViewFires>();
-                views.iter(world).map(fire::ViewFires::count).sum::<usize>()
-            };
-            let waves = |app: &mut App| {
-                let world = app.sub_app_mut(RenderApp).world_mut();
-                let mut views = world.query::<&shockwave::ViewWaves>();
-                views.iter(world).map(shockwave::ViewWaves::count).sum::<usize>()
-            };
-            // One waiting isn't drawn, though its shape is uploaded.
-            let waiting = crate::Fireball::grenade().with_fuse(crate::Fuse::Waiting);
-            let waiting = app
-                .world_mut()
-                .spawn((waiting, Transform::from_xyz(1.0, 0.1, 0.0)))
-                .id();
-            app.world_mut()
-                .spawn((crate::Fireball::bomb(), Transform::from_xyz(0.0, 0.1, 0.0)));
-            // Slowed down, to be there still by the time its way is found.
-            let wave = crate::Shockwave::bomb().with_reach(12.0, 2.0);
-            app.world_mut().spawn((wave, Transform::from_xyz(0.0, 0.1, 0.0)));
-            let (mut fires_seen, mut waves_seen) = (false, false);
-            for _ in 0..30 {
+            // Ones waiting aren't drawn, though their ways are uploaded.
+            let place = Transform::from_xyz(0.0, 0.1, 0.0);
+            let world = app.world_mut();
+            let later = world.spawn((Fireball::grenade().with_fuse(Fuse::Waiting), place)).id();
+            let fire = world.spawn((Fireball::bomb().with_fuse(Fuse::Waiting), place)).id();
+            let wave = Shockwave::bomb().with_reach(24.0, 0.6).with_fuse(Fuse::Waiting);
+            let wave = world.spawn((wave, place)).id();
+            until_found(&mut app, 2, 1);
+            assert_eq!(blasts_drawn(&mut app), (0, 0), "{msaa:?}: drawn before they went off");
+            app.world_mut().get_mut::<Fireball>(fire).unwrap().fuse = Fuse::Now;
+            app.world_mut().get_mut::<Shockwave>(wave).unwrap().fuse = Fuse::Now;
+            // At 50 ms a frame, the wave is over after 0.6 s and the fire after
+            // 1.2 s.
+            for frame in 0..40 {
                 app.update();
-                fires_seen |= drawn(&mut app) == 1;
-                waves_seen |= waves(&mut app) == 1;
-                std::thread::sleep(Duration::from_millis(2));
+                let drawn = (usize::from(frame < 24), usize::from(frame < 12));
+                // The clock counts whole ticks, so it may be a frame out.
+                if ![11, 12, 23, 24].contains(&frame) {
+                    assert_eq!(blasts_drawn(&mut app), drawn, "{msaa:?}: frame {frame}");
+                }
             }
-            assert!(
-                fires_seen && waves_seen,
-                "{msaa:?}: fire {fires_seen}, wave {waves_seen}"
-            );
             assert_eq!(
                 smoke_pipelines(&mut app).len(),
                 before.len(),
                 "{msaa:?}: some made late"
             );
+            app.world_mut().get_mut::<Fireball>(later).unwrap().fuse = Fuse::Now;
+            app.update();
+            assert_eq!(blasts_drawn(&mut app), (1, 0), "{msaa:?}: the waiting one never lit");
             // What wgpu refuses in one frame comes up in the next.
-            for _ in 0..5 {
-                app.update();
-            }
-            // 2 s, at 50 ms a frame.
-            for _ in 0..45 {
-                app.update();
-            }
-            assert_eq!((drawn(&mut app), waves(&mut app)), (0, 0), "{msaa:?}: not over");
-            app.world_mut().get_mut::<crate::Fireball>(waiting).unwrap().fuse = crate::Fuse::Now;
             app.update();
+        }
+    }
+
+    /// Of passes with one name, Bevy's diagnostics count one a frame: however
+    /// many blasts are in view, each of their passes is one.
+    #[test]
+    fn every_blast_in_view_is_in_the_timings() {
+        use crate::{Fireball, Fuse, Shockwave};
+        use bevy::diagnostic::{DiagnosticPath, DiagnosticsStore};
+        let (mut app, _) = noop_app(Msaa::Sample4, true);
+        for x in [-2.0, 0.0, 2.0] {
+            let place = Transform::from_xyz(x, 0.1, 0.0);
+            let fire = Fireball::bomb().with_fuse(Fuse::Waiting);
+            let wave = Shockwave::bomb().with_fuse(Fuse::Waiting);
+            app.world_mut().spawn((fire, wave, place));
+        }
+        until_found(&mut app, 3, 3);
+        let mut blasts = app.world_mut().query::<(&mut Fireball, &mut Shockwave)>();
+        for (mut fire, mut wave) in blasts.iter_mut(app.world_mut()) {
+            (fire.fuse, wave.fuse) = (Fuse::Now, Fuse::Now);
+        }
+        for _ in 0..6 {
             app.update();
-            assert_eq!(drawn(&mut app), 1, "{msaa:?}: the waiting one never lit");
+            assert_eq!(blasts_drawn(&mut app), (3, 3));
+        }
+        for pass in crate::quality::BLAST_PASSES {
+            let timings = app.world().resource::<DiagnosticsStore>();
+            let path = DiagnosticPath::new(format!("render/{pass}/elapsed_cpu"));
+            let timings = timings.get(&path).unwrap_or_else(|| panic!("{pass} isn't timed"));
+            let mut times: Vec<_> = timings.measurements().map(|one| one.time).collect();
+            let all = times.len();
+            times.dedup();
+            assert!(
+                all >= 4 && times.len() == all,
+                "{pass}: {all} in {} frames",
+                times.len()
+            );
         }
     }
 
