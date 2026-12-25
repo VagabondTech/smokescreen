@@ -61,10 +61,7 @@ fn shoot(
         });
     }
     if keys.just_pressed(KeyCode::KeyH) {
-        explosions.write(SmokeExplosion {
-            center: Vec3::new(0.0, 0.5, 3.0),
-            ..default()
-        });
+        explosions.write(SmokeExplosion::grenade(Vec3::new(0.0, 0.5, 3.0)));
     }
 }
 

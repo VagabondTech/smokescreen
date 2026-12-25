@@ -17,6 +17,13 @@ const THICK: f32 = 0.025;
 /// How far it goes of its reach, so all of the shell stays within its grid.
 const GOES: f32 = 0.97;
 
+/// How far out the shell is `through` its life (0 to 1), as a share of its
+/// reach: fastest at first, then held back by the air it squeezes, much as a
+/// real one is.
+fn front(through: f32) -> f32 {
+    GOES * through.powf(0.6)
+}
+
 /// `shock_march.wesl`'s `Wave`. In the internal frame.
 #[derive(ShaderType, Clone, Copy)]
 struct GpuWave {
@@ -241,17 +248,14 @@ pub(super) fn prepare_shockwaves(
                 .filter_map(|wave| {
                     let way = &wave.way;
                     let rect = eye.low_rect(eye.sees(way.bounds)?, DIVISOR);
-                    // Fastest at first, then held back by the air it squeezes,
-                    // much as a real one is.
                     let through = wave.through;
-                    let got = GOES * through.powf(0.6);
                     // Weaker the more air it's spread over, and nothing at
                     // the end.
                     let strength = wave.strength * (1.0 - through).powf(0.8);
                     let offset = uniforms.waves.push(&GpuWave {
                         grid_min: way.min.extend(way.voxel_size),
                         grid_dims: way.dims.as_vec3().extend(way.reach),
-                        bounds_min: way.bounds.0.extend(got),
+                        bounds_min: way.bounds.0.extend(front(through)),
                         bounds_max: way.bounds.1.extend(THICK),
                         right: eye.right.extend(strength),
                         up: eye.up.extend(0.0),
@@ -411,4 +415,47 @@ pub(super) fn shockwave_pass(
         pass.draw(0..3, 0..1);
     }
     span.end(ctx.command_encoder());
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{SharedLevel, Shockwave, SmokeExplosion, SmokePlugin};
+    use smokescreen::{CloudSpec, FlatGround, Smokes, Style, UpAxis};
+
+    use super::*;
+
+    /// A preset's clearing opens right behind the wave of the same name: not
+    /// ahead of it, and not so far behind that the wave has run through
+    /// smoke that then stays where it is.
+    #[test]
+    fn a_blasts_clearing_opens_behind_its_wave() {
+        // A grenade's trails further: it stops short of blowing away all of
+        // the smoke it goes off in.
+        for (explosion, wave, behind) in [
+            (SmokeExplosion::grenade(Vec3::ZERO), Shockwave::grenade(), 2.5),
+            (SmokeExplosion::bomb(Vec3::ZERO), Shockwave::bomb(), 0.9),
+        ] {
+            let level = Arc::new(FlatGround::new(0.0, UpAxis::Y)) as SharedLevel;
+            let config = SmokePlugin::default().config;
+            let rate = config.tick_rate;
+            let mut smokes = Smokes::new(config, level);
+            smokes.pop(CloudSpec::new(Vec3::ZERO, 0, 1, Style::Volumetric));
+            let at = 4 * rate as u64;
+            smokes.explosion(explosion.center, explosion.radius, at);
+            // It opens within an eighth of a second. It starts out as wide as
+            // the flash, so not from the very first tick.
+            for tick in 2..=(0.12 * rate) as u64 {
+                let view = smokes.view(at + tick);
+                let cloud = view.clouds().next().expect("a grown smoke");
+                // Volumetric smoke is half as thick there as it was.
+                let edge = 0.72 * cloud.state.holes[0].radius;
+                let front = wave.reach * front(tick as f32 / rate / wave.lifetime);
+                let gap = front - edge;
+                assert!(
+                    (-0.2..behind).contains(&gap),
+                    "{explosion:?}, tick {tick}: {gap} m behind"
+                );
+            }
+        }
+    }
 }

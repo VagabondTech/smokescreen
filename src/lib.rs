@@ -567,7 +567,7 @@ pub struct SmokeSettings {
     pub noise_frequency: f32,
     /// How much the billow noise carves the cloud's outer layers (0..1).
     /// The noise only ever thins the smoke, so it shows through some smoke
-    /// the rule counts, most while a cloud fades, unless
+    /// the rule counts, most while a cloud fades or a blast thins it, unless
     /// [`noise_within_rule`](Self::noise_within_rule) says otherwise.
     pub erosion: f32,
     /// How much the fine noise frays the edges (0..1).
@@ -639,13 +639,14 @@ pub struct DefaultSmokeStyle(pub SmokeStyle);
 /// How volumetric smoke's noise relates to the rule ([`SmokeSettings::noise_within_rule`]).
 ///
 /// The noise only ever thins the smoke, so it can show through some of what
-/// the rule ([`Tuning::sight_threshold`]) blocks, most while a cloud fades.
-/// Every player sees the same thinning, so between players that is fair; a
-/// server, bots or abilities that use the rule see less than players there.
-/// For those games, `Capped` and `Filled` keep volumetric smoke opaque on
-/// every line the rule blocks (at [`Smoke::density`] 1 or more), each with a
-/// different cost. Both leave thin smoke (wisps, edges, silhouettes) all its
-/// noise. Later versions may add modes, so a `match` on it needs a `_` arm.
+/// the rule ([`Tuning::sight_threshold`]) blocks, most while a cloud fades or
+/// a blast thins it. Every player sees the same thinning, so between players
+/// that is fair; a server, bots or abilities that use the rule see less than
+/// players there. For those games, `Capped` and `Filled` keep volumetric smoke
+/// opaque on every line the rule blocks (at [`Smoke::density`] 1 or more),
+/// each with a different cost. Both leave thin smoke (wisps, edges,
+/// silhouettes) all its noise. Later versions may add modes, so a `match` on
+/// it needs a `_` arm.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Reflect)]
 #[reflect(Default, Debug, PartialEq, Hash)]
 #[non_exhaustive]
@@ -736,9 +737,22 @@ pub struct SmokeBullet {
 }
 
 /// An explosion inside or near smoke: a cleared sphere that refills over
-/// about 5 s.
+/// about 5 s. It opens lines of sight until then, and walls don't stop it.
 ///
-/// Build it with `..default()` (`SmokeExplosion { center, ..default() }`):
+/// [`SmokeExplosion::grenade`] and [`SmokeExplosion::bomb`] go with the
+/// presets of [`Fireball`] and [`Shockwave`]:
+///
+/// ```no_run
+/// # use bevy::prelude::*;
+/// # use bevy_smokescreen::prelude::*;
+/// fn explode(mut commands: Commands, mut explosions: MessageWriter<SmokeExplosion>) {
+///     let place = Vec3::new(4.0, 0.1, 2.0);
+///     commands.spawn((Fireball::grenade(), Shockwave::grenade(), Transform::from_translation(place)));
+///     explosions.write(SmokeExplosion::grenade(place));
+/// }
+/// ```
+///
+/// Or build it with `..default()` (`SmokeExplosion { center, ..default() }`):
 /// later versions may add fields.
 #[derive(Message, Clone, Copy, Debug, Default, PartialEq, Reflect)]
 #[reflect(Default, Debug, PartialEq)]
@@ -746,11 +760,38 @@ pub struct SmokeBullet {
 pub struct SmokeExplosion {
     /// Where it went off, in world units.
     pub center: Vec3,
-    /// Radius of the cleared sphere. `None` uses [`HoleSettings::explosion_radius`].
+    /// Radius of the cleared sphere, in world units. `None` uses
+    /// [`HoleSettings::explosion_radius`]. It's where the clearing ends:
+    /// volumetric smoke is gone from the inner half of it and thins out over
+    /// the rest, and faceted and crystal smoke is cut at four fifths of it.
     pub radius: Option<f32>,
     /// The tick it went off on. `None` lands it on the current
     /// [`SmokeClock::tick`]; see [`SmokeBullet::tick`].
     pub tick: Option<u64>,
+}
+
+impl SmokeExplosion {
+    /// A hand grenade's, to go with [`Shockwave::grenade`]: 4.5 m, for a
+    /// world in metres. It blows the middle out of the smoke it goes off in,
+    /// and what's left at the edge closes over it again.
+    pub fn grenade(center: Vec3) -> Self {
+        Self {
+            center,
+            radius: Some(4.5),
+            ..default()
+        }
+    }
+
+    /// A big bomb's, to go with [`Shockwave::bomb`]: 14 m, for a world in
+    /// metres. It blows away smokes beside it, not only the one it goes off
+    /// in.
+    pub fn bomb(center: Vec3) -> Self {
+        Self {
+            center,
+            radius: Some(14.0),
+            ..default()
+        }
+    }
 }
 
 /// Add to any `Camera3d` that should see smoke. Holds the camera's
@@ -2400,6 +2441,67 @@ mod tests {
         }
         // The shot's tunnel was open before the shot was heard.
         assert!(world.occlusion(line.0, line.1, shot + 5) < world.occlusion(line.0, line.1, shot - 1));
+    }
+
+    /// The presets open the smokes they should, in every look: a grenade the
+    /// one it goes off in, a bomb one 8 m away, and neither one out of its
+    /// reach. Five seconds later it's as if nothing had happened.
+    #[test]
+    fn explosion_presets_open_the_smokes_in_reach() {
+        let rate = SmokePlugin::default().config.tick_rate;
+        let blast = 4 * rate as u64;
+        let (open, closed) = (blast + rate as u64 / 2, blast + 5 * rate as u64 + 1);
+        // At eye height from all round, through the middle and up to 2.5 m
+        // beside it.
+        let lines: Vec<(Vec3, Vec3)> = (0..180)
+            .map(|i| {
+                let (sin, cos) = ((i / 5) as f32 * 5.0).to_radians().sin_cos();
+                let (along, side) = (Vec3::new(cos, 0.0, sin), Vec3::new(-sin, 0.0, cos));
+                let middle = Vec3::Y * 1.5 + side * ((i % 5) as f32 - 2.0) * 1.25;
+                (middle - along * 14.0, middle + along * 14.0)
+            })
+            .collect();
+        for style in [SmokeStyle::Volumetric, SmokeStyle::Faceted, SmokeStyle::Crystal] {
+            // How much cloud is on each line then, and the share of them open.
+            let ask = |explosion: Option<SmokeExplosion>, tick: u64| {
+                let mut smokes = Smokes::new(
+                    SmokePlugin::default().config,
+                    Arc::new(FlatGround::new(0.0, UpAxis::Y)) as SharedLevel,
+                );
+                smokes.pop(CloudSpec::new(Vec3::ZERO, 0, 5, style));
+                if let Some(e) = explosion {
+                    smokes.explosion(e.center, e.radius, blast);
+                }
+                let cloud: Vec<u32> = lines
+                    .iter()
+                    .map(|&(a, b)| smokes.occlusion(a, b, tick).to_bits())
+                    .collect();
+                let open = lines.iter().filter(|&&(a, b)| !smokes.blocks_sight(a, b, tick)).count();
+                (cloud, open as f32 / lines.len() as f32)
+            };
+            let calm = ask(None, open);
+            assert!(calm.1 < 0.15, "{style:?}: {} open before the blast", calm.1);
+            for (explosion, at_least) in [
+                (SmokeExplosion::grenade(Vec3::new(0.0, 0.1, 0.0)), 0.5),
+                (SmokeExplosion::bomb(Vec3::new(-8.0, 0.1, 0.0)), 0.3),
+            ] {
+                let share = ask(Some(explosion), open).1;
+                assert!(share >= at_least, "{style:?}, {explosion:?}: only {share} open");
+                assert!(
+                    ask(Some(explosion), closed) == ask(None, closed),
+                    "{style:?}, {explosion:?}"
+                );
+            }
+            for explosion in [
+                SmokeExplosion::grenade(Vec3::new(-9.0, 0.1, 0.0)),
+                SmokeExplosion::bomb(Vec3::new(-20.0, 0.1, 0.0)),
+            ] {
+                assert!(
+                    ask(Some(explosion), open) == calm,
+                    "{style:?}, {explosion:?} reached it"
+                );
+            }
+        }
     }
 
     /// Smokes without a style of their own pop in `DefaultSmokeStyle`'s, as

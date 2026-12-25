@@ -66,6 +66,10 @@
 //!   five more smokes pop with the first, in a row to the right of every view
 //!   and out of it, so that each view's camera has one level with it. They
 //!   draw nothing, and should cost next to nothing.
+//! - `SMOKE_DEMO_SWEEP_BLAST=grenade` or `bomb`, for the `agreement` script:
+//!   the smoke freezes with a blast's clearing in it, of a grenade that went
+//!   off in its middle or a bomb 8 m beside it.
+//!   `SMOKE_DEMO_SWEEP_BLAST_AGE=<seconds>` says how long ago (default 0.3).
 //! - `SMOKE_DEMO_BUDGET_MS=<ms>` sets the budget for budget mode (default 2).
 //! - `SMOKE_DEMO_GPU_TIMINGS=1` / `0` turns GPU timestamp diagnostics on or
 //!   off (HUD timings, budget mode, the tier sweep). Default: on, except on
@@ -842,7 +846,7 @@ fn explode(commands: &mut Commands, explosions: &mut MessageWriter<SmokeExplosio
         Shockwave::grenade(),
         Transform::from_translation(p),
     ));
-    explosions.write(SmokeExplosion { center: p, ..default() });
+    explosions.write(SmokeExplosion::grenade(p));
     commands.spawn((
         PointLight {
             intensity: 0.0,
@@ -1119,11 +1123,7 @@ fn tick_bombs(
             .remove::<(Bomb, Mesh3d, MeshMaterial3d<StandardMaterial>)>()
             .despawn_children();
         let p = transform.translation;
-        explosions.write(SmokeExplosion {
-            center: p,
-            radius: Some(6.0),
-            ..default()
-        });
+        explosions.write(SmokeExplosion::bomb(p));
         commands.spawn((
             PointLight {
                 intensity: 0.0,
@@ -2267,6 +2267,20 @@ fn spawn_more_smokes(commands: &mut Commands) {
     }
 }
 
+/// The blast that went off before the `agreement` script's smoke froze
+/// (`SMOKE_DEMO_SWEEP_BLAST`): in the middle of it or beside it, and how many
+/// seconds before.
+fn sweep_blast() -> Option<(SmokeExplosion, f32)> {
+    let middle = Vec3::new(0.0, 0.1, 4.6);
+    let explosion = match setting("sweep_blast")?.as_str() {
+        "grenade" => SmokeExplosion::grenade(middle),
+        "bomb" => SmokeExplosion::bomb(middle - Vec3::X * 8.0),
+        _ => return None,
+    };
+    let ago = setting("sweep_blast_age").and_then(|s| s.parse().ok()).unwrap_or(0.3);
+    Some((explosion, ago))
+}
+
 /// The sweep's steady point lights: each a muzzle flash at its brightest
 /// (`shoot`), on a ring around the middle of the smoke.
 fn spawn_sweep_lights(commands: &mut Commands, n: usize) {
@@ -2663,6 +2677,8 @@ struct AgreementRun {
     tier: usize,
     /// `SMOKE_DEMO_TUNNELS`.
     tunnels: Option<Tunnels>,
+    /// `SMOKE_DEMO_SWEEP_BLAST`.
+    blast: Option<(SmokeExplosion, f32)>,
 }
 
 impl AgreementRun {
@@ -2676,6 +2692,7 @@ impl AgreementRun {
                 .and_then(|s| s.parse().ok())
                 .map_or(quality::TIERS - 1, |t: usize| t.min(quality::TIERS - 1)),
             tunnels: Tunnels::from_setting(),
+            blast: sweep_blast(),
         }
     }
 }
@@ -2773,6 +2790,10 @@ fn agreement_run(
                     .is_none_or(|t| t.open(frame, &mut world, &level, clock.tick));
             if frozen {
                 virtual_time.pause();
+                if let Some((explosion, ago)) = &run.blast {
+                    let went_off = clock.tick - (ago * world.config().tick_rate) as u64;
+                    world.explosion(explosion.center, explosion.radius, went_off);
+                }
                 // What the report needs to know: the amount of full-density
                 // cloud a volumetric smoke's light passes through is
                 // -ln(transmittance) / sigma.
@@ -2797,6 +2818,13 @@ fn agreement_run(
                 );
                 if let Some(tunnels) = &run.tunnels {
                     let _ = writeln!(meta, "tunnels {} older smokes", tunnels.older);
+                }
+                if let Some((explosion, ago)) = &run.blast {
+                    let _ = writeln!(
+                        meta,
+                        "blast {:?} at {}, {ago} s ago",
+                        explosion.radius, explosion.center
+                    );
                 }
                 std::fs::write(format!("{}/meta.txt", run.dir), meta).ok();
                 advance(run);
