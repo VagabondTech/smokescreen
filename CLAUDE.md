@@ -304,6 +304,11 @@ cargo run --example presets                 # every preset and look; also basic,
   servers too: only finding their ways and drawing them needs a renderer.
   Everything about them goes by the drawn tick (`spread::age`), so an entity
   goes once its fire and its wave are both over as drawn, not as simulated.
+- A fire is drawn after the smokes, so its march works out how much of it the
+  ones in front hide, from their baked density cut as `detail_density` cuts it
+  (`as_drawn` in `fire_march.wesl`: keep the two in step). By the uncut cloud,
+  as it first was, no fire showed in a hole, and a strip of sky stood between
+  a fire and the edge of the smoke before it.
 - However many fires are in view, one pass marches them and one lays them over
   the scene, and so for shockwaves. Bevy's diagnostics count one span of a
   name a frame, so with a pass each only one of them would show in the

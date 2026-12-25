@@ -327,7 +327,8 @@ struct GpuGlobals {
     /// For `SmokeSettings::noise_within_rule`. Capped: x, how much cloud
     /// (metres at full density) the noise may take from a line of sight.
     /// Filled: from y to z metres of cloud, the opacity the noise took is
-    /// filled back in.
+    /// filled back in. w: which of them it is, for the smoke before a fire: 1,
+    /// 2, or 0 for neither.
     fairness: Vec4,
 }
 
@@ -1609,7 +1610,11 @@ fn prepare_smoke(
         (frame.sight_threshold - 100f32.ln() / extinction).max(0.0),
         (20f32.ln() / extinction).min(threshold - 0.01),
         threshold,
-        0.0,
+        match s.noise_within_rule {
+            NoiseWithinRule::Off => 0.0,
+            NoiseWithinRule::Capped => 1.0,
+            NoiseWithinRule::Filled => 2.0,
+        },
     );
     gpu.globals.write_buffer(&device, &queue);
 }

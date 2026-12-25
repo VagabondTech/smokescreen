@@ -77,7 +77,8 @@ struct SmokeGlobals {
     // For `SmokeSettings::noise_within_rule`. NOISE_CAPPED, x: how much cloud
     // (m at full density) the noise may take from a line of sight.
     // NOISE_FILLED: from y to z metres of cloud the opacity the noise took is
-    // filled back in.
+    // filled back in. w: which of them it is, for the smoke before a fire: 1,
+    // 2, or 0 for neither.
     fairness: vec4<f32>,
 }
 

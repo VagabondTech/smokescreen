@@ -24,7 +24,8 @@
 // frame.
 
 import package::shaders::smoke_common::{
-    SmokeGlobals, SmokeView, FLAG_AS_SHOWN, ray_aabb, interleaved_gradient_noise, sstep
+    SmokeGlobals, SmokeSlot, SmokeView, FLAG_AS_SHOWN, STYLE_FACETED, ray_aabb, interleaved_gradient_noise, remap,
+    sstep
 };
 
 // `render/fire.rs`: `GpuFire`.
@@ -169,13 +170,44 @@ fn luminance(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
-// How much of what's `far` along a ray shows past the smokes before it: by the
-// cloud the rule counts, holes and all, without the noise that frays its
-// edges.
+// How dense volumetric smoke is drawn at `p`, where the rule counts `base` of
+// it. The noise leaves nothing of the thin smoke round a hole or at an edge: a
+// fire shows there, as the scene does. It's `detail_density` in
+// `smoke_march.wesl`, with the average for the fine wisps.
+fn as_drawn(slot: SmokeSlot, p: vec3<f32>, base: f32) -> f32 {
+    if (base > 0.9) {
+        return base;
+    }
+    let seed = vec3<f32>(slot.params.w, slot.params.w * 0.37, slot.params.w * 0.71);
+    let q = (p - globals.wind.xyz * globals.noise.w) * globals.noise.x + seed;
+    let n = textureSampleLevel(noise_texture, linear_repeat, q, 0.0);
+    let erosion = clamp(globals.noise.y + slot.params.z, 0.0, 0.95);
+    let d = clamp(remap(base, (1.0 - n.r) * erosion, 1.0, 0.0, 1.0), 0.0, 1.0);
+    let fray = 0.48 * globals.noise.z * (1.0 - d);
+    return clamp(remap(d, fray, 1.0, 0.0, 1.0), 0.0, 1.0);
+}
+
+// How dense faceted smoke is, where the rule of volumetric smoke would count
+// `base` of it: solid, or nothing. Its puffs come and go whole, as the edge of
+// the cloud gets to them. Once they're all there, their faces are further in,
+// as are those round a hole.
+fn as_faceted(slot: SmokeSlot, base: f32) -> f32 {
+    let all = clamp(min((slot.params.x - 0.9) / 0.3, 1.0 - 8.0 * slot.bounds_max.w), 0.0, 1.0);
+    let face = mix(0.05, 0.35, all);
+    return 4.0 * sstep(face, face + 0.1, base);
+}
+
+// How much of what's `far` along a ray shows past the smokes before it, as
+// they're drawn.
 fn past_smokes(ro: vec3<f32>, rd: vec3<f32>, inv_rd: vec3<f32>, far: f32, jitter: f32) -> f32 {
     let dims = vec3<f32>(globals.grid.xyz);
     let half_texel = 0.5 / dims.z;
+    // How much smoke is on the way: as the rule counts it (m at full density),
+    // and as it's drawn (an optical thickness).
+    var ruled = 0.0;
     var thick = 0.0;
+    // How much more of it the noise may take (m).
+    var budget = select(1e9, globals.fairness.x, globals.fairness.w == 1.0);
     for (var i = 0u; i < globals.counts.x; i++) {
         let slot = globals.slots[i];
         let hit = ray_aabb(ro, inv_rd, slot.bounds_min.xyz, slot.bounds_max.xyz);
@@ -186,17 +218,34 @@ fn past_smokes(ro: vec3<f32>, rd: vec3<f32>, inv_rd: vec3<f32>, far: f32, jitter
         }
         let step = min(max((end - start) / SMOKE_STEPS, slot.grid_min.w), end - start);
         for (var t = start + jitter * step; t < end && thick < SMOKE_THICK; t += step) {
-            var uvw = (ro + rd * t - slot.grid_min.xyz) / (slot.grid_min.w * dims);
+            let p = ro + rd * t;
+            var uvw = (p - slot.grid_min.xyz) / (slot.grid_min.w * dims);
             uvw.z = (clamp(uvw.z, half_texel, 1.0 - half_texel) + slot.bounds_min.w) / f32(globals.grid.w);
             let filled = textureSampleLevel(lit_atlas, linear_clamp, uvw, 0.0).r;
-            if (filled > 0.002) {
-                // Solid voxels hold no smoke: the open ones alone count.
-                let open = textureSampleLevel(open_atlas, linear_clamp, uvw, 0.0).r;
-                thick += min(filled / max(open, 0.004), 1.0) * slot.params.y * globals.medium.w * step;
+            if (filled <= 0.002) {
+                continue;
             }
+            // Solid voxels hold no smoke: the open ones alone count.
+            let open = textureSampleLevel(open_atlas, linear_clamp, uvw, 0.0).r;
+            let base = min(filled / max(open, 0.004), 1.0);
+            var drawn = 0.0;
+            if (slot.holes.z == STYLE_FACETED) {
+                drawn = as_faceted(slot, base);
+            } else {
+                drawn = max(as_drawn(slot, p, base), base - budget / step);
+                budget -= (base - drawn) * step;
+                ruled += base * step;
+            }
+            thick += drawn * slot.params.y * globals.medium.w * step;
         }
     }
-    return max(exp(-thick) - SMOKE_OPAQUE, 0.0) / (1.0 - SMOKE_OPAQUE);
+    // They're drawn opaque before they quite are, and `NOISE_FILLED` fills in
+    // what the noise took.
+    let clear = max(exp(-thick) - SMOKE_OPAQUE, 0.0) / (1.0 - SMOKE_OPAQUE);
+    if (globals.fairness.w == 2.0) {
+        return clear * (1.0 - sstep(globals.fairness.y, globals.fairness.z, ruled));
+    }
+    return clear;
 }
 
 // The next of a ray's points: they're all one step apart, and each ray's a
