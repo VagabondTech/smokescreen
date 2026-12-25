@@ -30,7 +30,8 @@ smokes' is: that adds about 0.4 s to a game's very first launch on the M4, and
 The demo shows both: its HE grenades go off with them, and E throws a bomb,
 which ticks for two seconds where it lands. Try one in the building. The
 README has clips of a bomb in there, a grenade, a bomb outdoors and burning
-fuel.
+fuel. Its map is lit by a low, late sun under a darker sky now, so that fire
+and muzzle flashes stand out.
 
 **Blasts that clear as much smoke as they look like they should.**
 `SmokeExplosion::grenade` clears smoke out to 4.5 m and

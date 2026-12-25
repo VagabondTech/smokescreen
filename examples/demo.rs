@@ -108,8 +108,8 @@ use bevy::{
     diagnostic::{DiagnosticPath, DiagnosticsStore, FrameTimeDiagnosticsPlugin},
     gizmos::config::{DefaultGizmoConfigGroup, GizmoConfigStore},
     input::mouse::AccumulatedMouseMotion,
-    light::{GlobalAmbientLight, light_consts::lux},
-    mesh::{Indices, PrimitiveTopology},
+    light::{GlobalAmbientLight, NotShadowCaster},
+    mesh::{Indices, PrimitiveTopology, VertexAttributeValues},
     platform::time::Instant,
     prelude::*,
     render::{
@@ -219,11 +219,13 @@ fn main() {
         .insert_resource(DefaultSmokeStyle(style))
         .insert_resource(DemoBudget(budget_ms))
         .insert_resource(GlobalAmbientLight {
-            color: Color::srgb(0.75, 0.82, 1.0),
-            brightness: 350.0,
+            color: Color::srgb(0.58, 0.69, 1.0),
+            brightness: 220.0,
             ..default()
         })
-        .insert_resource(ClearColor(Color::srgb(0.55, 0.68, 0.85)))
+        // Seen only until the sky is drawn: a browser compiles its shader in
+        // the background first.
+        .insert_resource(ClearColor(Color::srgb(0.33, 0.43, 0.6)))
         .init_resource::<Effects>()
         .init_resource::<Actions>()
         .init_resource::<MouseLook>()
@@ -511,16 +513,61 @@ fn setup_level(
     commands.insert_resource(SmokeLevel::new(voxels));
     commands.insert_resource(Level(level));
 
+    // Late in the day: a low, warm sun and a dim blue sky, so that fire and
+    // muzzle flashes stand out and smoke still has a bright side.
     commands.spawn((
         DirectionalLight {
-            illuminance: lux::OVERCAST_DAY * 3.0,
+            illuminance: 2100.0,
             shadow_maps_enabled: true,
-            color: Color::srgb(1.0, 0.96, 0.9),
+            color: Color::srgb(1.0, 0.84, 0.66),
             ..default()
         },
         SmokeSun,
-        Transform::from_xyz(-6.0, 12.0, -8.0).looking_at(Vec3::ZERO, Vec3::Y),
+        Transform::from_xyz(-11.0, 7.0, -8.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
+    commands.spawn((
+        Mesh3d(meshes.add(sky_dome())),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::WHITE,
+            unlit: true,
+            fog_enabled: false,
+            cull_mode: None,
+            ..default()
+        })),
+        NotShadowCaster,
+    ));
+}
+
+/// The sky at the horizon and straight up. The far ground fades into the
+/// horizon's (see [`haze`]), so its edge doesn't show.
+const HORIZON: LinearRgba = LinearRgba::rgb(0.40, 0.40, 0.44);
+const ZENITH: LinearRgba = LinearRgba::rgb(0.05, 0.115, 0.27);
+
+/// The sky, as a sphere round the map with its colours in the vertices.
+fn sky_dome() -> Mesh {
+    let radius = 420.0;
+    let mesh = no_uvs(Sphere::new(radius).mesh().uv(64, 48));
+    let positions = mesh
+        .attribute(Mesh::ATTRIBUTE_POSITION)
+        .and_then(VertexAttributeValues::as_float3)
+        .unwrap_or_default();
+    let colors: Vec<[f32; 4]> = positions
+        .iter()
+        .map(|p| {
+            let up = (p[1] / radius).max(0.0).powf(0.55);
+            HORIZON.mix(&ZENITH, up).to_f32_array()
+        })
+        .collect();
+    mesh.with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
+}
+
+/// What the camera sees the far ground through.
+fn haze() -> DistanceFog {
+    DistanceFog {
+        color: HORIZON.into(),
+        falloff: FogFalloff::Linear { start: 34.0, end: 52.0 },
+        ..default()
+    }
 }
 
 /// What the video's clips hide and show.
@@ -601,6 +648,7 @@ fn setup_camera_and_hud(mut commands: Commands, target: Res<ShotTarget>) {
         msaa,
         smoke_camera,
         look,
+        haze(),
         FlyCam { yaw, pitch },
         // The HUD's camera, window or not.
         IsDefaultUiCamera,
