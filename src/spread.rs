@@ -608,7 +608,9 @@ pub(crate) fn find_ways<T: Spreads>(mut blasts: Query<(&T, &mut Spread<T>)>, wor
     }
 }
 
-/// Despawns the entities whose blasts are over.
+/// Despawns the entities whose blasts are over. By the tick drawn, as they are
+/// drawn: a client draws a little behind the newest, and a replay far behind
+/// it.
 pub(crate) fn retire_blasts<T: Spreads>(
     mut commands: Commands,
     blasts: Query<(Entity, &T, &Spread<T>)>,
@@ -616,8 +618,7 @@ pub(crate) fn retire_blasts<T: Spreads>(
     config: Res<SmokeConfig>,
 ) {
     for (entity, blast, spread) in &blasts {
-        let over = |since: u64| clock.tick as f32 - since as f32 >= blast.lifetime() * config.tick_rate;
-        if blast.despawns() && spread.since.is_some_and(over) {
+        if blast.despawns() && age(spread.since, &clock, config.tick_rate) >= blast.lifetime() {
             commands.entity(entity).despawn();
         }
     }
@@ -948,6 +949,37 @@ mod tests {
         app.world_mut().resource_mut::<SmokeClock>().draw_tick = Some(1032);
         app.update();
         assert_eq!(drawn_age(&app), Some(0.25));
+    }
+
+    /// Draws `drawn`, `behind` the newest tick.
+    fn draw(app: &mut App, drawn: u64, behind: u64) {
+        let mut clock = app.world_mut().resource_mut::<SmokeClock>();
+        (clock.tick, clock.draw_tick) = (drawn + behind, Some(drawn));
+        app.update();
+    }
+
+    /// A client draws a little behind the newest tick, and a replay far
+    /// behind it: each sees all of it. However long the match has gone on.
+    #[test]
+    fn it_lasts_as_long_as_it_is_drawn() {
+        const DAY: u64 = 86_400 * 128;
+        for (behind, lit) in [(0, 1000), (13, 1000), (1280, 1000), (13, 40 * DAY)] {
+            let mut app = app();
+            draw(&mut app, lit, behind);
+            let fire = Fireball::grenade().with_fuse(Fuse::At(lit));
+            let fire = app.world_mut().spawn((fire, Transform::default())).id();
+            until_ready(&mut app);
+            // It lasts 96 ticks.
+            draw(&mut app, lit + 95, behind);
+            assert_eq!(drawn_age(&app), Some(95.0 / 128.0), "{behind} behind, lit at {lit}");
+            draw(&mut app, lit + 96, behind);
+            app.update();
+            assert_eq!(drawn_age(&app), None);
+            assert!(
+                app.world().get_entity(fire).is_err(),
+                "{behind} behind, lit at {lit}: left over"
+            );
+        }
     }
 
     /// Set off, or planted, while the level is still being made of its marked
