@@ -2894,6 +2894,9 @@ mod tests {
         use crate::{Fireball, Fuse, Shockwave};
         use bevy::diagnostic::{DiagnosticPath, DiagnosticsStore};
         let (mut app, _) = noop_app(Msaa::Sample4, true);
+        // Their shaders load in the background, and until the pipelines are
+        // made nothing is marched, nor timed.
+        smoke_pipelines(&mut app);
         for x in [-2.0, 0.0, 2.0] {
             let place = Transform::from_xyz(x, 0.1, 0.0);
             let fire = Fireball::bomb().with_fuse(Fuse::Waiting);
@@ -2916,10 +2919,12 @@ mod tests {
             let mut times: Vec<_> = timings.measurements().map(|one| one.time).collect();
             let all = times.len();
             times.dedup();
-            assert!(
-                all >= 4 && times.len() == all,
-                "{pass}: {all} in {} frames",
-                times.len()
+            // One for each of the six frames but the last, whose would come
+            // in with the next.
+            assert_eq!(
+                (all, times.len()),
+                (5, 5),
+                "{pass}: timings, and the frames they came in"
             );
         }
     }
