@@ -676,8 +676,9 @@ pub enum NoiseWithinRule {
     /// the picture needs to be opaque (ln(20) / extinction, 0.43 m by
     /// default, as with `Off`) the opacity it took is filled back in behind
     /// it, completely by the rule's threshold. Keeps the billows; a fading
-    /// cloud stays a textured dome where the rule still blocks. Costs about
-    /// 12 % more than `Off` close up at the best dial step on an Apple M4.
+    /// cloud stays a textured dome where the rule still blocks. Close up at
+    /// the best dial step on an Apple M4 it costs about the same as `Off` on a
+    /// grown cloud, and 6 % more halfway through the fade.
     Filled,
 }
 
