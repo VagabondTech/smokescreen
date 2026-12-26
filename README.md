@@ -6,9 +6,9 @@ Smoke that fills rooms, pours through doorways, stops at walls and blocks sight.
 
 **Status:** early (0.2), for Bevy 0.20 only. Tested on an Apple M4 (macOS) and a software rasteriser, and used in a game on an AMD RX 6700 XT (Windows 10); NVIDIA and Intel GPUs haven't been tried yet.
 
-![A smoke grenade is thrown into a yard, bounces and pops; the cloud floods the yard, bullets carve tunnels through it, and an HE grenade goes off in it with a burst of fire and clears a sphere that refills from the edges](https://raw.githubusercontent.com/VagabondTech/smokescreen/main/docs/media/hero.webp)
+![About a minute of film: smoke floods a yard and a house, runs down a corridor and pours off a ledge; bullets carve tunnels through it, and a grenade clears a hole that fills back in; it hides a target from five bots; the three looks side by side, gas, fog and steam, and lights glowing inside the smoke. Then a bomb goes off in the house: its fire fills the rooms and bursts out of the door and the window, behind a shockwave that bends the view](https://raw.githubusercontent.com/VagabondTech/smokescreen/main/docs/media/film.avif)
 
-*The demo (`examples/demo.rs`) on an Apple M4. **[Play it in your browser](https://vagabondtech.github.io/smokescreen/)** (it needs WebGPU: a current Chrome, Edge or Safari 26; on a phone, drag to look and tap to shoot), or natively with `cargo run --release --example demo`. Throw a bomb (E) into the building to see its fire come out of the door and the window. To add it all to your game, see [Quick start](#quick-start).*
+*A minute with the plugin in the demo's level, on an Apple M4. Only the bomb's close-up isn't drawn by it: that's a model made for the film. **[Play the demo in your browser](https://vagabondtech.github.io/smokescreen/)** (it needs WebGPU: a current Chrome, Edge or Safari 26; on a phone, drag to look and tap to shoot), or natively with `cargo run --release --example demo`. Throw a bomb (E) into the building to see its fire come out of the door and the window. To add it all to your game, see [Quick start](#quick-start).*
 
 **Volumetric**: soft, light-scattering smoke, lit by the sun and self-shadowed.
 
@@ -26,7 +26,7 @@ Smoke that fills rooms, pours through doorways, stops at walls and blocks sight.
 
 ![A bomb goes off inside a building: fire bursts out of the doorway and the window; then again slowed down, and the shockwave comes out first, a clear shell that bends what's behind it](https://raw.githubusercontent.com/VagabondTech/smokescreen/main/docs/media/blast.webp)
 
-*Recorded frame by frame by the demo (`SMOKE_DEMO_SCRIPT=video`); `tools/encode_clips.sh` turns the frames into these animations.*
+*These clips are recorded frame by frame by the demo (`SMOKE_DEMO_SCRIPT=video`), and `tools/encode_clips.sh` turns the frames into animations. The film at the top is cut from other recordings in the same level, with fires drawn more finely than a game draws them; `tools/encode_film.sh` turned it into an animation.*
 
 ## What you get
 
