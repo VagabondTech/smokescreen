@@ -199,7 +199,7 @@ cargo run --example presets                 # every preset and look; also basic,
 | `tools/` | `agreement.py`, `fairness.py`: reports from the demo's captures |
 | `web/` | The page that hosts the browser build of the demo |
 | `docs/design.md` | How it works, measurements; keep it in step with the code |
-| `docs/media/` | The README's clips: recorded by the demo's `video` script, encoded by `tools/encode_clips.sh`; remake them when the look changes |
+| `docs/media/` | The README's clips: recorded by the demo's `video` script, encoded by `tools/encode_clips.sh`; remake them when the look changes. The first, `film.avif`, is a film cut outside the repository (the owner has it, with how to make it again), encoded by `tools/encode_film.sh`, whose comments say what Safari needs of a long clip. `hero.webp` was the first until 0.2.2: keep it, as the pages of 0.2.2 and earlier on crates.io and docs.rs load it from `main` |
 | `README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `ROADMAP.md` | For users and contributors; record user-visible changes in the changelog |
 | `llms.txt` | The API on one page with recipes, for coding assistants; compiled as doc tests, shipped in the plugin's package, served on the demo's site |
 

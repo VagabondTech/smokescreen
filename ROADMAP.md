@@ -47,7 +47,8 @@ both).
   determinism hash, MSRV), the plugin (Linux) and the browser build.
 - **The README's media** are recorded by the demo (`SMOKE_DEMO_SCRIPT=video`)
   on a real GPU and encoded with `tools/encode_clips.sh`, so they can be
-  remade whenever the look changes.
+  remade whenever the look changes. Only the film at the top is cut from
+  other recordings (`tools/encode_film.sh`).
 - **crates.io:** `smokescreen` and `bevy_smokescreen` 0.1.0 (2026-10-17),
   0.1.1 (2026-10-18, the performance work of two reviews) and 0.2.0
   (2026-10-29: volumetric smoke up to 86 % cheaper to draw on an Apple M4,
