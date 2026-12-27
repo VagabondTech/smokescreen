@@ -1,7 +1,7 @@
 //! Smoke against walls and floors: dense right up to them wherever they sit
 //! on the voxel lattice, no more than half a voxel of smoke past a wall
-//! thinner than a voxel (at any angle), and a voxelised level that answers
-//! exactly like the level it was built from.
+//! thinner than a voxel (at any angle, and however thin), and a voxelised
+//! level that answers exactly like the level it was built from.
 
 mod common;
 
@@ -140,6 +140,186 @@ fn smoke_goes_at_most_half_a_voxel_past_a_thin_wall() {
         // And the near side is full.
         let (a, b) = (Vec3::new(thin_x + 0.3, 1.0, -6.0), Vec3::new(thin_x + 0.3, 1.0, 6.0));
         assert!(view.blocks_sight(a, b), "wall at {thin_x}: no smoke in front of it");
+    }
+}
+
+/// However thin a box is and wherever it sits (right on a voxel boundary, or
+/// kilometres from the origin, where a float is coarse), one of the voxels
+/// around its middle is blocked: no row of them steps over it. Every voxel it
+/// reaches a tenth of a voxel into is blocked, and for a box a quarter of a
+/// voxel thick or more those are all.
+#[test]
+fn no_box_falls_between_two_voxels() {
+    let mut rng = common::Rng(0x7a11_0fb0_0c5e_0001);
+    let (v, half) = (0.3f32, 0.15f32);
+    let mut thin_boxes = 0;
+    for i in 0..30_000 {
+        let reach = Vec3::splat(if i % 2 == 0 { 20.0 } else { 4000.0 });
+        let mut middle = rng.point(-reach, reach);
+        if i % 3 == 0 {
+            middle = (middle / v).round() * v;
+        }
+        let thin = rng.next_u32() % 8;
+        let mut size = Vec3::ZERO;
+        for axis in 0..3 {
+            let (lo, hi) = if thin & 1 << axis != 0 {
+                (0.0, 0.07)
+            } else {
+                (0.075, 1.5)
+            };
+            size[axis] = rng.range(lo, hi);
+        }
+        let wall = ObstacleBox::from_center_size(middle, size);
+        let level = BoxObstacles {
+            boxes: vec![wall],
+            ground: None,
+        };
+        let mut blocked = 0;
+        for n in 0..27 {
+            let step = Vec3::new((n % 3) as f32, ((n / 3) % 3) as f32, (n / 9) as f32) - 1.0;
+            let c = ((middle / v).floor() + step + 0.5) * v;
+            let reached = (c + half * 0.8).cmpgt(wall.min).all() && (c - half * 0.8).cmplt(wall.max).all();
+            let blocks = level.is_blocked(c, half);
+            assert!(blocks || !reached, "{wall:?} reaches into the open voxel at {c}");
+            assert!(thin != 0 || blocks == reached, "{wall:?} blocks the voxel at {c}");
+            blocked += blocks as u32;
+        }
+        assert!(blocked > 0, "{wall:?} blocks no voxel around its middle");
+        thin_boxes += (thin != 0) as u32;
+    }
+    assert!(thin_boxes > 20_000, "only {thin_boxes} thin boxes");
+}
+
+/// Smoke stops at walls and floors made of boxes, however thin they are and
+/// wherever they sit on the voxel lattice: in every look, in metres and in
+/// Z-up inches. One that lay right between two voxels used to block neither,
+/// and smoke went straight through it. So did explosions that walls stop.
+#[test]
+fn smoke_stops_at_box_walls_and_floors_of_any_thickness() {
+    for units in [Units::METRES_Y_UP, common::z_up_inches()] {
+        let config = stopped_by_walls(Config::new(units, 128.0));
+        let v = config.tuning.voxel_size;
+        let up = units.up_vector();
+        let metre = 1.0 / units.metres_per_unit;
+        let boundary = (2.1 * metre / v).round() * v;
+        let (a, b) = (
+            units.from_internal(Vec3::new(-8.0, -2.0, -8.0)),
+            units.from_internal(Vec3::new(8.0, 8.0, 8.0)),
+        );
+        // A wall across either horizontal axis, and a floor a storey up.
+        for across in [Vec3::X, up.cross(Vec3::X).abs(), up] {
+            let is_floor = across == up;
+            let along = if is_floor { Vec3::X } else { Vec3::ONE - across - up };
+            let aside = Vec3::ONE - across - along;
+            for (thick, off) in [0.0, 0.01, 0.03, 0.06]
+                .into_iter()
+                .flat_map(|t| (-3..=3).map(move |k| (t, k)))
+            {
+                let middle = boundary + 0.01 * off as f32 * metre;
+                let reach = across * 0.5 * thick * metre + (Vec3::ONE - across) * 15.0 * metre;
+                let source = BoxObstacles {
+                    boxes: vec![ObstacleBox {
+                        min: across * middle - reach,
+                        max: across * middle + reach,
+                    }],
+                    ground: Some(FlatGround::new(0.0, units.up)),
+                };
+                // The smoke is this side of a wall and on top of a floor. A
+                // line along it, some metres past it (or short of it).
+                let past = if is_floor { -1.0 } else { 1.0 };
+                let line = |d: f32, h: f32| {
+                    let p = across * (middle + past * (d + 0.5 * thick * d.signum()) * metre) + aside * h * metre;
+                    (p - along * 7.0 * metre, p + along * 7.0 * metre)
+                };
+                let origin = if is_floor {
+                    up * (middle + (0.5 * thick + 0.02) * metre)
+                } else {
+                    Vec3::ZERO
+                };
+                for style in [Style::Volumetric, Style::Faceted, Style::Crystal] {
+                    let what = format!("{units:?}, {style:?}: {thick} m thick at {middle} across {across}");
+                    let spec = CloudSpec::new(origin, 0, 7, style);
+                    if style == Style::Volumetric {
+                        let voxels = VoxelObstacles::from_level(a.min(b), a.max(b), v, &source);
+                        assert!(
+                            fill_cloud(&config, &spec, &source) == fill_cloud(&config, &spec, &voxels),
+                            "{what}: another cloud with the voxelised level"
+                        );
+                    }
+                    let mut smokes = Smokes::new(config.clone(), &source);
+                    smokes.pop(spec);
+                    let view = smokes.view(5 * 128);
+                    for (d, h) in [0.16, 0.4, 0.8, 1.6]
+                        .into_iter()
+                        .flat_map(|d| [(d, 0.3), (d, 1.0), (d, 1.7)])
+                    {
+                        let (a, b) = line(d, h);
+                        assert_eq!(view.occlusion(a, b), 0.0, "{what}: smoke {d} m past it");
+                    }
+                    let (a, b) = line(-1.0, 1.0);
+                    assert!(view.occlusion(a, b) > 4.0, "{what}: little smoke in front of it");
+                    let (a, b) = line(0.5, 1.0);
+                    smokes.explosion(a.midpoint(b), Some(6.0 * metre), 5 * 128);
+                    let view = smokes.view(5 * 128 + 32);
+                    assert!(
+                        view.clouds().all(|c| c.state.holes.is_empty()),
+                        "{what}: an explosion behind it reaches the smoke"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Closed rooms at random places, each side of two thin panes that meet
+/// anywhere, a little out of line: no smoke gets out.
+#[test]
+fn smoke_stays_in_rooms_of_thin_panes() {
+    let mut rng = common::Rng(0x0c10_5ed0_4004_0001);
+    for room in 0..300 {
+        // On centimetres, on voxel boundaries, and anywhere.
+        let snap = |x: f32| match room % 3 {
+            0 => (x * 100.0).round() / 100.0,
+            1 => (x / 0.3).round() * 0.3,
+            _ => x,
+        };
+        let lo = rng
+            .point(Vec3::new(-4.0, 0.1, -4.0), Vec3::new(-1.2, 1.0, -1.2))
+            .to_array();
+        let hi = rng.point(Vec3::new(1.2, 3.0, 1.2), Vec3::new(4.0, 5.0, 4.0)).to_array();
+        let (lo, hi) = (lo.map(snap), hi.map(snap));
+        let mut boxes = Vec::new();
+        for axis in 0..3 {
+            for side in [lo[axis], hi[axis]] {
+                let split = (axis + 1 + rng.next_u32() as usize % 2) % 3;
+                let seam = snap(rng.range(lo[split] + 0.3, hi[split] - 0.3));
+                for (from, to) in [(lo[split] - 0.06, seam), (seam, hi[split] + 0.06)] {
+                    let mut min = Vec3::from(lo) - 0.06;
+                    let mut max = Vec3::from(hi) + 0.06;
+                    (min[split], max[split]) = (from, to);
+                    // Both hold the side's plane, so they touch.
+                    let thick = rng.range(0.0, 0.06);
+                    min[axis] = side - thick * rng.range(0.0, 1.0);
+                    max[axis] = min[axis] + thick;
+                    boxes.push(ObstacleBox { min, max });
+                }
+            }
+        }
+        let level = BoxObstacles { boxes, ground: None };
+        let origin = rng.point(Vec3::new(-0.6, 1.6, -0.6), Vec3::new(0.6, 2.4, 0.6));
+        let grid = fill_cloud(&config(), &CloudSpec::new(origin, 0, room, Style::Volumetric), &level).grid;
+        let mut filled = 0;
+        for i in (0..grid.distance.len()).filter(|&i| grid.distance[i] != grid::EMPTY_VOXEL) {
+            let (i, d) = (i as u32, grid.dims);
+            let cell = smokescreen::glam::UVec3::new(i % d.x, (i / d.x) % d.y, i / (d.x * d.y));
+            let c = grid.min + (cell.as_vec3() + 0.5) * grid.voxel_size;
+            assert!(
+                c.cmpgt(Vec3::from(lo) - 0.06).all() && c.cmplt(Vec3::from(hi) + 0.06).all(),
+                "room {room}, {lo:?} to {hi:?}: smoke outside it, at {c}"
+            );
+            filled += 1;
+        }
+        assert!(filled > 200, "room {room}: only {filled} voxels of smoke in it");
     }
 }
 
@@ -414,10 +594,11 @@ fn smoke_goes_at_most_half_a_voxel_past_thin_or_inside_out_mesh_walls() {
 
 /// The voxelised level is exact even where a wall's face lies exactly on
 /// a voxel's centre, or on the edge of the shrunk cube `BoxObstacles` tests
-/// (a voxel centre plus 0.4 voxels), where the slightest difference in how
-/// the two compute a voxel's centre would flip the answer. Faces across
-/// both horizontal axes, in metres and in Z-up inches (where one of them
-/// runs backwards in the internal frame).
+/// (a voxel centre plus 0.4 voxels), or a thin wall's middle on the edge of
+/// what counts as in a voxel, where the slightest difference in how the two
+/// compute a voxel's centre would flip the answer. Faces across both
+/// horizontal axes, in metres and in Z-up inches (where one of them runs
+/// backwards in the internal frame).
 #[test]
 fn voxelised_level_is_exact_on_voxel_boundaries() {
     for units in [Units::METRES_Y_UP, common::z_up_inches()] {
@@ -428,22 +609,27 @@ fn voxelised_level_is_exact_on_voxel_boundaries() {
         let k = (2.0 * metre / v).round();
         let centre = (k + 0.5) * v;
         let edge = v * 0.5 * 0.8;
+        // Walls 1 m thick from the face outwards, and thin ones by their middle.
+        let mut walls = Vec::new();
+        for face in [centre, centre + edge, centre - edge] {
+            walls.push((face, face + metre));
+        }
+        for face in [-centre, -centre + edge, -centre - edge] {
+            walls.push((face - metre, face));
+        }
+        for middle in [
+            centre - v * 0.49,
+            centre + v * 0.515,
+            -centre - v * 0.49,
+            -centre + v * 0.515,
+        ] {
+            walls.push((middle - 0.02 * metre, middle + 0.02 * metre));
+        }
         for across in [Vec3::X, up.cross(Vec3::X).abs()] {
             let along = Vec3::ONE - across - up;
-            for face in [
-                centre,
-                centre + edge,
-                centre - edge,
-                -centre,
-                -centre + edge,
-                -centre - edge,
-            ] {
-                // A wall 1 m thick from the face outwards, on a floor.
-                let (lo, hi) = if face > 0.0 {
-                    (face, face + metre)
-                } else {
-                    (face - metre, face)
-                };
+            for &(lo, hi) in &walls {
+                // On a floor, its face towards the smoke.
+                let face = if lo > 0.0 { lo } else { hi };
                 let wall = ObstacleBox {
                     min: across * lo - along * 9.0 * metre,
                     max: across * hi + along * 9.0 * metre + up * 3.0 * metre,

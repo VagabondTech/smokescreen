@@ -14,12 +14,14 @@ use smokescreen::*;
 struct Brushes(Vec<(Vec3, Vec3)>);
 
 impl Level for Brushes {
+    /// Is the cube at `center`, `half` either side, blocked? The whole of it:
+    /// a thin wall can hide between two smaller ones.
     fn is_blocked(&self, center: Vec3, half: f32) -> bool {
-        center.z < half * 0.25
+        center.z < half
             || self
                 .0
                 .iter()
-                .any(|(lo, hi)| (center + half * 0.8).cmpgt(*lo).all() && (center - half * 0.8).cmplt(*hi).all())
+                .any(|(lo, hi)| (center + half).cmpgt(*lo).all() && (center - half).cmplt(*hi).all())
     }
 
     fn ray_hit(&self, origin: Vec3, dir: Vec3, max: f32) -> bool {

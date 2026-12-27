@@ -3,6 +3,27 @@
 Changes that alter simulation results (and so break lockstep with older
 versions) are marked **results**.
 
+## Unreleased
+
+- **results** Smoke no longer goes straight through thin walls and floors
+  made of `BoxObstacles`. One less than about 6 cm thick (a fifth of a
+  voxel) that lay right between two voxels blocked neither of them: a 5 cm
+  floor at a height of 3.00 m stopped no smoke, and one at 3.10 m all of
+  it. Now a box blocks at least one layer of voxels however thin it is.
+  Fires and shockwaves went through such walls too, and so did explosions
+  that walls should stop (`HoleSettings::explosion_through_walls` off): all
+  of them go by the same voxels.
+  - Only smoke beside boxes less than 7 cm thick can come out differently.
+    Every other level gives the same results, bit for bit: the determinism
+    hashes are unchanged, and a new one covers thin boxes. Meshes
+    (`SmokeObstacle`, `VoxelObstacles::from_triangles`) never had the gap.
+  - If your level has such boxes, update servers and clients together, and
+    make any voxels you store or ship (`VoxelObstacles::to_bytes`) again:
+    they keep the answers they were made with.
+  - A `Level` of your own can have the same gap if it tests less than the
+    whole voxel: the docs of `Level::is_blocked` say what to do. The
+    `server` example did, and tests the whole voxel now.
+
 ## 0.2.2 (2026-12-26)
 
 Fire and shockwaves for blasts, and blasts that clear more smoke. Both crates

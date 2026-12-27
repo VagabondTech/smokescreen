@@ -841,10 +841,25 @@ mod tests {
         Arc::new(voxels)
     }
 
+    /// In one with walls and a roof of thin panes too, each right between two
+    /// of the level's voxels, whether it asks the panes or voxels of them.
     #[test]
     fn it_stays_in_a_closed_room() {
         fn check<T: Spreads>(blast: &T) {
-            let way = way_of(blast, &room(false), Vec3::new(0.0, 0.3, 0.0));
+            let panes = boxes(&[
+                ([-3.02, 0.0, -3.02], [-2.98, 3.02, 3.02]),
+                ([2.98, 0.0, -3.02], [3.02, 3.02, 3.02]),
+                ([-3.02, 0.0, -3.02], [3.02, 3.02, -2.98]),
+                ([-3.02, 0.0, 2.98], [3.02, 3.02, 3.02]),
+                ([-3.02, 2.98, -3.02], [3.02, 3.02, 3.02]),
+            ]);
+            let voxels = VoxelObstacles::from_level(Vec3::splat(-16.0), Vec3::splat(16.0), 0.3, &panes);
+            for room in [room(false), panes, Arc::new(voxels)] {
+                stays(blast, &room);
+            }
+        }
+        fn stays<T: Spreads>(blast: &T, room: &SharedLevel) {
+            let way = way_of(blast, room, Vec3::new(0.0, 0.3, 0.0));
             assert!(found(&way, Vec3::new(2.0, 1.5, 2.0)).is_some());
             for outside in [
                 [4.4, 1.0, 0.0],

@@ -79,10 +79,12 @@ smokescreen = "0.2"
   it can't read are wrong (`VoxelBytesError`), and never panics on them.
 - `Level` asks two things: whether a voxel-sized box is blocked
   (`is_blocked`), and whether a point is inside (`is_inside`, which by
-  default asks `is_blocked` with a box of size zero). The second lets smoke
-  fill right up to walls that only clip a voxel. If your collision code
-  can't test a point, answer with `is_blocked(point, half a voxel)`: smoke
-  then stops up to half a voxel short of such walls.
+  default asks `is_blocked` with a box of size zero). Test the whole box:
+  between two smaller ones a thin wall can go unnoticed, and stop no smoke.
+  The second question lets smoke fill right up to walls that only clip a
+  voxel. If your collision code can't test a point, answer with
+  `is_blocked(point, half a voxel)`: smoke then stops up to half a voxel
+  short of such walls.
 - `fill_cloud` runs a whole fill outside the world (on a worker thread,
   say) for `Smokes::insert`. A `CloudShape` has no wire format: what it
   holds is not part of the API, so between machines send the `CloudSpec`.
