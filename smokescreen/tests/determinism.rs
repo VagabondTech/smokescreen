@@ -4,8 +4,9 @@
 //! the way) and hash every result; in metres, in Z-up inches, and once more
 //! with the faceted core rule and volumetric samples half a voxel apart; and
 //! apart from those, with the faceted chord rule, with explosions that walls
-//! stop, and with crisp ones. The hashes must be the same on every platform
-//! the game ships on: run this in CI on each.
+//! stop, and with crisp ones. And hash levels voxelised from meshes and from
+//! thin boxes, with clouds filled in them. The hashes must be the same on
+//! every platform the game ships on: run this in CI on each.
 
 mod common;
 
@@ -196,6 +197,27 @@ fn determinism_hash_crisp_explosions() {
 /// Recorded on x86_64-unknown-linux-gnu.
 const EXPECTED_MESHES: u64 = 0x5eef_51a1_bce5_3bc4;
 
+/// Hash a voxelised level, and the test clouds filled in it. How many of their
+/// voxels are padded?
+fn hash_level(units: Units, voxels: &VoxelObstacles, hash: &mut Fnv) -> u32 {
+    for chunk in voxels.to_bytes().chunks(4) {
+        let mut w = [0u8; 4];
+        w[..chunk.len()].copy_from_slice(chunk);
+        hash.word(u32::from_le_bytes(w));
+    }
+    let config = Config::new(units, 128.0);
+    let mut padded = 0;
+    for (origin, seed) in common::pops() {
+        let spec = CloudSpec::new(units.from_internal(origin), 0, seed, Style::Volumetric);
+        let shape = fill_cloud(&config, &spec, voxels);
+        for (&d, &o) in shape.grid.distance.iter().zip(&shape.grid.occupancy) {
+            hash.word(d as u32 | (o as u32) << 8);
+            padded += (o == grid::occupancy::PADDED) as u32;
+        }
+    }
+    padded
+}
+
 /// Voxelising triangles (what `SmokeObstacle` does on every machine that
 /// doesn't load shipped bytes) gives the same voxels everywhere, and so the
 /// same clouds: the test level's boxes as meshes facing outwards, plus a
@@ -244,25 +266,62 @@ fn voxelised_meshes_are_the_same_everywhere() {
     }
     let voxels = VoxelObstacles::from_triangles(&triangles, 0.3, 1.2, UpAxis::Y);
     let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
-    for chunk in voxels.to_bytes().chunks(4) {
-        let mut w = [0u8; 4];
-        w[..chunk.len()].copy_from_slice(chunk);
-        hash.word(u32::from_le_bytes(w));
-    }
-    let config = Config::new(Units::METRES_Y_UP, 128.0);
-    let mut padded = 0;
-    for (origin, seed) in common::pops() {
-        let shape = fill_cloud(&config, &CloudSpec::new(origin, 0, seed, Style::Volumetric), &voxels);
-        for (&d, &o) in shape.grid.distance.iter().zip(&shape.grid.occupancy) {
-            hash.word(d as u32 | (o as u32) << 8);
-            padded += (o == grid::occupancy::PADDED) as u32;
-        }
-    }
+    let padded = hash_level(Units::METRES_Y_UP, &voxels, &mut hash);
     println!("mesh determinism hash: {:#018x} ({padded} padded voxels)", hash.0);
     assert!(padded > 100, "only {padded} padded voxels");
     if EXPECTED_MESHES != 0 {
         assert_eq!(
             hash.0, EXPECTED_MESHES,
+            "voxels or clouds differ from the recorded platform"
+        );
+    }
+}
+
+/// Recorded on aarch64-apple-darwin, like `EXPECTED`.
+const EXPECTED_THIN: u64 = 0x0f5a_8e01_dc35_9fc9;
+
+/// Boxes too thin to reach far into any voxel, which the levels above have
+/// none of: panes and floors up to 6 cm thick around the test clouds, every
+/// other one right on a voxel boundary, in metres and in Z-up inches.
+#[test]
+fn thin_boxes_are_the_same_everywhere() {
+    let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
+    for units in [Units::METRES_Y_UP, common::z_up_inches()] {
+        let voxel_size = Config::new(units, 128.0).tuning.voxel_size;
+        let mut rng = common::Rng(0x0714_b0c5_0000_0001);
+        let boxes = (0..48).map(|i| {
+            let (near, _) = common::pops()[i % 8];
+            let axis = i / 8 % 3;
+            let mut middle = near + rng.point(Vec3::new(-4.0, 0.3, -4.0), Vec3::new(4.0, 3.5, 4.0));
+            let mut size = rng.point(Vec3::splat(1.0), Vec3::splat(4.0));
+            size[axis] = rng.range(0.0, 0.06);
+            if i % 2 == 0 {
+                middle[axis] = (middle[axis] / 0.3).round() * 0.3;
+            }
+            let (a, b) = (
+                units.from_internal(middle - 0.5 * size),
+                units.from_internal(middle + 0.5 * size),
+            );
+            ObstacleBox {
+                min: a.min(b),
+                max: a.max(b),
+            }
+        });
+        let level = BoxObstacles {
+            boxes: boxes.collect(),
+            ground: Some(FlatGround::new(0.0, units.up)),
+        };
+        let (a, b) = (
+            units.from_internal(Vec3::new(-22.0, -1.0, -17.0)),
+            units.from_internal(Vec3::new(22.0, 6.0, 17.0)),
+        );
+        let voxels = VoxelObstacles::from_level(a.min(b), a.max(b), voxel_size, &level);
+        hash_level(units, &voxels, &mut hash);
+    }
+    println!("thin box determinism hash: {:#018x}", hash.0);
+    if EXPECTED_THIN != 0 {
+        assert_eq!(
+            hash.0, EXPECTED_THIN,
             "voxels or clouds differ from the recorded platform"
         );
     }

@@ -774,6 +774,7 @@ fn main() {
 ```
 
 - A cloud at tick *t* is a pure function of its `CloudSpec`, the level, the `Tuning` and *t*, and holes are events with ticks: send them to clients, and every machine computes the same clouds. Events may arrive late or out of order, and late joiners catch up from the same events: the specs of the clouds still alive, and `smokes.impacts()`, every bullet and explosion the world keeps, exactly as given (`smokes.impact(i)` adds each back).
+- Test the whole cube in `is_blocked`, as above. Between two smaller ones a thin wall can go unnoticed, and stop no smoke. (`BoxObstacles` stops smoke at boxes of any thickness.)
 - `Level::is_inside(point)` defaults to `is_blocked(point, 0.0)`; override it if a box of size zero isn't a point test in your collision code.
 - `fill_cloud(&config, &spec, &level)` runs a whole fill outside the world (on a worker thread, say) and gives a `CloudShape` for `Smokes::insert`. A `CloudShape` has no wire format: between machines, send the `CloudSpec`.
 - `Config::fill_budget` is the fill work per tick (about 0.2 ms on a small cloud VM, under 0.1 ms on an Apple M4). It grows only when a fill wouldn't otherwise be ready by the time its cloud starts, and the finished cloud is the same however the work is split.

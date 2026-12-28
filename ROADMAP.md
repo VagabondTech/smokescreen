@@ -90,12 +90,10 @@ both).
 
 - **Walls thinner than a voxel.** Smoke stops at the middle of the first
   voxel such a wall reaches into, so up to 12 cm can stay clear in front of
-  it and as much can show past it (15 cm with meshes). Padding can't help
-  without letting smoke past the wall. A fix: keep a distance to the wall
-  per solid voxel next to the smoke, and clip samples to it, in the core
-  and the shaders. Worse, a wall or floor made of `BoxObstacles`, 6 cm
-  thick or less and right on a voxel boundary, doesn't stop smoke at all:
-  a bug, to be fixed on its own.
+  it and as much can show past it (15 cm with meshes, and with boxes less
+  than 6 cm thick). Padding can't help without letting smoke past the wall.
+  A fix: keep a distance to the wall per solid voxel next to the smoke, and
+  clip samples to it, in the core and the shaders.
 - **Meshes facing inwards, and single sheets.** A level mesh whose
   triangles face inwards (a room made of one box seen from inside) has no
   inside, nor has a vertical sheet, so smoke stops up to half a voxel short

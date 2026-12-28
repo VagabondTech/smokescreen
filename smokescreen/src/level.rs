@@ -25,6 +25,12 @@ use crate::units::UpAxis;
 pub trait Level {
     /// Is the axis-aligned cube centred at `center` with half-size
     /// `half_extent` blocked by level geometry?
+    ///
+    /// Testing the whole cube is always safe. Testing a smaller one keeps
+    /// doorways wide, as a wall that only grazes a voxel leaves it open, but
+    /// then a thin wall can lie between two neighbours and stop no smoke at
+    /// all. So count every wall as at least as thick as the gap you leave
+    /// between them: [`BoxObstacles`] stops smoke at boxes of any thickness.
     fn is_blocked(&self, center: Vec3, half_extent: f32) -> bool;
 
     /// Is the point `point` inside level geometry? Asked about voxel centres
@@ -161,11 +167,27 @@ impl ObstacleBox {
         }
     }
 
+    /// Does it block the voxel at `center`, `half` either side?
     fn overlaps_cube(&self, center: Vec3, half: f32) -> bool {
+        // Nearly every box is further off than any of the below looks.
+        let far = half * 1.05;
+        if !((center + far).cmpgt(self.min).all() && (center - far).cmplt(self.max).all()) {
+            return false;
+        }
         // Shrink the voxel a little so a voxel that only grazes a wall face
         // stays open; otherwise doorways lose a voxel on each side.
         let h = half * 0.8;
-        (center + h).cmpgt(self.min).all() && (center - h).cmplt(self.max).all()
+        let reached = (center + h).cmpgt(self.min) & (center - h).cmplt(self.max);
+        // A thin box can lie between two neighbours shrunk like that, and
+        // smoke would go straight through it. So along each axis the voxel
+        // that holds a box's middle counts as reached too. Voxels are taken a
+        // hundredth of their size up from where they are, so a floor right on
+        // a boundary blocks the one below it, as in
+        // `VoxelObstacles::from_triangles`; and neighbours overlap by a hair,
+        // so rounding can't lose a middle between them.
+        let middle = (self.min + self.max) * 0.5 - center;
+        let held = middle.cmpgt(Vec3::splat(-0.98 * half)) & middle.cmplt(Vec3::splat(1.03 * half));
+        (reached | held).all()
     }
 
     /// Slab test. Returns the entry distance if the ray hits within `max_dist`.
@@ -185,6 +207,10 @@ impl ObstacleBox {
 
 /// A list of boxes plus an optional ground plane. Fine for prototypes and
 /// blockout levels with up to a few hundred boxes.
+///
+/// A box blocks the voxels it reaches at least a tenth of a voxel into; one
+/// it only grazes stays open, so it doesn't narrow a doorway. However thin it
+/// is, it blocks at least one layer of them, so smoke never goes through it.
 #[derive(Clone, Debug, Default)]
 pub struct BoxObstacles {
     /// The boxes, all solid.
@@ -873,6 +899,24 @@ mod tests {
         assert!(b.ray_entry(Vec3::new(0.0, 1.0, 0.0), -Vec3::Z, 10.0).is_none());
         assert!(b.overlaps_cube(Vec3::new(0.0, 1.0, 5.0), 0.15));
         assert!(!b.overlaps_cube(Vec3::new(0.0, 1.0, 5.4), 0.15));
+    }
+
+    #[test]
+    fn a_thin_box_on_a_voxel_boundary_is_the_lower_voxels() {
+        for thick in [0.0, 0.01, 0.05] {
+            let floor = ObstacleBox::from_center_size(Vec3::new(0.0, 3.0, 0.0), Vec3::new(8.0, thick, 8.0));
+            let blocked = |y: f32| floor.overlaps_cube(Vec3::new(0.15, y, 0.15), 0.15);
+            assert!(!blocked(2.55) && blocked(2.85) && !blocked(3.15), "{thick}");
+            // A point is only in it where it is.
+            assert!(!floor.overlaps_cube(Vec3::new(0.15, 2.95, 0.15), 0.0));
+        }
+        // Without an end, a box still has no middle to go by.
+        let endless = ObstacleBox {
+            min: Vec3::new(f32::NEG_INFINITY, 0.0, f32::NEG_INFINITY),
+            max: Vec3::new(f32::INFINITY, 0.2, f32::INFINITY),
+        };
+        assert!(endless.overlaps_cube(Vec3::new(9.15, 0.15, -4.35), 0.15));
+        assert!(!endless.overlaps_cube(Vec3::new(9.15, 0.45, -4.35), 0.15));
     }
 
     #[test]

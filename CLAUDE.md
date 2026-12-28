@@ -91,9 +91,11 @@ cargo run --example presets                 # every preset and look; also basic,
    facet rules, both volumetric steps); the metres and inches runs again
    under the chord rule, apart (`EXPECTED_CHORDS`, so adding that rule left
    `EXPECTED` alone), with explosions that walls stop (`EXPECTED_WALLS`) and
-   with crisp ones (`EXPECTED_CRISP`); and separately a level voxelised from
-   meshes with clouds filled in it (`EXPECTED_MESHES`).
-   All five must match on every platform. If you change results on purpose,
+   with crisp ones (`EXPECTED_CRISP`); and separately levels voxelised from
+   meshes (`EXPECTED_MESHES`) and from boxes thinner than the gap between two
+   voxels as `BoxObstacles` tests them (`EXPECTED_THIN`), with clouds filled
+   in them.
+   All six must match on every platform. If you change results on purpose,
    re-record them and check them on x86-64 *and* aarch64 (CI runs macOS ARM,
    Linux and Windows).
    Locally, aarch64 under emulation:
