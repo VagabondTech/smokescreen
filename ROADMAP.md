@@ -98,8 +98,10 @@ both).
   triangles face inwards (a room made of one box seen from inside) has no
   inside, nor has a vertical sheet, so smoke stops up to half a voxel short
   of them; and a single sheet facing up counts as ground, so up to a voxel
-  of smoke can show under a raised floor made of one. `from_triangles`
-  could look at the nearest surface's facing near such meshes instead.
+  of smoke can show under a raised floor made of one. And right between two
+  voxels they block the one on the lower side, whichever way they look, so
+  what goes off exactly on one can start past it. `from_triangles` could
+  look at the nearest surface's facing near such meshes instead.
 - **Faceted and crystal smoke against walls.** Their clip (the region
   distance) still crosses zero between the last open voxel and the first
   solid one, so their puffs can stop up to about a voxel short of walls.

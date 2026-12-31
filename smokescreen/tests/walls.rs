@@ -1,7 +1,8 @@
 //! Smoke against walls and floors: dense right up to them wherever they sit
 //! on the voxel lattice, no more than half a voxel of smoke past a wall
-//! thinner than a voxel (at any angle, and however thin), and a voxelised
-//! level that answers exactly like the level it was built from.
+//! thinner than a voxel (at any angle, and however thin), a voxelised level
+//! that answers exactly like the level it was built from, and meshes whose
+//! faces lie right between voxels.
 
 mod common;
 
@@ -530,10 +531,10 @@ fn no_light_comes_through_a_wall() {
     }
 }
 
-/// Smoke in a roofed passage a voxel wide is as dark as the passage is,
-/// wherever it lies on the grid: also where none of every second voxel, which
-/// cast the rays, are in it. And so is all that faceted puffs are lit from
-/// there, up to two voxels past the ones they fill.
+/// Smoke in a roofed passage one or two voxels wide is as dark as the passage
+/// is, wherever it lies on the grid: also where none of every second voxel,
+/// which cast the rays, are in it. And so is all that faceted puffs are lit
+/// from there, up to two voxels past the ones they fill.
 #[test]
 fn smoke_in_a_narrow_passage_is_as_dark_as_it() {
     let rays = light::LightRays {
@@ -557,7 +558,7 @@ fn smoke_in_a_narrow_passage_is_as_dark_as_it() {
         let lit = light::visibility(&shape.grid, &level, &Units::METRES_Y_UP, &rays);
         let mut seen = 0;
         for j in 0..80 {
-            let p = Vec3::new(x + 0.3, 0.25 + 0.15 * (j % 8) as f32, 1.5 - 0.1 * (j / 8) as f32);
+            let p = Vec3::new(x + 0.3, 0.25 + 0.15 * (j % 8) as f32, 1.0 - 0.1 * (j / 8) as f32);
             for (channel, name) in ["sun", "sky"].iter().enumerate() {
                 if let Some([light, _]) = light_at(&shape.grid, |i| lit[i][channel], p) {
                     seen += 1;
@@ -577,7 +578,7 @@ fn smoke_in_a_narrow_passage_is_as_dark_as_it() {
         for i in (0..grid.len()).filter(|&i| grid.region[i] < 128) {
             let c = IVec3::new(i as i32 % d.x, i as i32 / d.x % d.y, i as i32 / (d.x * d.y));
             let p = grid.min + (c.as_vec3() + 0.5) * grid.voxel_size;
-            if !(x..x + 0.6).contains(&p.x) || p.y > 1.8 || !(0.6..1.5).contains(&p.z) {
+            if !(x..x + 0.6).contains(&p.x) || p.y > 1.8 || !(0.0..0.7).contains(&p.z) {
                 continue;
             }
             seen += 1;
@@ -786,6 +787,267 @@ fn voxelised_level_is_exact_on_voxel_boundaries() {
                     );
                 }
             }
+        }
+    }
+}
+
+/// A mesh whose faces lie right between voxels blocks those behind them and
+/// none before them, whichever way they look. Also where boxes stand on each
+/// other, touch, or reach into each other, and with a region that ends right
+/// at them. In metres and in Z-up inches. (Where two meet only along an edge,
+/// or three in one spot, a voxel more can be blocked at the end of an edge.)
+#[test]
+fn meshes_on_the_lattice_block_their_own_voxels() {
+    let mut rng = common::Rng(0x0dd5_1de5_0f00_0010);
+    let mut more = 0;
+    for i in 0..400 {
+        let units = [Units::METRES_Y_UP, common::z_up_inches()][i % 2];
+        let v = Config::new(units, 128.0).tuning.voxel_size;
+        let mut boxes: Vec<(IVec3, IVec3)> = Vec::new();
+        while boxes.len() < 1 + i / 2 % 4 {
+            let lo = rng.point(Vec3::splat(-4.0), Vec3::splat(4.0)).floor().as_ivec3();
+            let hi = lo + rng.point(Vec3::ONE, Vec3::splat(7.0)).as_ivec3();
+            let along_an_edge = |&(a, b): &(IVec3, IVec3)| {
+                let ends = a.cmpeq(hi) | b.cmpeq(lo);
+                (a.cmple(hi) & b.cmpge(lo)).all() && ends.bitmask().count_ones() > 1
+            };
+            if !boxes.iter().any(along_an_edge) {
+                boxes.push((lo, hi));
+            }
+        }
+        let tris: Vec<_> = boxes
+            .iter()
+            .flat_map(|&(lo, hi)| cuboid(lo.as_vec3() * v, hi.as_vec3() * v, true))
+            .collect();
+        let margin = [0.0, v][i / 8 % 2];
+        let level = VoxelObstacles::from_triangles(&tris, v, margin, units.up);
+
+        let inside = |c: IVec3| boxes.iter().any(|&(lo, hi)| (c.cmpge(lo) & c.cmplt(hi)).all());
+        let blocked = |c: IVec3| level.is_blocked((c.as_vec3() + 0.5) * v, 0.5 * v);
+        for k in 0..17 * 17 * 17 {
+            let c = IVec3::new(k % 17, k / 17 % 17, k / 289) - 5;
+            let case = || format!("voxel {c} of {v}, boxes {boxes:?}, a margin of {margin}");
+            if !inside(c) {
+                assert!(!blocked(c) || boxes.len() > 2, "blocked before a face: {}", case());
+                more += blocked(c) as u32;
+            } else if IVec3::AXES.iter().any(|&a| !inside(c + a) || !inside(c - a)) {
+                assert!(blocked(c), "open behind a face: {}", case());
+            }
+            // What it says of what's inside, where a fill may ask.
+            let near = |k: i32| c + IVec3::new(k % 3, k / 3 % 3, k / 9) - 1;
+            if blocked(c) || margin > 0.0 && (0..27).any(|k| blocked(near(k))) {
+                let p = (c.as_vec3() + 0.5) * v;
+                assert_eq!(level.is_inside(p), inside(c), "inside: {}", case());
+            }
+        }
+    }
+    assert!(more < 10, "{more} voxels blocked before faces");
+}
+
+/// A wall that holds no voxel's middle blocks the voxels on both sides of a
+/// face between them: with only the one behind it blocked, smoke popped right
+/// by the wall's other face would start past it. A sheet has nothing behind
+/// it, nor has a ground that faces down by mistake: they block the voxel on
+/// the lower side, whichever way they face.
+#[test]
+fn thin_walls_and_sheets_between_voxels_let_nothing_past() {
+    // From where to where, and which of the voxels -2 to 1 it blocks.
+    let walls = [
+        (0.0, 0.1, [false, true, true, false]),
+        (0.0, 0.14, [false, true, true, false]),
+        (0.0, 0.16, [false, false, true, false]),
+        (-0.1, 0.0, [false, true, false, false]),
+        (-0.16, 0.0, [false, true, false, false]),
+    ];
+    let sheet = [false, true, false, false];
+    for units in [Units::METRES_Y_UP, common::z_up_inches()] {
+        let v = Config::new(units, 128.0).tuning.voxel_size;
+        let metre = 1.0 / units.metres_per_unit;
+        for axis in 0..3 {
+            let across = Vec3::ONE - Vec3::AXES[axis];
+            let part = |lo: f32, hi: f32| {
+                let side = across * 1.3 * metre;
+                cuboid(
+                    Vec3::AXES[axis] * lo * metre - side,
+                    Vec3::AXES[axis] * hi * metre + side,
+                    true,
+                )
+            };
+            let mut levels: Vec<_> = walls.iter().map(|&(lo, hi, want)| (part(lo, hi), want)).collect();
+            // The faces of a box that look along the axis: down it, then up it.
+            let faces: Vec<_> = part(0.0, 1.2)[4 * axis..4 * axis + 2].to_vec();
+            let turned: Vec<_> = faces.iter().map(|t| [t[0], t[2], t[1]]).collect();
+            levels.extend([
+                (faces.clone(), sheet),
+                (turned.clone(), sheet),
+                ([faces, turned].concat(), sheet),
+            ]);
+            for (k, (tris, want)) in levels.into_iter().enumerate() {
+                let level = VoxelObstacles::from_triangles(&tris, v, v, units.up);
+                for (j, want) in want.into_iter().enumerate() {
+                    let p = (Vec3::AXES[axis] * (j as f32 - 1.5) + 0.5 * across) * v;
+                    let got = level.is_blocked(p, 0.5 * v);
+                    assert_eq!(got, want, "{units:?}, axis {axis}, level {k}, voxel {}", j as i32 - 2);
+                }
+            }
+        }
+    }
+}
+
+/// Does the way from `p` to `q` meet the triangle, or an edge of it?
+fn meets(t: &[Vec3; 3], p: Vec3, q: Vec3) -> bool {
+    let [a, b, c] = t.map(|p| p.as_dvec3());
+    let (p, way) = (p.as_dvec3(), (q - p).as_dvec3());
+    let (e, f) = (b - a, c - a);
+    let h = way.cross(f);
+    let det = e.dot(h);
+    if det.abs() < 1.0e-14 {
+        return false;
+    }
+    let k = (p - a).cross(e);
+    let (u, w, at) = ((p - a).dot(h) / det, way.dot(k) / det, f.dot(k) / det);
+    u >= -1.0e-9 && w >= -1.0e-9 && u + w <= 1.0 + 1.0e-9 && (0.0..=1.0).contains(&at)
+}
+
+/// Nothing gets through a mesh: no triangle lies between the middles of two
+/// open voxels side by side, whatever the mesh, and wherever its faces lie on
+/// the lattice. Boxes facing out and in, sheets, slopes and loose triangles,
+/// most of them with faces right between voxels or a hair off.
+#[test]
+fn no_mesh_has_gaps_between_its_voxels() {
+    let mut rng = common::Rng(0x0dd5_1de5_0f00_0012);
+    for i in 0..240 {
+        let v = [0.3, 0.25, 0.3 / 0.0254][i % 3];
+        // Two in three lie between voxels, half of those a hair off it.
+        let at = |rng: &mut common::Rng, x: f32| {
+            let hair = rng.range(-0.02, 0.02);
+            [x.round(), x.round() + hair, x][rng.next_u32() as usize % 3]
+        };
+        let point = |rng: &mut common::Rng, p: Vec3| Vec3::new(at(rng, p.x), at(rng, p.y), at(rng, p.z));
+        let mut tris = Vec::new();
+        for k in 0..5 {
+            let lo = rng.point(Vec3::splat(-5.0), Vec3::splat(5.0));
+            let lo = point(&mut rng, lo);
+            let hi = lo + rng.point(Vec3::splat(0.1), Vec3::splat(5.0));
+            let hi = point(&mut rng, hi).max(lo + 0.02);
+            match (i / 3 + k) % 5 {
+                0 | 1 => tris.extend(cuboid(lo, hi, true)),
+                2 => tris.extend(cuboid(lo, hi, false)),
+                3 => {
+                    // One face of a box: a sheet. Every other one leans.
+                    let face = 2 * (rng.next_u32() as usize % 6);
+                    let lean = if k % 2 == 0 { rng.range(-0.3, 0.3) } else { 0.0 };
+                    let leant = |p: Vec3| p + Vec3::new(p.y, 0.0, p.y) * lean;
+                    tris.extend(cuboid(lo, hi, true)[face..face + 2].iter().map(|t| t.map(leant)));
+                }
+                _ => tris.extend((0..6).map(|_| {
+                    let mut near = || {
+                        let p = lo + rng.point(Vec3::splat(-1.5), Vec3::splat(1.5));
+                        point(&mut rng, p)
+                    };
+                    [near(), near(), near()]
+                })),
+            }
+        }
+        for t in &mut tris {
+            *t = t.map(|p| p * v);
+        }
+        let level = VoxelObstacles::from_triangles(&tris, v, v, UpAxis::Y);
+        let middle = |c: IVec3| (c.as_vec3() + 0.5) * v;
+        let open = |c: IVec3| !level.is_blocked(middle(c), 0.5 * v);
+        for t in &tris {
+            let lo = (t[0].min(t[1]).min(t[2]) / v).floor().as_ivec3() - 1;
+            let size = (t[0].max(t[1]).max(t[2]) / v).floor().as_ivec3() + 2 - lo;
+            for k in 0..size.element_product() {
+                let c = lo + IVec3::new(k % size.x, k / size.x % size.y, k / (size.x * size.y));
+                for next in IVec3::AXES.map(|a| c + a) {
+                    assert!(
+                        !(open(c) && open(next) && meets(t, middle(c), middle(next))),
+                        "level {i}, voxels of {v}: {t:?} lies between the open voxels {c} and {next}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Smoke popped exactly on a mesh wall starts before it, not inside: as from
+/// a grenade that sticks to what it hits, where a game takes the point its
+/// ray met the wall for the grenade's middle. Also a hair off that, and a
+/// millimetre past it. Walls between voxels, facing every way.
+#[test]
+fn smoke_popped_exactly_on_a_mesh_wall_starts_before_it() {
+    let mut rng = common::Rng(0x0dd5_1de5_0f00_0011);
+    for i in 0..480 {
+        let units = [Units::METRES_Y_UP, common::z_up_inches()][i % 2];
+        let turned = |v: Vec3| (0..i / 2 % 4).fold(v, |v, _| Vec3::new(v.z, v.y, -v.x));
+        let back = |v: Vec3| (0..(4 - i / 2 % 4) % 4).fold(v, |v, _| Vec3::new(v.z, v.y, -v.x));
+        let thick = [0.2, 0.3, 0.6, 1.0][i / 8 % 4];
+        let off = [0.0, 1.0e-6, -0.001, 0.001, 0.02][i / 32 % 5];
+        let face = 0.3 * rng.range(-20.0, 20.0).round();
+        let mut tris = Vec::new();
+        for (lo, hi) in [
+            (Vec3::new(face - thick, -0.6, -4.0), Vec3::new(face, 3.0, 4.0)),
+            (Vec3::new(face - 4.0, -0.6, -4.0), Vec3::new(face + 4.0, 0.0, 4.0)),
+        ] {
+            let b = obstacle(units, turned(lo).min(turned(hi)), turned(lo).max(turned(hi)));
+            tris.extend(cuboid(b.min, b.max, true));
+        }
+        let v = Config::new(units, 128.0).tuning.voxel_size;
+        let level = VoxelObstacles::from_triangles(&tris, v, v, units.up);
+        let pop = turned(Vec3::new(face + off, rng.range(0.02, 1.5), rng.range(-2.0, 2.0)));
+        let ok = |c: Vec3| back(c).x > face - 0.03 && c.y > -0.03;
+        let (filled, astray) = astray(units, &level, pop, STYLES[i % 3], ok);
+        assert!(
+            filled >= 370 && astray.is_empty(),
+            "case {i}, {units:?}: a wall {thick} m thick, its face at {face}, popped at {pop}: {filled} voxels of smoke, {} of them astray",
+            astray.len()
+        );
+    }
+}
+
+/// In the corners of a room whose walls lie right between voxels, smoke is as
+/// dense as further in. Also where the walls are separate boxes, one of which
+/// runs on behind the other's end or has it reach in. (Where two touch only
+/// along an edge, the open air past it counts in: a little over half.)
+#[test]
+fn smoke_is_dense_in_the_corners_between_mesh_walls() {
+    for (thick, on, into, least) in [
+        (0.3, 0.3, 0.0, 0.95),
+        (0.6, 0.6, 0.0, 0.95),
+        (0.9, 0.3, 0.0, 0.95),
+        (0.9, 0.9, 0.3, 0.95),
+        (0.3, 0.0, 0.0, 0.5),
+        (0.9, 0.0, 0.0, 0.5),
+    ] {
+        let (lo, hi) = (Vec3::new(-1.8, 0.0, -1.5), Vec3::new(1.5, 2.4, 1.8));
+        let (x, z) = (Vec3::X, Vec3::Z);
+        let mut tris = cuboid(lo - Vec3::new(1.2, 0.6, 1.2), hi.with_y(0.0) + x + z, true);
+        // The walls across x run on past the others by `on`, and those reach
+        // into them by `into`.
+        for (a, b) in [
+            (lo - x * thick - z * on, hi.with_x(lo.x) + z * on),
+            (lo.with_x(hi.x) - z * on, hi + x * thick + z * on),
+            (lo - z * thick - x * into, hi.with_z(lo.z) + x * into),
+            (lo.with_z(hi.z) - x * into, hi + z * thick + x * into),
+        ] {
+            tris.extend(cuboid(a, b, true));
+        }
+        let level = VoxelObstacles::from_triangles(&tris, 0.3, 0.9, UpAxis::Y);
+        let mut smokes = Smokes::new(config(), &level);
+        smokes.pop(CloudSpec::new(Vec3::new(0.0, 0.05, 0.1), 0, 7, Style::Volumetric).with_volume(60.0));
+        let view = smokes.view(5 * 128);
+        for corner in 0..4 {
+            let up = |off: f32| {
+                let x = if corner % 2 == 0 { lo.x + off } else { hi.x - off };
+                let z = if corner / 2 == 0 { lo.z + off } else { hi.z - off };
+                view.occlusion(Vec3::new(x, 0.3, z), Vec3::new(x, 2.1, z))
+            };
+            let (near, inside) = (up(0.01), up(0.31));
+            assert!(
+                inside > 1.0 && near > least * inside,
+                "corner {corner}, walls {thick} m thick that run on by {on} and reach in by {into}: {near} m of cloud 1 cm off both, {inside} m further in"
+            );
         }
     }
 }
