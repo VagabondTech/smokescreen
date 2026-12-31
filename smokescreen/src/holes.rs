@@ -29,8 +29,9 @@ pub struct HoleSettings {
     /// the next room. `true` by default. With `false`, it leaves a cloud
     /// alone unless a straight line from where it went off reaches some of it
     /// within the radius. That's one answer for the whole cloud: one that
-    /// hangs on both sides of a wall clears on both. An explosion more than a
-    /// few voxels deep in something solid clears nothing.
+    /// hangs on both sides of a wall clears on both. What goes off may be in
+    /// the level itself, such as a barrel, but from two voxels deep in
+    /// something solid or more it may clear nothing.
     ///
     /// It's worked out once for each cloud near each explosion. Behind a wall
     /// that can take thousands of [`Level::is_blocked`](crate::Level::is_blocked)

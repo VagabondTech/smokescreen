@@ -48,9 +48,7 @@ pub(crate) fn reaches<L: Level + ?Sized>(
         return false;
     }
     let blocked = |c: IVec3| level.is_blocked(level_center(c, level_voxel, units), level_voxel * 0.5);
-    let Some(from) = open_voxel(center / v, blocked) else {
-        return false;
-    };
+    let inside = |c: IVec3| level.is_inside(level_center(c, level_voxel, units));
     // The grid's first voxel on the lattice: its corner is a whole number of
     // voxels from the origin.
     let first = (grid.min / v + 0.5).floor().as_ivec3();
@@ -68,12 +66,17 @@ pub(crate) fn reaches<L: Level + ?Sized>(
         let near = || (grid.min + (c.as_vec3() + 0.5) * v - center).length_squared() <= radius * radius;
         grid.distance[i] != EMPTY_VOXEL && grid.occupancy.get(i) != Some(&occupancy::PADDED) && near()
     };
-    voxels(block_at(lo), block_at(hi)).any(|b| {
-        let corner = b * block;
-        voxels(corner, (corner + block - 1).min(dims - 1))
-            .find(|&c| aim(c))
-            .is_some_and(|c| clear(from, first + c, blocked))
-    })
+    let reaches_from = |from: IVec3| {
+        voxels(block_at(lo), block_at(hi)).any(|b| {
+            let corner = b * block;
+            voxels(corner, (corner + block - 1).min(dims - 1))
+                .find(|&c| aim(c))
+                .is_some_and(|c| clear(from, first + c, blocked))
+        })
+    };
+    let at = center / v;
+    nearest_voxel(at, |c| !blocked(c))
+        .is_some_and(|from| reaches_from(from) || out_of_hollow(at, from, blocked, inside).is_some_and(reaches_from))
 }
 
 /// Every voxel from one corner of a box to the other, both included.
@@ -81,16 +84,19 @@ pub(crate) fn voxels(lo: IVec3, hi: IVec3) -> impl Iterator<Item = IVec3> {
     (lo.z..=hi.z).flat_map(move |z| (lo.y..=hi.y).flat_map(move |y| (lo.x..=hi.x).map(move |x| IVec3::new(x, y, z))))
 }
 
-/// The voxel an explosion's lines start from: the one it goes off in (`at`,
-/// in voxels), or if that's solid, the nearest open one round it, of several
-/// as near the uppermost. It looks as far as [`WAY_OUT`], as what goes off
-/// may be an obstacle itself, such as a barrel. In a voxel that a wall only
-/// reaches into, that's on its own side of the wall, unless the wall is
-/// thinner than half a voxel and it goes off right against it.
-fn open_voxel(at: Vec3, blocked: impl Fn(IVec3) -> bool) -> Option<IVec3> {
+/// Of the voxels that fit, the one an explosion goes off in (`at`, in
+/// voxels), or else the nearest round it, of several as near the uppermost.
+/// It looks as far as [`WAY_OUT`], as what goes off may be an obstacle
+/// itself, such as a barrel.
+///
+/// An explosion's lines start from the nearest open one. In a voxel that a
+/// wall only reaches into, that's on its own side of the wall, unless the
+/// wall is hollow (see [`out_of_hollow`]), or thinner than half a voxel and it
+/// goes off right against it.
+fn nearest_voxel(at: Vec3, fits: impl Fn(IVec3) -> bool) -> Option<IVec3> {
     let corner = at.floor();
-    let (own, inside) = (corner.as_ivec3(), at - corner);
-    if !blocked(own) {
+    let (own, within) = (corner.as_ivec3(), at - corner);
+    if fits(own) {
         return Some(own);
     }
     (1..=WAY_OUT).find_map(|out| {
@@ -101,14 +107,77 @@ fn open_voxel(at: Vec3, blocked: impl Fn(IVec3) -> bool) -> Option<IVec3> {
                     continue;
                 }
                 // From the point to the voxel's box.
-                let (lo, hi) = (step.as_vec3() - inside, step.as_vec3() + 1.0 - inside);
+                let (lo, hi) = (step.as_vec3() - within, step.as_vec3() + 1.0 - within);
                 let far = lo.max(-hi).max(Vec3::ZERO).length_squared();
-                if nearest.is_none_or(|(least, _)| far < least) && !blocked(own + step) {
+                if nearest.is_none_or(|(least, _)| far < least) && fits(own + step) {
                     nearest = Some((far, own + step));
                 }
             }
         }
         nearest.map(|(_, voxel)| voxel)
+    })
+}
+
+/// Where an explosion's lines start instead if `from`, the open voxel nearest
+/// to it, is in the hollow inside of something, which no line leaves: a wall,
+/// a floor or the ground made of surfaces, or the barrel that blew up. `None`
+/// if it isn't, or there's no better one near.
+///
+/// First it looks for its own side of the wall. Of the eight voxels whose
+/// middles are round the explosion, it takes the nearest whose middle is in
+/// open air, and from there goes from voxel to voxel through those that
+/// something only reaches into, until one is open.
+///
+/// Inside a barrel there's none in open air, nor in a room under a terrain,
+/// where everything counts as inside. Then it's the nearest open voxel that
+/// touches nothing solid. The hollow of a wall is seldom wide enough for one.
+///
+/// It asks what's inside only of solid voxels and those beside them, as
+/// [`crate::VoxelObstacles`] knows it of no others.
+fn out_of_hollow(
+    at: Vec3,
+    from: IVec3,
+    blocked: impl Fn(IVec3) -> bool,
+    inside: impl Fn(IVec3) -> bool,
+) -> Option<IVec3> {
+    let touches = |c: IVec3| voxels(c - 1, c + 1).any(&blocked);
+    if !touches(from) || !inside(from) {
+        return None;
+    }
+    let own = at.floor().as_ivec3();
+    let low = (at - 0.5).floor().as_ivec3();
+    let in_air = voxels(low, low + 1).filter(|&c| touches(c) && !inside(c));
+    let mut way: Vec<IVec3> = nearest_middle(at, in_air).into_iter().collect();
+    // Those reached with the last step, all of them solid but at the end.
+    let mut last = 0;
+    while last < way.len() {
+        let open = nearest_middle(at, way[last..].iter().copied().filter(|&c| !blocked(c)));
+        if open.is_some() {
+            return open;
+        }
+        let latest = last..way.len();
+        last = way.len();
+        for i in latest {
+            for c in voxels(way[i] - 1, way[i] + 1) {
+                if (c - own).abs().max_element() <= WAY_OUT && !way.contains(&c) && !inside(c) {
+                    way.push(c);
+                }
+            }
+        }
+    }
+    nearest_voxel(at, |c| !touches(c))
+}
+
+/// Of some voxels, the one whose middle is nearest to a point (in voxels), of
+/// several as near the uppermost.
+fn nearest_middle(at: Vec3, of: impl Iterator<Item = IVec3>) -> Option<IVec3> {
+    let far = |c: IVec3| (c.as_vec3() + 0.5 - at).length_squared();
+    of.reduce(|a, b| {
+        if far(b) < far(a) || far(b) == far(a) && b.y > a.y {
+            b
+        } else {
+            a
+        }
     })
 }
 
@@ -185,6 +254,10 @@ mod tests {
         assert!(lines > 10_000);
     }
 
+    fn open_voxel(at: Vec3, blocked: impl Fn(IVec3) -> bool) -> Option<IVec3> {
+        nearest_voxel(at, |c| !blocked(c))
+    }
+
     #[test]
     fn a_blast_in_a_clipped_voxel_starts_on_its_own_side() {
         // Walls and floors one voxel thick, through voxel 0 of an axis.
@@ -204,5 +277,68 @@ mod tests {
         // Deep in the ground there's nowhere to start.
         assert_eq!(open_voxel(Vec3::splat(0.5), |c| c.y < 3), Some(IVec3::Y * 3));
         assert_eq!(open_voxel(Vec3::splat(0.5), |c| c.y < 4), None);
+    }
+
+    /// Where the second try starts from among boxes made of surfaces, as
+    /// meshes are, their corners in voxels. With `buried`, under a terrain.
+    fn second_start(at: Vec3, boxes: &[(Vec3, Vec3)], buried: bool) -> Option<IVec3> {
+        let blocked = |c: IVec3| {
+            let (lo, hi) = (c.as_vec3(), c.as_vec3() + 1.0);
+            boxes.iter().any(|&(a, b)| {
+                let within = lo.cmpgt(a).all() && hi.cmplt(b).all();
+                hi.cmpgt(a).all() && lo.cmplt(b).all() && !within
+            })
+        };
+        let inside = |c: IVec3| {
+            assert!(
+                voxels(c - 1, c + 1).any(blocked),
+                "asked about {c}, which touches nothing"
+            );
+            let p = c.as_vec3() + 0.5;
+            buried || boxes.iter().any(|&(a, b)| p.cmpgt(a).all() && p.cmplt(b).all())
+        };
+        out_of_hollow(at, open_voxel(at, blocked)?, blocked, inside)
+    }
+
+    /// The voxels between the faces of a wall made of surfaces are open, but
+    /// no line gets out of them.
+    #[test]
+    fn a_blast_by_a_hollow_wall_starts_on_its_own_side() {
+        let v = Vec3::new;
+        let floor = (v(-9.0, -2.0, -9.0), v(9.0, 0.4, 9.0));
+        // Its faces are in voxels 0 and 2, with voxel 1 between them.
+        let wall = (v(0.4, -2.0, -9.0), v(2.3, 9.0, 9.0));
+        let start = |at, buried| second_start(at, &[floor, wall], buried);
+        // At its foot, where the floor reaches into the voxel, and higher up.
+        assert_eq!(start(v(2.35, 0.5, 0.5), false), Some(IVec3::new(3, 1, 0)));
+        assert_eq!(start(v(2.35, 4.6, 0.5), false), Some(IVec3::new(3, 4, 0)));
+        // As near above as below: above.
+        assert_eq!(start(v(2.35, 5.0, 0.5), false), Some(IVec3::new(3, 5, 0)));
+        // A little inside its face or under the floor's, as a hit may be.
+        assert_eq!(start(v(2.25, 4.6, 0.5), false), Some(IVec3::new(3, 4, 0)));
+        assert_eq!(start(v(6.5, 0.05, 0.5), false), Some(IVec3::new(6, 1, 0)));
+        // In a gap between it and a crate that's as narrow as a voxel, so that
+        // none is open: along the gap, and out of it past the crate's side.
+        let crate_beside = (v(2.9, 0.4, -1.6), v(6.2, 3.6, 1.7));
+        let boxes = [floor, wall, crate_beside];
+        assert_eq!(second_start(v(2.6, 0.5, 0.5), &boxes, false), Some(IVec3::new(3, 1, 2)));
+        // Under a terrain all of it counts as inside: the nearest voxel that
+        // touches neither the wall nor the floor.
+        assert_eq!(start(v(2.35, 0.5, 0.5), true), Some(IVec3::new(4, 2, 0)));
+        // Those that don't start in a hollow keep their start.
+        assert_eq!(start(v(3.4, 0.5, 0.5), false), None);
+        assert_eq!(start(v(6.5, 0.5, 0.5), false), None);
+        assert_eq!(start(v(6.5, 6.5, 0.5), true), None);
+        // From the middle of a barrel, out of it at the side.
+        let barrel = (v(0.2, 0.2, 0.2), v(2.9, 3.8, 2.9));
+        assert_eq!(
+            second_start(v(1.5, 1.9, 1.5), &[barrel], false),
+            Some(IVec3::new(1, 1, -2))
+        );
+        // Of one that's too big, there's no way out, and what's inside mustn't
+        // be asked of the voxels in its middle.
+        let tank = (v(0.2, 0.2, 0.2), v(7.8, 7.8, 7.8));
+        assert_eq!(second_start(v(4.0, 4.0, 4.0), &[tank], false), None);
+        assert_eq!(second_start(v(1.9, 1.9, 1.9), &[tank], false), Some(IVec3::splat(2)));
     }
 }

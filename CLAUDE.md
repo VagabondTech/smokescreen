@@ -94,9 +94,10 @@ cargo run --example presets                 # every preset and look; also basic,
    with crisp ones (`EXPECTED_CRISP`); and separately levels voxelised from
    meshes (`EXPECTED_MESHES`) and from boxes thinner than the gap between two
    voxels as `BoxObstacles` tests them (`EXPECTED_THIN`), with clouds filled
-   in them, clouds popped right against walls (`EXPECTED_STARTS`) and smoke
-   walls there (`EXPECTED_LINES`).
-   All eight must match on every platform. If you change results on purpose,
+   in them, clouds popped right against walls (`EXPECTED_STARTS`), smoke
+   walls there (`EXPECTED_LINES`) and explosions there that walls stop
+   (`EXPECTED_BLASTS`).
+   All nine must match on every platform. If you change results on purpose,
    re-record them and check them on x86-64 *and* aarch64 (CI runs macOS ARM,
    Linux and Windows).
    Locally, aarch64 under emulation:
@@ -229,6 +230,15 @@ cargo run --example presets                 # every preset and look; also basic,
   right against a wall is as it always was. A smoke wall goes by that order
   only if no point of its line has such a voxel: with every point in a wall
   looking for one, a line that ends in a thin wall starts smoke past it.
+- Which voxels an explosion's lines start from (`reaches` in `reach.rs`) is a
+  rule of its own, as it may have two starts and a grenade only one. The
+  first, the nearest open voxel, is kept even when it looks like the hollow
+  of a wall: in a bunker under a terrain it's right. The second goes from
+  the nearest voxel middle in open air through voxels that something only
+  reaches into. One step of that is enough but in narrow gaps, where it
+  failed two to ten times as often as going on. A grenade's order for the
+  second did worse in both ways: more explosions that clear nothing, and more
+  that clear smoke through a wall.
 - The smoke composite runs in Bevy's `Core3d` schedule between
   `main_opaque_pass_3d` (and the transmissive pass) and
   `main_transparent_pass_3d`. With MSAA, the overlay passes draw into
