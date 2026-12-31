@@ -484,7 +484,7 @@ fn light_at(grid: &grid::Grid, light: impl Fn(usize) -> u8, p: Vec3) -> Option<[
             smoke += share;
         }
     }
-    (smoke > 0.02 && smoke > 0.5 * open).then(|| [lit / open, lit_all / all])
+    (smoke > 0.02 && smoke > 0.5 * open).then_some([lit / open, lit_all / all])
 }
 
 /// With smoke on both sides of a wall, the sun on one side doesn't light the
