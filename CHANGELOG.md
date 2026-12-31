@@ -5,6 +5,30 @@ versions) are marked **results**.
 
 ## Unreleased
 
+- **results** Smoke popped a little under the ground comes up. Only the
+  surface of a terrain is solid to the core, or of a floor or a crate made of
+  a mesh (`SmokeObstacle`, `VoxelObstacles::from_triangles`). The voxels right
+  under it are open, so the smoke started in there, where nobody sees it. Of
+  the grenades popped 5 to 10 cm under a flat terrain, a quarter had a tenth
+  or more of their smoke under it, and of those popped 20 to 30 cm under it
+  four in five. Now their smoke starts right above the surface: down to 30 cm,
+  at most 1 % still have any such share below, on flat ground, slopes, hills,
+  crates and floors at least 40 cm thick.
+  - A smoke wall comes up as well, along its whole length, so one can be laid
+    from one spot on the ground to another over a low hill. Before, 38 to
+    60 % of the length of such a wall had smoke above the ground, over hills
+    of 30 cm to 1.2 m, and now 98 to 100 %.
+  - One case got worse: smoke popped right under the ceiling of a cellar, if
+    its roof is at most 20 cm thick and the terrain lies right on it. Of that
+    popped 10 to 20 cm below the ceiling 88 to 100 % now starts outside the
+    cellar, up from half, and of that 30 to 45 cm below it 14 to 44 %, where
+    none did. From 60 cm on all of it stays in. The same goes for a floor made
+    of a single sheet with open air below, which the README's limitations tell
+    you to avoid.
+  - Only smoke popped in the voxel (30 cm) under such a surface can come out
+    differently, and smoke walls that run through such places, along steep
+    slopes or through something at most two voxels high. All other smoke is
+    the same. Update servers and clients together.
 - **results** With `HoleSettings::explosion_through_walls` off, an explosion
   right beside a mesh (`SmokeObstacle`, `VoxelObstacles::from_triangles`)
   clears the smoke on its own side. What it reaches was worked out from the

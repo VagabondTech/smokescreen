@@ -1135,9 +1135,17 @@ fn smoke_popped_in_a_narrow_gap_comes_out() {
     }
 }
 
-/// A smoke wall from `a` to `b`: all of its smoke is where it should be, and
-/// there is some over every point of the line that should have any.
-fn check_smoke_wall<L: Level>(units: Units, level: &L, [a, b]: [Vec3; 2], style: Style, ok: impl Fn(Vec3) -> bool) {
+/// A smoke wall from `a` to `b`, which lies `deep` metres under the ground:
+/// all of its smoke is where it should be, and there is some over every point
+/// of the line that should have any.
+fn check_smoke_wall<L: Level>(
+    units: Units,
+    level: &L,
+    [a, b]: [Vec3; 2],
+    deep: f32,
+    style: Style,
+    ok: impl Fn(Vec3) -> bool,
+) {
     let smoke = smoke(units, level, a, Some(b), style);
     let astray = smoke.iter().filter(|&&c| !ok(c)).count();
     assert!(
@@ -1146,7 +1154,7 @@ fn check_smoke_wall<L: Level>(units: Units, level: &L, [a, b]: [Vec3; 2], style:
         smoke.len()
     );
     let points = (a.distance(b) / 0.3).ceil() as i32;
-    for p in (0..=points).map(|i| a.lerp(b, i as f32 / points as f32)) {
+    for p in (0..=points).map(|i| a.lerp(b, i as f32 / points as f32) + deep * Vec3::Y) {
         let over = |c: &Vec3| (c.xz() - p.xz()).length() < 0.45 && (-0.1..1.0).contains(&(c.y - p.y));
         assert!(
             !ok(p) || smoke.iter().any(over),
@@ -1187,7 +1195,7 @@ fn smoke_walls_stand_on_any_ground() {
                 boxes: vec![floor],
                 ground: None,
             };
-            check_smoke_wall(units, &level, line, style, ok);
+            check_smoke_wall(units, &level, line, 0.0, style, ok);
             continue;
         }
         let tris = if i % 4 == 1 {
@@ -1201,7 +1209,7 @@ fn smoke_walls_stand_on_any_ground() {
             vec![[a, b, c], [a, c, d]]
         };
         let level = VoxelObstacles::from_triangles(&tris, v, v, units.up);
-        check_smoke_wall(units, &level, line, style, ok);
+        check_smoke_wall(units, &level, line, 0.0, style, ok);
     }
 }
 
@@ -1231,13 +1239,137 @@ fn smoke_walls_stay_on_their_side_of_a_wall() {
         for line in lines.into_iter().map(|line| line.map(|p| face + p)) {
             if i % 2 == 0 {
                 let boxes = boxes.clone();
-                check_smoke_wall(units, &BoxObstacles { boxes, ground: None }, line, style, ok);
+                check_smoke_wall(units, &BoxObstacles { boxes, ground: None }, line, 0.0, style, ok);
             } else {
                 let tris: Vec<_> = boxes.iter().flat_map(|b| cuboid(b.min, b.max, true)).collect();
                 let level = VoxelObstacles::from_triangles(&tris, 0.3, 0.6, UpAxis::Y);
-                check_smoke_wall(units, &level, line, style, ok);
+                check_smoke_wall(units, &level, line, 0.0, style, ok);
             }
         }
+    }
+}
+
+/// Only the surface of a terrain is solid, or of a floor or a crate made of a
+/// mesh. Smoke popped up to a voxel under it comes up all the same, as it does
+/// from a floor that's a box: from grenades and along smoke walls, on slopes too.
+#[test]
+fn smoke_popped_just_under_the_ground_comes_up() {
+    let mut rng = common::Rng(0x0dd5_1de5_0f00_000d);
+    for i in 0..320 {
+        let units = [Units::METRES_Y_UP, common::z_up_inches()][i / 4 % 2];
+        let v = Config::new(units, 128.0).tuning.voxel_size;
+        let style = STYLES[i / 8 % 3];
+        let height = if i % 9 == 0 { 0.0 } else { rng.range(0.0, 0.3) };
+        let steep = if i % 4 < 2 { 0.8 } else { 0.0 };
+        let slope = Vec3::new(rng.range(-steep, steep), 0.0, rng.range(-steep, steep));
+        let ground = |p: Vec3| height + p.dot(slope);
+        let floor = Vec3::new(6.0, 0.0, 6.0);
+        // The top of a crate, or of what it stands on.
+        let half = Vec3::new(rng.range(0.4, 1.0), 0.0, rng.range(0.4, 1.0));
+        let foot = height - rng.range(0.6, 1.5);
+        let tris = match i % 4 {
+            0 | 1 => {
+                // A terrain: a single sheet that faces up.
+                let [a, b, c, d] = [(-6.0, -6.0), (-6.0, 6.0), (6.0, 6.0), (6.0, -6.0)].map(|(x, z)| {
+                    let p = Vec3::new(x, 0.0, z);
+                    p.with_y(ground(p))
+                });
+                vec![[a, b, c], [a, c, d]]
+            }
+            2 => cuboid(-floor.with_y(0.6 - height), floor.with_y(height), true),
+            _ => {
+                let mut tris = cuboid(-floor.with_y(0.5 - foot), floor.with_y(foot), true);
+                tris.extend(cuboid(-half.with_y(-foot), half.with_y(height), true));
+                tris
+            }
+        };
+        let level: Box<dyn Level> = if i % 4 == 2 && i / 16 % 2 == 0 {
+            let boxes = vec![obstacle(units, -floor.with_y(0.6 - height), floor.with_y(height))];
+            Box::new(BoxObstacles { boxes, ground: None })
+        } else {
+            let tris: Vec<_> = tris.iter().map(|t| t.map(|p| units.from_internal(p))).collect();
+            Box::new(VoxelObstacles::from_triangles(&tris, v, v, units.up))
+        };
+        let on_crate = i % 4 == 3;
+        let ok = |c: Vec3| {
+            if on_crate {
+                c.y > foot - 0.03 && !(c.y < height - 0.03 && c.xz().abs().cmplt(half.xz() - 0.03).all())
+            } else {
+                c.y > ground(c) - 0.05
+            }
+        };
+        let deep = if i % 5 == 0 { 0.3 } else { rng.range(0.0, 0.3) };
+        let at = rng.point(-0.8 * half, 0.8 * half);
+        let pop = at.with_y(ground(at) - deep);
+        let (filled, lost) = astray(units, &level, pop, style, ok);
+        assert!(
+            filled >= 370 && lost.is_empty(),
+            "case {i}: {units:?}, ground at {height}, slope {slope}, popped {deep} m under it at {pop}: {filled} voxels of smoke, {} of them astray, one at {:?}",
+            lost.len(),
+            lost.first()
+        );
+        if !on_crate {
+            let along = rng.point(Vec3::splat(-1.0), Vec3::ONE).with_y(0.0).normalize();
+            // Not so far down a slope that it leaves the fill's grid.
+            let along = along * rng.range(1.5, 3.0).min(1.8 / along.dot(slope).abs());
+            let line = [at - along, at + along].map(|p| p.with_y(ground(p) - deep));
+            check_smoke_wall(units, &level, line, deep, style, ok);
+        }
+    }
+}
+
+/// Smoke popped in the voxel under that of a ceiling stays in the room, however
+/// thin the roof. In one under a terrain too, if the roof with the soil on it is
+/// a voxel thick, though all the air there counts as inside, as the soil does.
+#[test]
+fn smoke_popped_under_a_low_ceiling_stays_there() {
+    let units = Units::METRES_Y_UP;
+    let mut rng = common::Rng(0x0dd5_1de5_0f00_000e);
+    for i in 0..180 {
+        let lo = rng.point(Vec3::ZERO, Vec3::splat(0.3)) - Vec3::new(2.5, 0.0, 2.5);
+        // The bottom of the ceiling's voxel, and of the one under it.
+        let ceiling = 0.3 * [4.0, 5.0, 8.0][i / 9 % 3];
+        let hi = (lo + 5.0).with_y(ceiling + rng.range(0.02, 0.28));
+        let pop = rng.point(lo + 0.4, hi - 0.4).with_y(ceiling - rng.range(0.01, 0.29));
+        let under_terrain = i % 3 == 1;
+        let roof = rng.range(if under_terrain { 0.31 } else { 0.1 }, 0.7);
+        let ok = |c: Vec3| c.cmpgt(lo - 0.03).all() && c.cmplt(hi + 0.03).all();
+        let style = STYLES[i / 3 % 3];
+        let (outer_lo, outer_hi) = (lo - 0.4, (hi + 0.4).with_y(hi.y + roof));
+        let (filled, lost) = if i % 3 == 0 {
+            let level = BoxObstacles {
+                boxes: [
+                    (outer_lo, outer_hi.with_y(lo.y)),
+                    (outer_lo.with_y(hi.y), outer_hi),
+                    (outer_lo, outer_hi.with_x(lo.x)),
+                    (outer_lo.with_x(hi.x), outer_hi),
+                    (outer_lo, outer_hi.with_z(lo.z)),
+                    (outer_lo.with_z(hi.z), outer_hi),
+                ]
+                .map(|(lo, hi)| obstacle(units, lo, hi))
+                .into(),
+                ground: None,
+            };
+            astray(units, &level, pop, style, ok)
+        } else {
+            let mut tris = cuboid(outer_lo, outer_hi, true);
+            tris.extend(cuboid(lo, hi, false));
+            if under_terrain {
+                // The terrain right on the roof, or some way over it.
+                let top = outer_hi.y + if i % 2 == 0 { 0.0 } else { rng.range(0.0, 0.5) };
+                let [a, b, c, d] =
+                    [(-6.0, -6.0), (-6.0, 6.0), (6.0, 6.0), (6.0, -6.0)].map(|(x, z)| Vec3::new(x, top, z));
+                tris.extend([[a, b, c], [a, c, d]]);
+            }
+            let level = VoxelObstacles::from_triangles(&tris, 0.3, 0.6, UpAxis::Y);
+            astray(units, &level, pop, style, ok)
+        };
+        assert!(
+            filled >= 370 && lost.is_empty(),
+            "case {i}: a room from {lo} to {hi}, its roof {roof} m thick, popped at {pop}: {filled} voxels of smoke, {} of them astray, one at {:?}",
+            lost.len(),
+            lost.first()
+        );
     }
 }
 

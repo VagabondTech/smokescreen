@@ -495,10 +495,14 @@ pub(crate) struct FillJob {
     occupancy: Vec<u8>,
     distance: Vec<u8>,
     region: Vec<u8>,
-    // The way out of a wall (see `way_out`).
+    // The way out of a wall or the ground (see `way_out`).
     /// The points of the source still to find a voxel for: where the grenade
     /// lies, or one in each voxel of a line.
+    stuck: Vec<Vec3>,
+    /// Those of them that turned out to lie in a wall.
     walled_in: Vec<Vec3>,
+    /// All of them do, so these have to look for one after all.
+    all_walled_in: bool,
     /// How many of [`rings`] the last of them has looked at.
     ring_cursor: usize,
     /// The best voxel to start from it found so far.
@@ -614,7 +618,9 @@ impl FillJob {
             occupancy: Vec::new(),
             distance: Vec::new(),
             region: Vec::new(),
+            stuck: Vec::new(),
             walled_in: Vec::new(),
+            all_walled_in: false,
             ring_cursor: 0,
             best_start: None,
             starts: Vec::new(),
@@ -828,9 +834,10 @@ impl FillJob {
             *len = Vec3::new(o.x, o.y * vertical, o.z).length();
         }
         let seeds = self.seeds(probe, work);
-        if self.walled_in.is_empty() {
+        if self.stuck.is_empty() {
             self.spread_from(&seeds);
         } else {
+            self.starts = seeds;
             self.stage = Stage::WayOut;
         }
     }
@@ -858,39 +865,44 @@ impl FillJob {
     }
 
     /// The voxel a point of a source lies in, if it's open. Mostly it lies on
-    /// a floor that reaches into that one: then the one above.
+    /// a floor that reaches into that one: then the one above. `None` if the
+    /// one above is solid, as it is in a wall and just under the ground.
     fn open_voxel_at<L: Level + ?Sized>(&mut self, p: Vec3, probe: &Probe<L>, work: &mut Work) -> Option<IVec3> {
         let own = self.voxel_at(p);
-        [own, own + IVec3::Y].into_iter().find(|&c| !self.solid(c, probe, work))
+        let above = own + IVec3::Y;
+        if self.solid(above, probe, work) {
+            None
+        } else if self.solid(own, probe, work) {
+            Some(above)
+        } else {
+            Some(own)
+        }
     }
 
     /// The open voxels the fill spreads from, with their starting distance
-    /// (in voxels), in a fixed order, no repeats. If there are none as the
-    /// source lies against a wall, it leaves the points that have to find
-    /// their way out of it in `walled_in` ([`Self::way_out`]).
+    /// (in voxels), in a fixed order, no repeats. It leaves the points that
+    /// have to look for theirs in `stuck` ([`Self::way_out`]).
     fn seeds<L: Level + ?Sized>(&mut self, probe: &Probe<L>, work: &mut Work) -> Vec<(IVec3, f32)> {
         let origin = self.spec.origin;
         let mut out = Vec::new();
         match self.spec.source {
             Source::Point => match self.open_voxel_at(origin, probe, work) {
                 Some(c) => out.push((c, 0.0)),
-                None => self.walled_in.push(origin),
+                None => self.stuck.push(origin),
             },
             Source::Line { end } => {
                 let n = ((end - origin).length() / (self.v * 0.5)).ceil().max(1.0) as u32;
-                let points = (0..=n).map(|i| origin + (end - origin) * (i as f32 / n as f32));
-                for p in points.clone() {
-                    if let Some(c) = self.open_voxel_at(p, probe, work) {
-                        add(&mut out, c);
+                let mut stuck = Vec::new();
+                for i in 0..=n {
+                    let p = origin + (end - origin) * (i as f32 / n as f32);
+                    match self.open_voxel_at(p, probe, work) {
+                        Some(c) => add(&mut out, c),
+                        None => stuck.push(p),
                     }
                 }
-                // Those in a wall are left out, unless all of them are. One
-                // in each voxel is enough then.
-                if out.is_empty() {
-                    let mut walled_in: Vec<Vec3> = points.collect();
-                    walled_in.dedup_by_key(|p| self.voxel_at(*p));
-                    self.walled_in = walled_in;
-                }
+                // Of these, one in each voxel is enough.
+                stuck.dedup_by_key(|p| self.voxel_at(*p));
+                self.stuck = stuck;
             }
             Source::Box { half } => {
                 // Rounded: each voxel starts as far out as it lies across the
@@ -924,9 +936,19 @@ impl FillJob {
     /// The nearest one outside the walls is on the grenade's own side, unless
     /// the wall is thinner than half a voxel or leans over it. In the hollow
     /// inside of a wall nobody would see the smoke.
+    ///
+    /// The points of a line that lie in a wall are left out, unless all of
+    /// them do. On a slope a point's own voxel and the one above can be solid
+    /// too, but not the next. If only the one above is, see
+    /// [`Self::out_of_the_ground`].
     fn way_out<L: Level + ?Sized>(&mut self, probe: &Probe<L>, work: &mut Work) {
         while !work.exhausted() {
-            let Some(&p) = self.walled_in.last() else {
+            let Some(&p) = self.stuck.last() else {
+                if self.starts.is_empty() && !self.walled_in.is_empty() {
+                    self.stuck = std::mem::take(&mut self.walled_in);
+                    self.all_walled_in = true;
+                    continue;
+                }
                 if self.forget(work) {
                     let starts = std::mem::take(&mut self.starts);
                     self.spread_from(&starts);
@@ -934,20 +956,29 @@ impl FillJob {
                 return;
             };
             work.spend(1);
+            let own = self.voxel_at(p);
+            if !self.solid(own, probe, work) {
+                let c = self.out_of_the_ground(p, own, probe, work);
+                add(&mut self.starts, c);
+                self.stuck.pop();
+                continue;
+            }
+            if !self.all_walled_in && self.solid(own + 2 * IVec3::Y, probe, work) {
+                self.walled_in.push(p);
+                self.stuck.pop();
+                continue;
+            }
             let Some(&step) = rings().get(self.ring_cursor) else {
                 if let Some((_, c)) = self.best_start.take() {
                     add(&mut self.starts, c);
                 }
                 self.ring_cursor = 0;
-                self.walled_in.pop();
+                self.stuck.pop();
                 continue;
             };
             self.ring_cursor += 1;
-            let c = self.voxel_at(p) + step;
-            // From the point to the voxel's box.
-            let at = (p - self.min) / self.v;
-            let (lo, hi) = (c.as_vec3() - at, at - (c + 1).as_vec3());
-            let far = lo.max(hi).max(Vec3::ZERO).length_squared();
+            let c = own + step;
+            let far = self.far(p, c);
             let best = self.best_start.map(|(start, _)| start);
             let better = |side| best.is_none_or(|best| Start::new(side, step, far) < best);
             // Most needn't be asked about: they'd be no better either way.
@@ -958,6 +989,46 @@ impl FillJob {
                 self.best_start = Some((Start::new(side, step, far), c));
             }
         }
+    }
+
+    /// Where smoke starts that popped in an open voxel under a solid one:
+    /// there, as a rule, under a low ceiling. But a terrain or a floor's mesh
+    /// is only its surface to the level, so just under that the voxels are
+    /// open too, and nobody would see the smoke in them. If this one is inside,
+    /// it starts right above the surface instead: from the nearest voxel in
+    /// open air of the nine two up. In a cellar there's none, as all of it
+    /// counts as inside.
+    fn out_of_the_ground<L: Level + ?Sized>(
+        &mut self,
+        p: Vec3,
+        own: IVec3,
+        probe: &Probe<L>,
+        work: &mut Work,
+    ) -> IVec3 {
+        if !matches!(self.side(own, probe, work), Some(Side::Inside)) {
+            return own;
+        }
+        let mut best: Option<(f32, IVec3)> = None;
+        // The one straight above first, so that it's taken if others are as near.
+        for step in [0, -1, 1]
+            .into_iter()
+            .flat_map(|z| [0, -1, 1].map(|x| IVec3::new(x, 2, z)))
+        {
+            let c = own + step;
+            let far = self.far(p, c);
+            // Each touches the solid one above, so that's two questions at most.
+            if best.is_none_or(|(least, _)| far < least) && matches!(self.side(c, probe, work), Some(Side::Outside)) {
+                best = Some((far, c));
+            }
+        }
+        best.map_or(own, |(_, c)| c)
+    }
+
+    /// Squared distance from a point to a voxel's box, in voxels.
+    fn far(&self, p: Vec3, c: IVec3) -> f32 {
+        let at = (p - self.min) / self.v;
+        let (lo, hi) = (c.as_vec3() - at, at - (c + 1).as_vec3());
+        lo.max(hi).max(Vec3::ZERO).length_squared()
     }
 
     /// Forget what the level was asked so far, so that the grid holds what

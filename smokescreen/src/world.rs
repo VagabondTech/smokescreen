@@ -319,8 +319,8 @@ pub enum CloudSource {
     #[default]
     Point,
     /// From every point of the segment from its origin to `end`: a smoke
-    /// wall. It can lie right on the floor. The parts of it inside a wall
-    /// give no smoke.
+    /// wall. It can lie right on the floor, or up to a voxel under it. The
+    /// parts of it inside a wall give no smoke.
     Line {
         /// The segment's other end.
         end: Vec3,
