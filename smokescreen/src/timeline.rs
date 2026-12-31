@@ -37,8 +37,8 @@ impl Default for Timeline {
     }
 }
 
-// `growth`, `dissolve` and `is_growing` are the density model renderers
-// mirror: public for `bevy_smokescreen`, not part of the API.
+// `growth` and `dissolve` are the density model renderers mirror: public for
+// `bevy_smokescreen`, not part of the API.
 impl Timeline {
     /// Radius of the growth front in normalised fill-distance units, 0 → 1.2.
     #[doc(hidden)]
@@ -57,12 +57,6 @@ impl Timeline {
     /// Has the cloud started to grow?
     pub fn has_started(&self, age: f32) -> bool {
         age >= self.start
-    }
-
-    /// Still blooming out (plus a little margin)?
-    #[doc(hidden)]
-    pub fn is_growing(&self, age: f32) -> bool {
-        age < self.start + self.grow_time + 0.05
     }
 
     /// Gone (past its lifetime)?

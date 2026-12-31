@@ -1450,8 +1450,10 @@ struct SlotOwner {
     cloud: CloudId,
     /// Uploaded with lighting (else with everything fully lit, for now).
     lit: bool,
-    /// Bake this frame even if nothing else changed.
-    force_bake: bool,
+    /// Its growth, fade and density as last baked; `None` bakes it afresh.
+    /// Its age can't say whether it's due: a jump in time passes over ticks
+    /// that would have baked it.
+    baked: Option<(f32, f32, f32)>,
     /// Open holes last frame: a change means one just closed.
     holes: u32,
 }
@@ -1472,7 +1474,7 @@ impl SlotTable {
         self.owners[slot] = Some(SlotOwner {
             cloud,
             lit: false,
-            force_bake: true,
+            baked: None,
             holes: 0,
         });
         Some(slot as u32)
@@ -1923,7 +1925,7 @@ fn build_frame(
                 lighting: Some(light.clone()),
             });
             owner.lit = true;
-            owner.force_bake = true;
+            owner.baked = None;
         }
 
         let state = cloud.state;
@@ -1941,13 +1943,10 @@ fn build_frame(
         }
         frame.holes.extend(state.holes.iter().take(room));
         let hole_count = frame.holes.len() as u32 - hole_start;
-        let needs_bake = global_rebake
-            || owner.force_bake
-            || cloud.timeline.is_growing(state.age)
-            || state.dissolve > 0.0
-            || hole_count > 0
-            || hole_count != owner.holes;
-        owner.force_bake = false;
+        let (tint, density) = looks.get(&id).copied().unwrap_or((Vec3::ONE, 1.0));
+        let now = Some((state.growth, state.dissolve, density));
+        let needs_bake = global_rebake || owner.baked != now || hole_count > 0 || hole_count != owner.holes;
+        owner.baked = now;
         owner.holes = hole_count;
         if needs_bake {
             frame.bake.push(frame.slots.len() as u32);
@@ -1970,7 +1969,6 @@ fn build_frame(
         });
         // Offset into the tiling noise so neighbouring smokes don't billow in sync.
         let noise_seed = (smokescreen::math::hash_u32(cloud.spec.seed) >> 8) as f32 / (1u32 << 24) as f32 * 64.0;
-        let (tint, density) = looks.get(&id).copied().unwrap_or((Vec3::ONE, 1.0));
         let (drawn_min, drawn_max) = drawn_bounds(state, cloud.shape.facets.as_ref());
         frame.slots.push(FrameSlot {
             layer,
@@ -2766,6 +2764,38 @@ mod tests {
         assert_eq!(faults, Faults::default(), "over {counted} puff-frames the rule counted");
         let mut puffs = app.world_mut().query::<&CrystalPuff>();
         assert_eq!(puffs.iter(app.world()).count(), 0, "puffs left once the cloud is gone");
+    }
+
+    /// A smoke is baked when anything the bake reads of it has changed, and
+    /// only then. A jump in time, as in a replay or after a stall, passes over
+    /// the ticks that would have baked it on the way.
+    #[test]
+    fn a_smoke_is_baked_when_it_has_changed() {
+        let mut app = headless_app();
+        app.insert_resource(SmokeLevel::new(smokescreen::FlatGround::default()));
+        let smoke = app.world_mut().spawn((Smoke::grenade(), Transform::default())).id();
+        run_until_drawn(&mut app);
+        let world = app.world().resource::<SmokeWorld>();
+        let rate = world.config().tick_rate;
+        let cloud = world.clouds().next().unwrap();
+        let (pop, line) = (cloud.spec().pop_tick, *cloud.timeline());
+        // Whether it's baked in a frame that draws it this long after its pop.
+        let baked = |app: &mut App, age: f32| {
+            let mut clock = app.world_mut().resource_mut::<SmokeClock>();
+            (clock.auto, clock.tick) = (false, pop + (age * rate) as u64);
+            app.update();
+            !app.world().resource::<SmokeFrame>().bake.is_empty()
+        };
+        let (growing, grown, fading) = (line.start + 0.2, 8.0, line.lifetime - 0.5);
+        assert!(baked(&mut app, growing));
+        assert!(baked(&mut app, grown), "a jump past the rest of its growth");
+        assert!(!baked(&mut app, grown + 1.0), "a grown smoke stays as it is");
+        assert!(baked(&mut app, fading));
+        assert!(!baked(&mut app, fading), "no tick has passed");
+        assert!(baked(&mut app, grown), "a jump back out of its fade");
+        app.world_mut().get_mut::<Smoke>(smoke).unwrap().density = 0.5;
+        assert!(baked(&mut app, grown), "its light depends on how dense it looks");
+        assert!(!baked(&mut app, grown));
     }
 
     /// Smoke that stands is lit afresh as the sun moves, however little it
