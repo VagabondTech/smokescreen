@@ -5,6 +5,32 @@ versions) are marked **results**.
 
 ## Unreleased
 
+- **results** Smoke popped right beside a wall starts on its own side of it.
+  Where the wall reached into the voxel the grenade lay in and the one above,
+  the smoke started from the first open voxel round them in a fixed order:
+  often past the wall, or in the hollow inside of a mesh, where nobody saw
+  it. That happened to more than half of the smokes popped 5 to 10 cm from a
+  wall or a crate made of a mesh (`SmokeObstacle`,
+  `VoxelObstacles::from_triangles`), and to a quarter of those by a wall of
+  `BoxObstacles` 10 cm thick. Now the smoke starts from the nearest open
+  voxel outside the wall: in our tests always on its own side of upright
+  walls at least 20 cm thick, and for all but 2 % by those boxes. It also
+  stays in a cellar or bunker under a terrain, if the walls are at least
+  30 cm thick, and mostly comes out of a narrow gap between a crate and a
+  wall, unless the wall is thin.
+  - One case got worse: where a passage 80 cm wide ends at a bunker's front
+    wall, most smokes popped within 20 cm of that wall start outside, up
+    from about 30 %. From 1.2 m wide they stay in. The README's limitations
+    list what else can still go wrong.
+  - Only smoke popped within a voxel (30 cm) of a wall, or on stairs and
+    steep ground, can come out differently. All other smoke is the same, bit
+    for bit. Update servers and clients together.
+  - Make any voxels you store or ship (`VoxelObstacles::to_bytes`) again.
+    They now tell for every open voxel beside a wall whether it is inside.
+    With older ones, smoke popped beside a mesh can still start inside it.
+  - Making them takes longer: 61 ms instead of 52 for a town of 10,000
+    triangles, 100 m across, on an Apple M4. The plugin does it on a worker
+    thread.
 - Light no longer comes through walls, and smoke in a narrow passage is as
   dark as the passage. Smoke in the shade of a wall had a bright strip along
   it, and smoke on its sunlit side a dark one: along a wall 30 cm thick,

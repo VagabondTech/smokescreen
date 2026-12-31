@@ -4,6 +4,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use smokescreen::glam::Vec3;
 use smokescreen::light::{LightRays, visibility};
@@ -224,6 +225,83 @@ fn any_budget_gives_the_same_cloud() {
             .count()
     };
     assert!(padded(3) > 0, "the room's cloud isn't padded");
+}
+
+/// Counts what a level is asked.
+struct Counted<L>(L, AtomicU32);
+
+impl<L: Level> Level for Counted<L> {
+    fn is_blocked(&self, center: Vec3, half_extent: f32) -> bool {
+        self.1.fetch_add(1, Ordering::Relaxed);
+        self.0.is_blocked(center, half_extent)
+    }
+
+    fn is_inside(&self, point: Vec3) -> bool {
+        self.1.fetch_add(1, Ordering::Relaxed);
+        self.0.is_inside(point)
+    }
+
+    fn ray_hit(&self, origin: Vec3, dir: Vec3, max_dist: f32) -> bool {
+        self.0.ray_hit(origin, dir, max_dist)
+    }
+}
+
+/// A passage under a terrain, 90 cm wide. Everything counts as inside there,
+/// its air too, so no voxel is a good one to start from.
+struct Passage;
+
+impl Level for Passage {
+    fn is_blocked(&self, c: Vec3, half: f32) -> bool {
+        c.x - half < -0.5 || c.x + half > 0.4 || c.y - half < 0.1 || c.y + half > 2.5
+    }
+
+    fn is_inside(&self, _: Vec3) -> bool {
+        true
+    }
+
+    fn ray_hit(&self, _: Vec3, _: Vec3, _: f32) -> bool {
+        false
+    }
+}
+
+/// Smoke popped against a wall has to look for a voxel to start from, in the
+/// passage at every one around. That is split like the rest: any budget gives
+/// the same cloud, and no tick does more than one small step too many.
+#[test]
+fn any_budget_finds_the_same_way_out_of_a_wall() {
+    let in_the_room = Vec3::new(-5.0, 0.05, 6.25);
+    let levels: [(&dyn Level, Vec3); 2] = [(&common::level(), in_the_room), (&Passage, Vec3::new(0.35, 0.13, 0.1))];
+    for (level, origin) in levels {
+        let level = Counted(level, AtomicU32::new(0));
+        let spec = CloudSpec::new(origin, 0, 7, Style::Volumetric).with_volume(10.0);
+        let whole = fill_cloud(&config(), &spec, &level);
+        assert!(whole.grid.filled > 300, "{} voxels filled", whole.grid.filled);
+        for budget in [1, 7, 333] {
+            let mut cfg = config();
+            cfg.fill_budget = budget;
+            // Never forced, never expired.
+            cfg.tuning.timeline.start = 1000.0;
+            cfg.tuning.timeline.lifetime = 2000.0;
+            let query_units = cfg.level_query_units;
+            let mut smokes = Smokes::new(cfg, &level);
+            let id = smokes.pop(spec);
+            let (mut tick, mut most) = (0, 0);
+            while smokes.pending_fills() > 0 && tick < 2_000_000 {
+                level.1.store(0, Ordering::Relaxed);
+                smokes.advance(tick);
+                most = most.max(level.1.load(Ordering::Relaxed));
+                tick += 1;
+            }
+            let shape = smokes.cloud(id).and_then(|c| c.shape().cloned()).expect("filled");
+            assert_eq!(*shape, whole, "popped at {origin}, budget {budget}");
+            // A step asks about a voxel and its 26 neighbours at the most.
+            println!("popped at {origin}, budget {budget}: at most {most} queries in a tick");
+            assert!(
+                most <= budget / query_units + 28,
+                "popped at {origin}, budget {budget}: {most} queries in one tick"
+            );
+        }
+    }
 }
 
 /// A fill that hasn't finished when the cloud starts to grow is finished on

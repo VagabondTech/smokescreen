@@ -828,6 +828,324 @@ fn voxelised_level_gives_the_same_clouds_as_its_source() {
     assert!(padded > 50, "only {padded} padded voxels");
 }
 
+/// Boxes made of surfaces, as meshes are. A voxel that none of them passes
+/// through is open, inside a box too, and the level says which are inside,
+/// wherever it is asked.
+struct Shells(Vec<ObstacleBox>);
+
+impl Level for Shells {
+    fn is_blocked(&self, c: Vec3, half: f32) -> bool {
+        self.0.iter().any(|b| {
+            let reached = (c + half).cmpgt(b.min).all() && (c - half).cmplt(b.max).all();
+            let within = (c - half).cmpgt(b.min).all() && (c + half).cmplt(b.max).all();
+            reached && !within
+        })
+    }
+
+    fn is_inside(&self, p: Vec3) -> bool {
+        self.0.iter().any(|b| p.cmpgt(b.min).all() && p.cmplt(b.max).all())
+    }
+
+    fn ray_hit(&self, _: Vec3, _: Vec3, _: f32) -> bool {
+        false
+    }
+}
+
+/// A box given in metres, Y up, in the caller's units.
+fn obstacle(units: Units, lo: Vec3, hi: Vec3) -> ObstacleBox {
+    let (a, b) = (units.from_internal(lo), units.from_internal(hi));
+    ObstacleBox {
+        min: a.min(b),
+        max: a.max(b),
+    }
+}
+
+/// So many cubic metres in the caller's units.
+fn volume(units: Units, cubic_metres: f32) -> f32 {
+    let m = units.metres_per_unit;
+    cubic_metres / (m * m * m)
+}
+
+/// 10 m³ of smoke popped at `pop`: how many voxels it fills, and the middles
+/// of those that aren't where they should be. All in metres, Y up.
+fn astray<L: Level>(units: Units, level: &L, pop: Vec3, style: Style, ok: impl Fn(Vec3) -> bool) -> (u32, Vec<Vec3>) {
+    let spec = CloudSpec::new(units.from_internal(pop), 0, 7, style).with_volume(volume(units, 10.0));
+    let grid = fill_cloud(&Config::new(units, 128.0), &spec, level).grid;
+    let astray = (0..grid.distance.len())
+        .filter(|&i| grid.distance[i] != grid::EMPTY_VOXEL && grid.occupancy[i] == grid::occupancy::OPEN)
+        .map(|i| {
+            let (i, d) = (i as u32, grid.dims);
+            let cell = UVec3::new(i % d.x, (i / d.x) % d.y, i / (d.x * d.y));
+            grid.min + (cell.as_vec3() + 0.5) * grid.voxel_size
+        })
+        .filter(|&c| !ok(c))
+        .collect();
+    (grid.filled, astray)
+}
+
+const STYLES: [Style; 3] = [Style::Volumetric, Style::Faceted, Style::Crystal];
+
+/// Smoke popped right against a wall, as from a grenade that came to rest
+/// there, fills the grenade's own side of it: not the far side, nor the
+/// hollow inside of a mesh, nor what lies under the floor. Walls and floors as
+/// boxes, as meshes and voxelised from another level, on and off the
+/// lattice, and corners of two walls. (Walls thinner than half a voxel don't
+/// always tell the two sides apart.)
+#[test]
+fn smoke_starts_on_its_own_side_of_a_wall() {
+    let mut rng = common::Rng(0x0dd5_1de5_0f00_0001);
+    for i in 0..720 {
+        let units = [Units::METRES_Y_UP, common::z_up_inches()][i % 2];
+        let thick = [0.2, 0.3, 0.4, 0.6, 1.0][i % 5];
+        let corner = i % 4 == 3;
+        // The faces of the wall, of the floor and of the corner's other wall.
+        let mut face = rng.point(Vec3::ZERO, Vec3::splat(0.3));
+        if i % 9 == 0 {
+            face = Vec3::ZERO;
+        }
+        let floor = [0.1, 0.5][i / 2 % 2];
+        let mut boxes = vec![
+            (
+                Vec3::new(face.x - thick, face.y - floor, -4.0),
+                Vec3::new(face.x, 4.0, 4.0),
+            ),
+            (Vec3::new(-4.0, face.y - floor, -4.0), Vec3::new(4.0, face.y, 4.0)),
+        ];
+        // Its middle at least a small grenade's radius off them.
+        let near = |rng: &mut common::Rng| if i % 7 == 0 { 0.02 } else { rng.range(0.02, 0.3) };
+        let mut pop = face + Vec3::new(near(&mut rng), rng.range(0.0, 0.1), rng.range(0.4, 1.0));
+        if corner {
+            boxes.push((
+                Vec3::new(-4.0, face.y - floor, face.z - thick),
+                Vec3::new(4.0, 4.0, face.z),
+            ));
+            pop.z = face.z + near(&mut rng);
+        }
+        // Facing every way.
+        let turn = i / 8 % 4;
+        let turned = |v: Vec3| (0..turn).fold(v, |v, _| Vec3::new(v.z, v.y, -v.x));
+        let boxes: Vec<ObstacleBox> = boxes
+            .iter()
+            .map(|&(lo, hi)| {
+                let (a, b) = (turned(lo), turned(hi));
+                obstacle(units, a.min(b), a.max(b))
+            })
+            .collect();
+        let ok = |c: Vec3| {
+            // Back to where the wall faces +x.
+            let c = (0..(4 - turn) % 4).fold(c, |v, _| Vec3::new(v.z, v.y, -v.x));
+            c.x > face.x - 0.03 && c.y > face.y - 0.03 && (!corner || c.z > face.z - 0.03)
+        };
+        let v = Config::new(units, 128.0).tuning.voxel_size;
+        let reach = Vec3::splat(5.0 / units.metres_per_unit);
+        let (style, pop) = (STYLES[i % 3], turned(pop));
+        let made = match i / 3 % 3 {
+            0 => astray(units, &BoxObstacles { boxes, ground: None }, pop, style, ok),
+            1 => {
+                let tris: Vec<_> = boxes.iter().flat_map(|b| cuboid(b.min, b.max, true)).collect();
+                let level = VoxelObstacles::from_triangles(&tris, v, v, units.up);
+                astray(units, &level, pop, style, ok)
+            }
+            _ => {
+                let level = VoxelObstacles::from_level(-reach, reach, v, &Shells(boxes));
+                astray(units, &level, pop, style, ok)
+            }
+        };
+        assert!(
+            made.0 >= 370 && made.1.is_empty(),
+            "case {i}, {units:?}: a wall {thick} m thick, faces at {face}, popped at {pop}: {} voxels of smoke, {} of them astray, one at {:?}",
+            made.0,
+            made.1.len(),
+            made.1.first()
+        );
+    }
+}
+
+/// Under a terrain, a single sheet that faces up, everything counts as inside:
+/// a cellar as well as the walls around it. A smoke popped in the cellar fills
+/// it all the same, against its walls too. (Up to three voxels thick, that is:
+/// the middle of a thicker one is as far from any surface as the middle of a
+/// room.)
+#[test]
+fn smoke_popped_in_a_cellar_stays_there() {
+    let mut rng = common::Rng(0x0dd5_1de5_0f00_0002);
+    for i in 0..120 {
+        let thick = [0.3, 0.6, 0.9][i % 3];
+        let lo = rng.point(Vec3::splat(-0.3), Vec3::ZERO) - Vec3::new(1.5, 0.0, 1.5);
+        let hi = lo + Vec3::new(3.0, 2.4, 3.0);
+        let mut tris = cuboid(lo - thick, hi + thick, true);
+        tris.extend(cuboid(lo, hi, false));
+        let corner = |x: f32, z: f32| Vec3::new(5.0 * x, hi.y + thick + 0.5, 5.0 * z);
+        let (a, b, c, d) = (
+            corner(-1.0, -1.0),
+            corner(-1.0, 1.0),
+            corner(1.0, 1.0),
+            corner(1.0, -1.0),
+        );
+        tris.extend([[a, b, c], [a, c, d]]);
+        let level = VoxelObstacles::from_triangles(&tris, 0.3, 0.6, UpAxis::Y);
+        let off = if i % 2 == 0 { 0.3 } else { 1.5 };
+        let pop = Vec3::new(
+            if i % 4 < 2 {
+                lo.x + rng.range(0.02, off)
+            } else {
+                hi.x - rng.range(0.02, off)
+            },
+            lo.y + rng.range(0.0, 0.1),
+            rng.range(lo.z + 0.1, hi.z - 0.1),
+        );
+        let ok = |c: Vec3| c.cmpgt(lo - 0.03).all() && c.cmplt(hi + 0.03).all();
+        let (filled, astray) = astray(Units::METRES_Y_UP, &level, pop, STYLES[i / 2 % 3], ok);
+        assert!(
+            filled >= 370 && astray.is_empty(),
+            "a cellar from {lo} to {hi}, its walls {thick} m thick, popped at {pop}: {filled} voxels of smoke, {} of them astray, one at {:?}",
+            astray.len(),
+            astray.first()
+        );
+    }
+}
+
+/// A bunker in a hillside is such a room too, but past its front wall lies
+/// open air, which counts as outside. Smoke popped against the front wall
+/// stays in the bunker.
+#[test]
+fn smoke_popped_in_a_bunker_stays_there() {
+    let mut rng = common::Rng(0x0dd5_1de5_0f00_0006);
+    for i in 0..120 {
+        let front = [0.3, 0.6][i % 2];
+        let mut lo = rng.point(Vec3::ZERO, Vec3::splat(0.3)) - Vec3::new(1.5, 0.0, 1.5);
+        if i % 5 == 0 {
+            lo.y = 0.0;
+        }
+        let hi = lo + Vec3::new(3.0, 2.4, 3.0);
+        // Its floor, roof, back, sides and front.
+        let (from, to) = (lo - 0.4, Vec3::new(hi.x + front, hi.y + 0.4, hi.z + 0.4));
+        let mut tris: Vec<_> = [
+            (from, to.with_y(lo.y)),
+            (from.with_y(hi.y), to),
+            (from, to.with_x(lo.x)),
+            (from, to.with_z(lo.z)),
+            (from.with_z(hi.z), to),
+            (from.with_x(hi.x), to),
+        ]
+        .into_iter()
+        .flat_map(|(a, b)| cuboid(a, b, true))
+        .collect();
+        // The hill: over the roof, down inside the front wall, and on as the
+        // ground before it.
+        let (top, ground, face) = (hi.y + 0.8, lo.y - 0.05, hi.x + 0.8 * front);
+        let ridge = [(-5.0, top), (face - 0.05, top), (face, ground), (5.0, ground)];
+        for step in ridge.windows(2) {
+            let corner = |(x, y): (f32, f32), z: f32| Vec3::new(x, y, z);
+            let (a, b, c, d) = (
+                corner(step[0], -5.0),
+                corner(step[0], 5.0),
+                corner(step[1], 5.0),
+                corner(step[1], -5.0),
+            );
+            tris.extend([[a, b, c], [a, c, d]]);
+        }
+        let level = VoxelObstacles::from_triangles(&tris, 0.3, 0.6, UpAxis::Y);
+        let off = if i % 4 < 2 { 0.3 } else { 1.0 };
+        let pop = Vec3::new(
+            hi.x - rng.range(0.02, off),
+            lo.y + rng.range(0.0, 0.1),
+            rng.range(lo.z + 0.5, hi.z - 0.5),
+        );
+        let ok = |c: Vec3| c.cmpgt(lo - 0.03).all() && c.cmplt(hi + 0.03).all();
+        let (filled, astray) = astray(Units::METRES_Y_UP, &level, pop, STYLES[i / 4 % 3], ok);
+        assert!(
+            filled >= 370 && astray.is_empty(),
+            "a bunker from {lo} to {hi}, its front wall {front} m thick, popped at {pop}: {filled} voxels of smoke, {} of them astray, one at {:?}",
+            astray.len(),
+            astray.first()
+        );
+    }
+}
+
+/// In a gap between a wall and a crate that's narrower than a voxel, no voxel
+/// may be open. The smoke of a grenade that dropped into it comes out of it.
+#[test]
+fn smoke_popped_in_a_narrow_gap_comes_out() {
+    let mut rng = common::Rng(0x0dd5_1de5_0f00_0003);
+    for i in 0..60 {
+        let face = rng.point(Vec3::ZERO, Vec3::splat(0.3));
+        let gap = rng.range(0.1, 0.25);
+        let boxes = vec![
+            obstacle(
+                Units::METRES_Y_UP,
+                Vec3::new(face.x - 0.6, face.y - 0.5, -4.0),
+                Vec3::new(face.x, 4.0, 4.0),
+            ),
+            obstacle(
+                Units::METRES_Y_UP,
+                Vec3::new(face.x + gap, face.y, -0.4),
+                Vec3::new(face.x + gap + 0.8, face.y + 0.8, 0.4),
+            ),
+            obstacle(
+                Units::METRES_Y_UP,
+                Vec3::new(-4.0, face.y - 0.5, -4.0),
+                Vec3::new(4.0, face.y, 4.0),
+            ),
+        ];
+        let walls = boxes.clone();
+        let ok = |c: Vec3| {
+            !walls
+                .iter()
+                .any(|b| c.cmpgt(b.min + 0.03).all() && c.cmplt(b.max - 0.03).all())
+        };
+        let pop = face.with_z(0.0) + Vec3::new(rng.range(0.02, gap - 0.02), rng.range(0.0, 0.1), rng.range(-0.3, 0.3));
+        let made = if i % 2 == 0 {
+            astray(
+                Units::METRES_Y_UP,
+                &BoxObstacles { boxes, ground: None },
+                pop,
+                STYLES[i / 2 % 3],
+                ok,
+            )
+        } else {
+            let tris: Vec<_> = boxes.iter().flat_map(|b| cuboid(b.min, b.max, true)).collect();
+            let level = VoxelObstacles::from_triangles(&tris, 0.3, 0.6, UpAxis::Y);
+            astray(Units::METRES_Y_UP, &level, pop, STYLES[i / 2 % 3], ok)
+        };
+        assert!(
+            made.0 >= 370 && made.1.is_empty(),
+            "a gap of {gap} m at {face}, popped at {pop}: {} voxels of smoke, {} of them astray",
+            made.0,
+            made.1.len()
+        );
+    }
+}
+
+/// Smoke popped against walls, or somewhere inside them, starts at the same
+/// voxel with a voxelised level as with its source, also where the source
+/// knows more than the voxels do: these only say what's inside beside solid
+/// voxels, so nothing else may be asked.
+#[test]
+fn voxelised_level_starts_smoke_where_its_source_does() {
+    let mut rng = common::Rng(0x0dd5_1de5_0f00_0004);
+    for units in [Units::METRES_Y_UP, common::z_up_inches()] {
+        let config = Config::new(units, 128.0);
+        for i in 0..150 {
+            let at = rng.point(Vec3::ZERO, Vec3::splat(0.3));
+            let size = rng.point(Vec3::splat(0.1), Vec3::splat(3.0));
+            let source = Shells(vec![
+                obstacle(units, at, at + size),
+                obstacle(units, at - Vec3::new(4.0, 0.5, 4.0), at + Vec3::new(4.0, 0.0, 4.0)),
+            ]);
+            let reach = Vec3::splat(8.0 / units.metres_per_unit);
+            let voxels = VoxelObstacles::from_level(-reach, reach, config.tuning.voxel_size, &source);
+            let pop = at + rng.point(Vec3::splat(-0.6), size + 0.6);
+            let spec =
+                CloudSpec::new(units.from_internal(pop), 0, i, STYLES[i as usize % 3]).with_volume(volume(units, 3.0));
+            assert!(
+                fill_cloud(&config, &spec, &source) == fill_cloud(&config, &spec, &voxels),
+                "{units:?}: popped at {pop}, a box of {size} at {at}: the voxelised level gives another cloud"
+            );
+        }
+    }
+}
+
 /// The same, with explosions that walls stop
 /// (`HoleSettings::explosion_through_walls` off).
 fn stopped_by_walls(mut config: Config) -> Config {

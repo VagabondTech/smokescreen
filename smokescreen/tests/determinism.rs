@@ -5,8 +5,9 @@
 //! with the faceted core rule and volumetric samples half a voxel apart; and
 //! apart from those, with the faceted chord rule, with explosions that walls
 //! stop, and with crisp ones. And hash levels voxelised from meshes and from
-//! thin boxes, with clouds filled in them. The hashes must be the same on
-//! every platform the game ships on: run this in CI on each.
+//! thin boxes, with clouds filled in them, and clouds popped right against
+//! walls. The hashes must be the same on every platform the game ships on:
+//! run this in CI on each.
 
 mod common;
 
@@ -194,8 +195,8 @@ fn determinism_hash_crisp_explosions() {
     }
 }
 
-/// Recorded on x86_64-unknown-linux-gnu.
-const EXPECTED_MESHES: u64 = 0x5eef_51a1_bce5_3bc4;
+/// Recorded on aarch64-apple-darwin, like `EXPECTED`.
+const EXPECTED_MESHES: u64 = 0x2ba4_de51_bbe2_e893;
 
 /// Hash a voxelised level, and the test clouds filled in it. How many of their
 /// voxels are padded?
@@ -218,12 +219,9 @@ fn hash_level(units: Units, voxels: &VoxelObstacles, hash: &mut Fnv) -> u32 {
     padded
 }
 
-/// Voxelising triangles (what `SmokeObstacle` does on every machine that
-/// doesn't load shipped bytes) gives the same voxels everywhere, and so the
-/// same clouds: the test level's boxes as meshes facing outwards, plus a
-/// few turned to an angle, voxelised and filled.
-#[test]
-fn voxelised_meshes_are_the_same_everywhere() {
+/// The test level's boxes as meshes facing outwards, a few of them turned to
+/// an angle, on a floor.
+fn meshes() -> Vec<[Vec3; 3]> {
     let mut triangles = Vec::new();
     // Turned about y by an angle with an exact cosine (0.8) and sine (0.6).
     let turn = |v: Vec3| Vec3::new(0.8 * v.x - 0.6 * v.z, v.y, 0.6 * v.x + 0.8 * v.z);
@@ -264,7 +262,15 @@ fn voxelised_meshes_are_the_same_everywhere() {
     ] {
         triangles.push(t);
     }
-    let voxels = VoxelObstacles::from_triangles(&triangles, 0.3, 1.2, UpAxis::Y);
+    triangles
+}
+
+/// Voxelising triangles (what `SmokeObstacle` does on every machine that
+/// doesn't load shipped bytes) gives the same voxels everywhere, and so the
+/// same clouds: the test level's meshes, voxelised and filled.
+#[test]
+fn voxelised_meshes_are_the_same_everywhere() {
+    let voxels = VoxelObstacles::from_triangles(&meshes(), 0.3, 1.2, UpAxis::Y);
     let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
     let padded = hash_level(Units::METRES_Y_UP, &voxels, &mut hash);
     println!("mesh determinism hash: {:#018x} ({padded} padded voxels)", hash.0);
@@ -324,5 +330,54 @@ fn thin_boxes_are_the_same_everywhere() {
             hash.0, EXPECTED_THIN,
             "voxels or clouds differ from the recorded platform"
         );
+    }
+}
+
+/// Recorded on aarch64-apple-darwin, like `EXPECTED`.
+const EXPECTED_STARTS: u64 = 0x894d_211b_b9c7_709f;
+
+/// Smoke popped right against the walls of the test level, where a rule of
+/// its own decides which voxel it starts from: against every side of every
+/// box, as boxes in metres and in Z-up inches, and as meshes.
+#[test]
+fn pops_against_walls_are_the_same_everywhere() {
+    let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
+    let mut rng = common::Rng(0x0dd5_1de5_0f00_0005);
+    let voxels = VoxelObstacles::from_triangles(&meshes(), 0.3, 1.2, UpAxis::Y);
+    let metres = Units::METRES_Y_UP;
+    for (units, level) in [
+        (metres, &common::level_in(metres) as &dyn Level),
+        (common::z_up_inches(), &common::level_in(common::z_up_inches())),
+        (metres, &voxels),
+    ] {
+        let config = Config::new(units, 128.0);
+        for (i, (lo, hi)) in common::boxes().into_iter().enumerate() {
+            for side in 0..4 {
+                let away = rng.range(0.0, 0.3);
+                let mut pop = Vec3::new(
+                    rng.range(lo.x, hi.x),
+                    lo.y + rng.range(0.03, 0.1),
+                    rng.range(lo.z, hi.z),
+                );
+                match side {
+                    0 => pop.x = lo.x - away,
+                    1 => pop.x = hi.x + away,
+                    2 => pop.z = lo.z - away,
+                    _ => pop.z = hi.z + away,
+                }
+                let style = [Style::Volumetric, Style::Faceted, Style::Crystal][(i + side) % 3];
+                let m = units.metres_per_unit;
+                let spec = CloudSpec::new(units.from_internal(pop), 0, (4 * i + side) as u32, style)
+                    .with_volume(10.0 / (m * m * m));
+                let grid = fill_cloud(&config, &spec, level).grid;
+                for (&d, &o) in grid.distance.iter().zip(&grid.occupancy) {
+                    hash.word(d as u32 | (o as u32) << 8);
+                }
+            }
+        }
+    }
+    println!("determinism hash of pops against walls: {:#018x}", hash.0);
+    if EXPECTED_STARTS != 0 {
+        assert_eq!(hash.0, EXPECTED_STARTS, "the clouds differ from the recorded platform");
     }
 }

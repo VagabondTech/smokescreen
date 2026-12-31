@@ -17,6 +17,7 @@ use crate::{
     grid::{BRICK, Chamfer, EMPTY_VOXEL, FILLED_MAX, Grid, REGION_RANGE, encode_region, occupancy},
     level::Level,
     math::{hash01, sin_cos, value_noise_corners, value_noise_lerp},
+    reach::{WAY_OUT, voxels},
     units::Units,
 };
 
@@ -290,6 +291,73 @@ impl Work {
     }
 }
 
+/// Which side of the walls beside it an open voxel is on, as far as the level
+/// can tell.
+#[derive(Clone, Copy, Debug)]
+enum Side {
+    /// Beside a wall, and outside it.
+    Outside,
+    /// Beside no wall. The level isn't asked which side that is, as
+    /// [`crate::VoxelObstacles`] knows it only beside solid voxels.
+    Clear,
+    /// Beside a wall, and inside it.
+    Inside,
+}
+
+/// How good a voxel near a grenade is to start its smoke from. The least is
+/// the best, by the first field that differs.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+struct Start {
+    /// Lower than the grenade's own voxel: it may be in the room below.
+    below: bool,
+    /// By its side and distance (see [`Start::new`]).
+    order: u8,
+    /// How many voxels from the grenade's own.
+    ring: i32,
+    /// Squared distance from the grenade to the voxel's box, in voxels.
+    far: f32,
+}
+
+impl Start {
+    /// `step` leads there from the grenade's own voxel.
+    fn new(side: Side, step: IVec3, far: f32) -> Self {
+        let ring = step.abs().max_element();
+        let order = match (side, ring) {
+            // Right beside the grenade.
+            (Side::Outside, 1) => 0,
+            // A room under a terrain. All of it counts as inside, as the
+            // hollow of a wall does, but that is seldom wide enough to have
+            // a clear voxel. Past a bunker's front wall it's outside, so
+            // this comes before the next.
+            (Side::Clear, 1 | 2) => 1,
+            // Out of a gap that's too narrow to have an open voxel.
+            (Side::Outside, _) => 2,
+            (Side::Clear, _) => 3,
+            // The hollow of a wall, or a narrow passage under a terrain.
+            (Side::Inside, _) => 4,
+        };
+        Self {
+            below: step.y < 0,
+            order,
+            ring,
+            far,
+        }
+    }
+}
+
+/// The offsets of the voxels around one, up to [`WAY_OUT`] away, the nearest
+/// ring first.
+fn rings() -> &'static [IVec3] {
+    static RINGS: OnceLock<Vec<IVec3>> = OnceLock::new();
+    RINGS.get_or_init(|| {
+        let corner = IVec3::splat(WAY_OUT);
+        let mut out: Vec<IVec3> = voxels(-corner, corner).filter(|&step| step != IVec3::ZERO).collect();
+        // Stable, so the order is the same everywhere.
+        out.sort_by_key(|step| step.abs().max_element());
+        out
+    })
+}
+
 /// One of the 26 neighbour steps, with the cells that must be open so the
 /// fill can't squeeze diagonally between two walls.
 struct Step {
@@ -370,6 +438,7 @@ type Heap = BinaryHeap<Reverse<(u32, u32)>>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stage {
     Start,
+    WayOut,
     Spread,
     Finish,
     PadStart,
@@ -418,6 +487,11 @@ pub(crate) struct FillJob {
     occupancy: Vec<u8>,
     distance: Vec<u8>,
     region: Vec<u8>,
+    // The way out of a wall (see `way_out`).
+    /// The best voxel to start from so far.
+    best_start: Option<(Start, IVec3)>,
+    /// How many of [`rings`] it has looked at.
+    ring_cursor: usize,
     // Spread.
     dist: Vec<f32>,
     /// Where `dist` (or, during the halo, `halo_dist`) holds a distance.
@@ -527,6 +601,8 @@ impl FillJob {
             occupancy: Vec::new(),
             distance: Vec::new(),
             region: Vec::new(),
+            best_start: None,
+            ring_cursor: 0,
             dist: Vec::new(),
             reached: Vec::new(),
             settled: Vec::new(),
@@ -684,6 +760,7 @@ impl FillJob {
         while !work.exhausted() && self.stage != Stage::Done {
             match self.stage {
                 Stage::Start => self.start(&probe, work),
+                Stage::WayOut => self.way_out(&probe, work),
                 Stage::Spread => self.spread(&probe, work),
                 Stage::Finish => self.finish(work),
                 Stage::PadStart => self.pad_start(work),
@@ -715,15 +792,14 @@ impl FillJob {
             return;
         }
         // Zeroed allocations: pages are only touched as the fill reaches them.
+        // `dist` is only meaningful where `reached`; a lump of 0 means not
+        // computed yet (real lumps are at least 0.05).
         self.occupancy = vec![occupancy::UNKNOWN; count];
-
-        let seeds = self.seeds(probe, work);
-        if seeds.is_empty() {
-            // Nowhere to go: an empty cloud.
-            self.stage = Stage::Done;
-            return;
-        }
-
+        self.dist = vec![0.0; count];
+        self.reached = vec![false; count];
+        self.settled = vec![false; count];
+        self.lumps = vec![0.0; count];
+        self.order = Vec::with_capacity(self.target);
         for (len, s) in self.lengths.iter_mut().zip(steps()) {
             // Step lengths with the vertical anisotropy baked in.
             let o = s.offset.as_vec3();
@@ -736,14 +812,20 @@ impl FillJob {
             };
             *len = Vec3::new(o.x, o.y * vertical, o.z).length();
         }
-        // `dist` is only meaningful where `reached`; a lump of 0 means not
-        // computed yet (real lumps are at least 0.05).
-        self.dist = vec![0.0; count];
-        self.reached = vec![false; count];
-        self.settled = vec![false; count];
-        self.lumps = vec![0.0; count];
-        self.order = Vec::with_capacity(self.target);
-        for (c, d) in seeds {
+        match self.seeds(probe, work) {
+            Some(seeds) => self.spread_from(&seeds),
+            None => self.stage = Stage::WayOut,
+        }
+    }
+
+    /// Start spreading from these voxels, each at its distance.
+    fn spread_from(&mut self, seeds: &[(IVec3, f32)]) {
+        if seeds.is_empty() {
+            // Nowhere to go: an empty cloud.
+            self.stage = Stage::Done;
+            return;
+        }
+        for &(c, d) in seeds {
             let si = self.index(c);
             self.dist[si] = d;
             self.reached[si] = true;
@@ -752,38 +834,31 @@ impl FillJob {
         self.stage = Stage::Spread;
     }
 
+    /// The voxel of the grid's interior a point lies in, or the nearest one.
+    fn voxel_at(&self, p: Vec3) -> IVec3 {
+        let c = ((p - self.min) / self.v).floor().as_ivec3();
+        c.clamp(IVec3::ONE, self.dims - 2)
+    }
+
     /// The open voxels the fill spreads from, with their starting distance
-    /// (in voxels), in a fixed order, no repeats.
-    fn seeds<L: Level + ?Sized>(&mut self, probe: &Probe<L>, work: &mut Work) -> Vec<(IVec3, f32)> {
-        let interior = |c: IVec3, dims: IVec3| c.clamp(IVec3::ONE, dims - 2);
-        let voxel_of = |p: Vec3, min: Vec3, v: f32| ((p - min) / v).floor().as_ivec3();
+    /// (in voxels), in a fixed order, no repeats. `None` if a grenade has to
+    /// find its way out of a wall first ([`Self::way_out`]).
+    fn seeds<L: Level + ?Sized>(&mut self, probe: &Probe<L>, work: &mut Work) -> Option<Vec<(IVec3, f32)>> {
         let origin = self.spec.origin;
         let mut out = Vec::new();
         match self.spec.source {
             Source::Point => {
-                // The grenade usually rests on the floor, so the voxel
-                // containing it may be solid. Try upwards, then any neighbour.
-                let start = interior(voxel_of(origin, self.min, self.v), self.dims);
-                for dy in 0..4 {
-                    let c = start + IVec3::new(0, dy, 0);
-                    if !self.solid(c, probe, work) {
-                        out.push((c, 0.0));
-                        return out;
-                    }
-                }
-                for s in steps() {
-                    let c = start + s.offset;
-                    if !self.solid(c, probe, work) {
-                        out.push((c, 0.0));
-                        return out;
-                    }
-                }
+                // It mostly lies on a floor that reaches into its voxel.
+                let own = self.voxel_at(origin);
+                let start = [own, own + IVec3::Y]
+                    .into_iter()
+                    .find(|&c| !self.solid(c, probe, work))?;
+                out.push((start, 0.0));
             }
             Source::Line { end } => {
                 let n = ((end - origin).length() / (self.v * 0.5)).ceil().max(1.0) as u32;
                 for i in 0..=n {
-                    let p = origin + (end - origin) * (i as f32 / n as f32);
-                    let c = interior(voxel_of(p, self.min, self.v), self.dims);
+                    let c = self.voxel_at(origin + (end - origin) * (i as f32 / n as f32));
                     if !out.iter().any(|(o, _)| *o == c) && !self.solid(c, probe, work) {
                         out.push((c, 0.0));
                     }
@@ -795,8 +870,8 @@ impl FillJob {
                 // its edges feather like any other cloud's.
                 let half = half.max(Vec3::splat(self.v * 0.5));
                 let scale = half.min_element() / self.v;
-                let lo = interior(voxel_of(origin - half, self.min, self.v), self.dims);
-                let hi = interior(voxel_of(origin + half, self.min, self.v), self.dims);
+                let lo = self.voxel_at(origin - half);
+                let hi = self.voxel_at(origin + half);
                 for z in lo.z..=hi.z {
                     for y in lo.y..=hi.y {
                         for x in lo.x..=hi.x {
@@ -810,7 +885,67 @@ impl FillJob {
                 }
             }
         }
-        out
+        Some(out)
+    }
+
+    /// Where a grenade's smoke starts if its own voxel and the one above are
+    /// solid, as they can be right against a wall: from the best open voxel up
+    /// to [`WAY_OUT`] away (see [`Start`]).
+    ///
+    /// The nearest one outside the walls is on the grenade's own side, unless
+    /// the wall is thinner than half a voxel or leans over it. In the hollow
+    /// inside of a wall nobody would see the smoke.
+    fn way_out<L: Level + ?Sized>(&mut self, probe: &Probe<L>, work: &mut Work) {
+        let own = self.voxel_at(self.spec.origin);
+        let at = (self.spec.origin - self.min) / self.v;
+        while !work.exhausted() {
+            let Some(&step) = rings().get(self.ring_cursor) else {
+                // Forget what this asked: the grid holds what the spread asks
+                // from here on, the same however its start was found.
+                let (lo, hi) = std::mem::replace(&mut self.asked, (IVec3::MAX, IVec3::MIN));
+                for c in voxels(lo, hi) {
+                    let i = self.index(c);
+                    self.occupancy[i] = occupancy::UNKNOWN;
+                }
+                self.spread_from(self.best_start.map(|(_, c)| (c, 0.0)).as_slice());
+                return;
+            };
+            self.ring_cursor += 1;
+            work.spend(1);
+            let c = own + step;
+            // From the grenade to the voxel's box.
+            let (lo, hi) = (c.as_vec3() - at, at - (c + 1).as_vec3());
+            let far = lo.max(hi).max(Vec3::ZERO).length_squared();
+            let best = self.best_start.map(|(start, _)| start);
+            let better = |side| best.is_none_or(|best| Start::new(side, step, far) < best);
+            // Most needn't be asked about: they'd be no better either way.
+            if !better(Side::Outside) && !better(Side::Clear) {
+                continue;
+            }
+            if let Some(side) = self.side(c, probe, work).filter(|&side| better(side)) {
+                self.best_start = Some((Start::new(side, step, far), c));
+            }
+        }
+    }
+
+    /// Which side of the walls beside it an open voxel is on, or `None` for a
+    /// solid one.
+    fn side<L: Level + ?Sized>(&mut self, c: IVec3, probe: &Probe<L>, work: &mut Work) -> Option<Side> {
+        if self.solid(c, probe, work) {
+            return None;
+        }
+        // One that's known to be solid saves asking about the others.
+        let mut around = steps().iter().map(|s| c + s.offset).filter(|&b| self.is_interior(b));
+        let beside_wall = around.any(|b| self.occupancy[self.index(b)] == occupancy::SOLID)
+            || steps()
+                .iter()
+                .any(|s| self.is_interior(c + s.offset) && self.solid(c + s.offset, probe, work));
+        if !beside_wall {
+            return Some(Side::Clear);
+        }
+        work.spend(work.level_query);
+        let inside = probe.level.is_inside(self.level_center(c, probe));
+        Some(if inside { Side::Inside } else { Side::Outside })
     }
 
     /// Signed distance (metres) to the edge of the fill's region (fill plus

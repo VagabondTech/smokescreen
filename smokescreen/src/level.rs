@@ -33,14 +33,18 @@ pub trait Level {
     /// between them: [`BoxObstacles`] stops smoke at boxes of any thickness.
     fn is_blocked(&self, center: Vec3, half_extent: f32) -> bool;
 
-    /// Is the point `point` inside level geometry? Asked about voxel centres
-    /// next to volumetric smoke. Of blocked voxels, to find the ones a wall
-    /// only clips (their centre is still open air): smoke fills those up to
-    /// the wall. And of a few open voxels beside those that the smoke can't
-    /// reach, which are past a wall unless they are the hollow inside of one
-    /// (a level made of surfaces, like [`VoxelObstacles::from_triangles`],
-    /// can say so); smoke never fills a clipped voxel next to open air past a
-    /// wall.
+    /// Is the point `point` inside level geometry? Asked about the centres of
+    /// blocked voxels, and of open ones beside those.
+    ///
+    /// - Of blocked voxels next to volumetric smoke, to find the ones a wall
+    ///   only clips (their centre is still open air): smoke fills those up to
+    ///   the wall.
+    /// - Of a few open voxels beside those that the smoke can't reach, which
+    ///   are past a wall unless they are the hollow inside of one (a level
+    ///   made of surfaces, like [`VoxelObstacles::from_triangles`], can say
+    ///   so); smoke never fills a clipped voxel next to open air past a wall.
+    /// - Of the open voxels round a grenade that lies against a wall, so that
+    ///   its smoke doesn't start in the hollow inside of the wall.
     ///
     /// The default asks `is_blocked(point, 0.0)`; override it if a box of
     /// size zero isn't a point test in your collision code. Answering
@@ -551,8 +555,8 @@ impl VoxelObstacles {
     ///
     /// It is also called with a `half_extent` of 0, as a point test (see
     /// [`Level::is_inside`]): for the centre of every solid voxel, and of
-    /// the open voxels around those whose centre is open. If your query
-    /// can't test a point, answer those as you did for the whole voxel.
+    /// the open voxels around them. If your query can't test a point, answer
+    /// those as you did for the whole voxel.
     pub fn build(min: Vec3, max: Vec3, voxel_size: f32, mut solid: impl FnMut(Vec3, f32) -> bool) -> Self {
         Self::voxelise(min, max, voxel_size, |c, half| solid(c, half.unwrap_or(0.0)))
     }
@@ -570,8 +574,8 @@ impl VoxelObstacles {
 
     /// `ask(center, Some(half_extent))`: is the voxel blocked?
     /// `ask(center, None)`: is its centre inside? Asked of every blocked
-    /// voxel, and of the open voxels around those whose centre isn't, which
-    /// are all the fill ever asks about.
+    /// voxel, and of the open voxels around them, which are all the fill ever
+    /// asks about.
     fn voxelise(min: Vec3, max: Vec3, voxel_size: f32, mut ask: impl FnMut(Vec3, Option<f32>) -> bool) -> Self {
         let lattice = Lattice::around(min, max, voxel_size);
         let words = lattice.count().div_ceil(64);
@@ -587,7 +591,7 @@ impl VoxelObstacles {
             }
         }
         let (mut hollow, mut asked) = (vec![0u64; words], vec![0u64; words]);
-        for i in ones(&clipped) {
+        for i in ones(&bits) {
             for n in lattice.block(i) {
                 if !bit(&bits, n) && !bit(&asked, n) {
                     set_bit(&mut asked, n);
@@ -673,7 +677,7 @@ impl VoxelObstacles {
             }
         }
         // Which voxels the surfaces only clip (their centre is outside),
-        // and which open voxels around those are the hollow inside of one.
+        // and which open voxels beside a surface are the hollow inside of one.
         let windings = Windings::new(triangles, lattice, up);
         let (mut clipped, mut hollow, mut asked) = (vec![0u64; words], vec![0u64; words], vec![0u64; words]);
         for i in ones(&bits) {
@@ -681,7 +685,7 @@ impl VoxelObstacles {
                 set_bit(&mut clipped, i);
             }
         }
-        for i in ones(&clipped) {
+        for i in ones(&bits) {
             for n in lattice.block(i) {
                 if !bit(&bits, n) && !bit(&asked, n) {
                     set_bit(&mut asked, n);
@@ -1079,8 +1083,9 @@ mod tests {
         assert!(!vox.is_inside(Vec3::new(-0.15, 1.05, 0.15)));
         assert!(vox.hollow.is_empty());
         // A box 1.2 m across facing inwards: nothing is inside it. Facing
-        // outwards, it is hollow inside next to the voxels its far faces
-        // clip (all the fill ever asks about).
+        // outwards, it is hollow inside next to the voxels its faces pass
+        // through, whether they only clip them (the far ones) or not. (Those
+        // are all the fill ever asks about.)
         let (lo, hi) = (Vec3::new(0.05, 0.05, 0.05), Vec3::new(1.25, 1.25, 1.25));
         let corner = |i: usize| {
             Vec3::new(
@@ -1107,6 +1112,8 @@ mod tests {
         let clipped = Vec3::new(1.35, 0.45, 0.45);
         let out = VoxelObstacles::from_triangles(&outwards, 0.3, 0.6, UpAxis::Y);
         assert!(!out.is_blocked(middle, 0.15) && out.is_inside(middle));
+        let near = Vec3::splat(0.45);
+        assert!(!out.is_blocked(near, 0.15) && out.is_inside(near));
         assert!(out.is_blocked(clipped, 0.15) && !out.is_inside(clipped));
         let inside_out = VoxelObstacles::from_triangles(&inwards, 0.3, 0.6, UpAxis::Y);
         assert!(!inside_out.is_blocked(middle, 0.15) && !inside_out.is_inside(middle));
