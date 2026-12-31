@@ -94,7 +94,7 @@ The rule skips what can't hold smoke without changing an answer: the parts of a 
 
 Lighting therefore costs per **voxel**, not per **pixel × raymarch step × light step**. For a smoke covering a good part of a 1080p screen that is tens of times fewer samples than marching shadow rays from every pixel.
 
-A smoke that is fully grown and untouched (no holes, not fading, sun not moving) is skipped entirely, so steady smokes cost nothing here. While the sun moves, every smoke is baked again for each quarter of a degree of it: about once a second with a 20-minute day. In a smoke that is changing, a voxel whose neighbours all lie outside the box the smoke occupies at this tick (`CloudState::active`) is cleared instead of lit: no sample that reads it holds smoke, so its lighting is never seen. While a cloud blooms or fades that is most of its grid.
+A smoke is baked again only when something the bake reads of it differs from the last time: its growth, its fade, its density, its holes or the sun. So one that is fully grown and untouched costs nothing here, and one drawn after a jump in time (in a replay, or once a client has caught up) is baked as it is at the tick it lands on. While the sun moves, every smoke is baked again for each quarter of a degree of it: about once a second with a 20-minute day. In a smoke that is changing, a voxel whose neighbours all lie outside the box the smoke occupies at this tick (`CloudState::active`) is cleared instead of lit: no sample that reads it holds smoke, so its lighting is never seen. While a cloud blooms or fades that is most of its grid.
 
 ## 4. Raymarch (GPU compute, reduced resolution)
 

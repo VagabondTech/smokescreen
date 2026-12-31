@@ -23,6 +23,15 @@ versions) are marked **results**.
   - A `Level` of your own can have the same gap if it tests less than the
     whole voxel: the docs of `Level::is_blocked` say what to do. The
     `server` example did, and tests the whole voxel now.
+- Smoke is drawn as it is at the tick on screen after a jump in time too
+  (volumetric and faceted; crystals always were). When the tick jumped past
+  the rest of a smoke's growth, as in a replay or when a stalled client
+  caught up, the smoke stayed as small as it had been, though the rule
+  counted all of it; after a jump back out of its fade it stayed as thin as
+  it had been. That took a game that sets `SmokeClock::tick` itself or runs
+  Bevy's clock many times faster: at normal speed that never jumps so far.
+- Changing `Smoke::density` on a grown smoke changes the light inside it too,
+  not only how much it hides.
 
 ## 0.2.2 (2026-12-26)
 
