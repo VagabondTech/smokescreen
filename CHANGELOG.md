@@ -20,10 +20,11 @@ versions) are marked **results**.
     of 30 cm to 1.2 m, and now 98 to 100 %.
   - One case got worse: smoke popped right under the ceiling of a cellar, if
     its roof is at most 20 cm thick and the terrain lies right on it. Of that
-    popped 10 to 20 cm below the ceiling 88 to 100 % starts on the ground
-    above, up from half, and of that 30 to 45 cm below it 14 to 44 %, where
-    none did. The same goes for a floor made of a single sheet with open air
-    below, which the README's limitations tell you to avoid.
+    popped 10 to 20 cm below the ceiling 88 to 100 % now starts outside the
+    cellar, up from half, and of that 30 to 45 cm below it 14 to 44 %, where
+    none did. From 60 cm on all of it stays in. The same goes for a floor made
+    of a single sheet with open air below, which the README's limitations tell
+    you to avoid.
   - Only smoke popped in the voxel (30 cm) under such a surface can come out
     differently, and smoke walls that run through such places, along steep
     slopes or through something at most two voxels high. All other smoke is
