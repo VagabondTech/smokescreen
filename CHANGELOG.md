@@ -14,8 +14,10 @@ versions) are marked **results**.
   - A ground made of a single sheet, right between two voxels and with nothing
     lower in the level, blocked nothing either if `from_triangles` was given
     a `margin` of 0. Now it does. (`SmokeObstacle` always leaves a margin.)
-  - Only meshes with a face about 3 mm off a multiple of 30 cm come out
-    differently. Update servers and clients together, and make any voxels you
+  - Only levels made of meshes come out differently: at faces about 3 mm off a
+    multiple of 30 cm, and elsewhere in a stray voxel that the edge of a
+    turned roof, say, only just touches (3 in 100,000 at most, in random
+    levels). Update servers and clients together, and make any voxels you
     store or ship (`VoxelObstacles::to_bytes`) again.
 - **results** A mesh wall (`SmokeObstacle`, `VoxelObstacles::from_triangles`)
   whose face lies right between two voxels, at a multiple of 30 cm by default,
