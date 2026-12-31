@@ -264,10 +264,34 @@ impl Level for Passage {
     }
 }
 
+/// A terrain, solid only where its surface is.
+struct Terrain;
+
+impl Level for Terrain {
+    fn is_blocked(&self, c: Vec3, half: f32) -> bool {
+        (c.y - half..c.y + half).contains(&self.height(c))
+    }
+
+    fn is_inside(&self, p: Vec3) -> bool {
+        p.y < self.height(p)
+    }
+
+    fn ray_hit(&self, _: Vec3, _: Vec3, _: f32) -> bool {
+        false
+    }
+}
+
+impl Terrain {
+    fn height(&self, p: Vec3) -> f32 {
+        0.4 + 0.1 * p.x
+    }
+}
+
 /// Smoke popped against a wall has to look for a voxel to start from, in the
 /// passage at every one around, and a smoke wall along its foot at every point.
-/// That is split like the rest: any budget gives the same cloud, and no tick
-/// does more than one small step too many.
+/// So does smoke popped just under the ground. That is split like the rest:
+/// any budget gives the same cloud, and no tick does more than one small step
+/// too many.
 #[test]
 fn any_budget_finds_the_same_way_out_of_a_wall() {
     let in_the_room = Vec3::new(-5.0, 0.05, 6.25);
@@ -275,14 +299,23 @@ fn any_budget_finds_the_same_way_out_of_a_wall() {
     let line = CloudSource::Line {
         end: foot + Vec3::Z * 3.0,
     };
-    let pops: [(&dyn Level, Vec3, CloudSource); 3] = [
+    // Half of it under the ground.
+    let sunk = Vec3::new(0.1, 0.25, 0.1);
+    let slanting = CloudSource::Line {
+        end: sunk + Vec3::new(-1.5, 0.1, 1.0),
+    };
+    let pops: [(&dyn Level, Vec3, CloudSource); 5] = [
         (&common::level(), in_the_room, CloudSource::Point),
         (&Passage, foot, CloudSource::Point),
         (&Passage, foot, line),
+        (&Terrain, sunk, CloudSource::Point),
+        (&Terrain, sunk, slanting),
     ];
     for (level, origin, source) in pops {
         let level = Counted(level, AtomicU32::new(0));
-        let spec = CloudSpec::new(origin, 0, 7, Style::Volumetric)
+        // Volumetric smoke would ask more at once later on, about the voxels
+        // that walls and floors only clip.
+        let spec = CloudSpec::new(origin, 0, 7, Style::Crystal)
             .with_volume(10.0)
             .with_source(source);
         let whole = fill_cloud(&config(), &spec, &level);

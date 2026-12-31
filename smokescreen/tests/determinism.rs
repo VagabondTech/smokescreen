@@ -6,9 +6,9 @@
 //! apart from those, with the faceted chord rule, with explosions that walls
 //! stop, and with crisp ones. And hash levels voxelised from meshes and from
 //! thin boxes, with clouds filled in them, and clouds and smoke walls popped
-//! right against walls, and which clouds explosions right against walls
-//! reach. The hashes must be the same on every platform the game ships on: run
-//! this in CI on each.
+//! right against walls and a little under the ground, and which clouds
+//! explosions right against walls reach. The hashes must be the same on every
+//! platform the game ships on: run this in CI on each.
 
 mod common;
 
@@ -339,7 +339,7 @@ const EXPECTED_STARTS: u64 = 0x894d_211b_b9c7_709f;
 
 /// Recorded on aarch64-apple-darwin, like `EXPECTED`. The same with smoke
 /// walls, apart, so that adding them left `EXPECTED_STARTS` as it was.
-const EXPECTED_LINES: u64 = 0x2aa6_f355_8f23_8eb6;
+const EXPECTED_LINES: u64 = 0xc55c_45b5_d889_6d70;
 
 /// Smoke popped right against the walls of the test level, where a rule of
 /// its own decides which voxel it starts from: against every side of every
@@ -425,6 +425,57 @@ fn blasts_against_walls_are_the_same_everywhere() {
             hash.0, EXPECTED_BLASTS,
             "the explosions reach other clouds than on the recorded platform"
         );
+    }
+}
+
+/// Recorded on aarch64-apple-darwin, like `EXPECTED`.
+const EXPECTED_SUNK: u64 = 0x06cc_4e27_14bb_08ca;
+
+/// Smoke popped a little under the ground, where a rule of its own decides
+/// which voxel above it starts from: grenades and smoke walls, under a terrain
+/// with hills, in metres and in Z-up inches.
+#[test]
+fn pops_under_the_ground_are_the_same_everywhere() {
+    let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
+    let mut rng = common::Rng(0x0dd5_1de5_0f00_0007);
+    // A height every metre, and two triangles in each square between them.
+    let heights: Vec<f32> = (0..21 * 21).map(|_| rng.range(0.0, 0.8)).collect();
+    let at = |x: usize, z: usize| Vec3::new(x as f32 - 10.0, heights[21 * z + x], z as f32 - 10.0);
+    let mut terrain = Vec::new();
+    for (x, z) in (0..400).map(|i| (i % 20, i / 20)) {
+        let [a, b, c, d] = [at(x, z), at(x, z + 1), at(x + 1, z + 1), at(x + 1, z)];
+        terrain.extend([[a, b, c], [a, c, d]]);
+    }
+    for units in [Units::METRES_Y_UP, common::z_up_inches()] {
+        let config = Config::new(units, 128.0);
+        let v = config.tuning.voxel_size;
+        let triangles: Vec<_> = terrain.iter().map(|t| t.map(|p| units.from_internal(p))).collect();
+        let level = VoxelObstacles::from_triangles(&triangles, v, v, units.up);
+        for i in 0..60 {
+            // Under the middle of a triangle near the terrain's.
+            let mut under = || {
+                let [x, z] = [0, 1].map(|_| rng.range(5.0, 15.0) as usize);
+                let [a, b, c] = terrain[2 * (20 * z + x)];
+                (a + b + c) / 3.0 - rng.range(0.0, 0.4) * Vec3::Y
+            };
+            let style = [Style::Volumetric, Style::Faceted, Style::Crystal][i % 3];
+            let m = units.metres_per_unit;
+            let mut spec =
+                CloudSpec::new(units.from_internal(under()), 0, i as u32, style).with_volume(10.0 / (m * m * m));
+            if i % 4 == 3 {
+                spec.source = CloudSource::Line {
+                    end: units.from_internal(under()),
+                };
+            }
+            let grid = fill_cloud(&config, &spec, &level).grid;
+            for (&d, &o) in grid.distance.iter().zip(&grid.occupancy) {
+                hash.word(d as u32 | (o as u32) << 8);
+            }
+        }
+    }
+    println!("determinism hash of pops under the ground: {:#018x}", hash.0);
+    if EXPECTED_SUNK != 0 {
+        assert_eq!(hash.0, EXPECTED_SUNK, "the clouds differ from the recorded platform");
     }
 }
 

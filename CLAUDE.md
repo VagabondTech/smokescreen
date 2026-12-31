@@ -95,9 +95,10 @@ cargo run --example presets                 # every preset and look; also basic,
    meshes (`EXPECTED_MESHES`) and from boxes thinner than the gap between two
    voxels as `BoxObstacles` tests them (`EXPECTED_THIN`), with clouds filled
    in them, clouds popped right against walls (`EXPECTED_STARTS`), smoke
-   walls there (`EXPECTED_LINES`) and explosions there that walls stop
-   (`EXPECTED_BLASTS`).
-   All nine must match on every platform. If you change results on purpose,
+   walls there (`EXPECTED_LINES`), explosions there that walls stop
+   (`EXPECTED_BLASTS`), and clouds and smoke walls popped a little under a
+   terrain (`EXPECTED_SUNK`).
+   All ten must match on every platform. If you change results on purpose,
    re-record them and check them on x86-64 *and* aarch64 (CI runs macOS ARM,
    Linux and Windows).
    Locally, aarch64 under emulation:
@@ -225,11 +226,19 @@ cargo run --example presets                 # every preset and look; also basic,
   taking what is inside before going further out left them stuck in the
   crate or wall. The order there did best of a dozen tried over some 90
   scenes. `tests/walls.rs` tests walls, cellars, bunkers and gaps: a change
-  that helps one of them easily breaks another. An open voxel of the
-  grenade's own, or above it, is taken without asking, so smoke that isn't
-  right against a wall is as it always was. A smoke wall goes by that order
-  only if no point of its line has such a voxel: with every point in a wall
-  looking for one, a line that ends in a thin wall starts smoke past it.
+  that helps one of them easily breaks another. If the voxel above the
+  grenade's own is open, that one or its own is taken without asking, so
+  smoke that isn't right against a wall or under something is as it always
+  was. The points of a smoke wall that lie in a wall (their own voxel and the
+  two above solid) go by that order only if all of them do: with every such
+  point looking for a voxel, a line that ends in a thin wall starts smoke
+  past it.
+- Smoke popped with an open voxel round it and a solid one above is either
+  under a low ceiling or a little under the ground (`out_of_the_ground` in
+  `fill.rs`). Only `is_inside` tells, and under a terrain a cellar's air
+  counts as inside too. So it looks only at the nine voxels two up, which a
+  roof of a voxel or more fills. A search further up or to the sides brings
+  more smoke out of the ground or a hollow wall, and out of rooms as well.
 - Which voxels an explosion's lines start from (`reaches` in `reach.rs`) is a
   rule of its own, as it may have two starts and a grenade only one. The
   first, the nearest open voxel, is kept even when it looks like the hollow

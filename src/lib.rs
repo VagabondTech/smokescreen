@@ -952,8 +952,8 @@ pub enum SmokeSource {
     #[default]
     Point,
     /// From every point between the entity and `offset` from it: a smoke
-    /// wall. It can lie right on the floor. The parts of it inside a wall
-    /// give no smoke.
+    /// wall. It can lie right on the floor, or up to a voxel under it. The
+    /// parts of it inside a wall give no smoke.
     Line {
         /// The line's other end, from the entity.
         offset: Vec3,

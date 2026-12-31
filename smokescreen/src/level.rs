@@ -43,8 +43,9 @@ pub trait Level {
     ///   are past a wall unless they are the hollow inside of one (a level
     ///   made of surfaces, like [`VoxelObstacles::from_triangles`], can say
     ///   so); smoke never fills a clipped voxel next to open air past a wall.
-    /// - Of the open voxels round a grenade that lies against a wall, so that
-    ///   its smoke doesn't start in the hollow inside of the wall.
+    /// - Of the open voxels round a grenade that lies against a wall or a
+    ///   little under the ground, so that its smoke doesn't start in the
+    ///   hollow inside of either.
     /// - Of the voxels round an explosion that walls can stop, for the same
     ///   reason: nothing is in a straight line from in there.
     ///
