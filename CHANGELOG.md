@@ -5,6 +5,21 @@ versions) are marked **results**.
 
 ## Unreleased
 
+- **results** With `HoleSettings::explosion_through_walls` off, an explosion
+  right beside a mesh (`SmokeObstacle`, `VoxelObstacles::from_triangles`)
+  clears the smoke on its own side. What it reaches was worked out from the
+  nearest open voxel, which beside a mesh is often in the hollow inside of
+  it, and nothing gets out of there. Of the explosions up to 30 cm off a
+  mesh with smoke in plain sight, 22 % cleared nothing at all: about 40 % by
+  walls and floors 40 cm to 1 m thick, 28 % on a terrain, half beside a
+  crate or a boulder. Now it's 1 %. In the middle of a barrel or a crate made
+  of a mesh, 60 to 90 cm wide, none cleared anything, and now all do.
+  - By thin walls some now clear smoke on the far side too: 14 % of those in
+    a gap of 20 or 40 cm between a crate and a mesh wall 20 cm thick, where
+    none did, but 84 % cleared none on their own side either. The README's
+    limitations list where that can happen.
+  - Only levels with meshes come out differently, and only with that setting
+    off (it's on by default). Update servers and clients together.
 - **results** A smoke wall (`Smoke::wall`, `SmokeSource::Line`,
   `CloudSource::Line`) can lie right on the ground. It gave no smoke at all
   where the floor reached into the voxels it lay in: about nine in ten times

@@ -6,8 +6,9 @@
 //! apart from those, with the faceted chord rule, with explosions that walls
 //! stop, and with crisp ones. And hash levels voxelised from meshes and from
 //! thin boxes, with clouds filled in them, and clouds and smoke walls popped
-//! right against walls. The hashes must be the same on every platform the
-//! game ships on: run this in CI on each.
+//! right against walls, and which clouds explosions right against walls
+//! reach. The hashes must be the same on every platform the game ships on: run
+//! this in CI on each.
 
 mod common;
 
@@ -360,6 +361,70 @@ fn smoke_walls_against_walls_are_the_same_everywhere() {
     println!("determinism hash of smoke walls against walls: {hash:#018x}");
     if EXPECTED_LINES != 0 {
         assert_eq!(hash, EXPECTED_LINES, "the clouds differ from the recorded platform");
+    }
+}
+
+/// Recorded on aarch64-apple-darwin, like `EXPECTED`.
+const EXPECTED_BLASTS: u64 = 0x835e_25fc_a86b_84f8;
+
+/// Explosions right against the same sides and tops, where a rule of its own
+/// decides which voxels their lines start from: which clouds they reach.
+#[test]
+fn blasts_against_walls_are_the_same_everywhere() {
+    let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
+    let mut rng = common::Rng(0x0dd5_1de5_0f00_0006);
+    let voxels = VoxelObstacles::from_triangles(&meshes(), 0.3, 1.2, UpAxis::Y);
+    let metres = Units::METRES_Y_UP;
+    let mut reached = 0;
+    // Mostly the meshes, as only they are hollow.
+    for (units, level) in [
+        (metres, &common::level_in(metres) as &dyn Level),
+        (common::z_up_inches(), &common::level_in(common::z_up_inches())),
+        (metres, &voxels),
+        (metres, &voxels),
+        (metres, &voxels),
+    ] {
+        let mut config = Config::new(units, 128.0);
+        config.tuning.max_holes_per_cloud = 128;
+        config.tuning.holes.as_mut().unwrap().explosion_through_walls = false;
+        let mut smokes = Smokes::new(config, level);
+        for (i, (origin, seed)) in common::pops().into_iter().enumerate() {
+            let style = [Style::Volumetric, Style::Faceted, Style::Crystal][i % 3];
+            smokes.pop(CloudSpec::new(units.from_internal(origin), 0, seed, style));
+        }
+        for (lo, hi) in common::boxes() {
+            for side in 0..5 {
+                let mut at = rng.point(lo, hi);
+                // At its foot or higher up, and as much as 2 cm inside it.
+                at.y = lo.y + rng.range(0.03, 1.5);
+                let away = rng.range(-0.02, 0.3);
+                match side {
+                    0 => at.x = lo.x - away,
+                    1 => at.x = hi.x + away,
+                    2 => at.z = lo.z - away,
+                    3 => at.z = hi.z + away,
+                    _ => at.y = hi.y + 0.1 * away,
+                }
+                smokes.explosion(units.from_internal(at), Some(units.length_from_internal(8.0)), 500);
+            }
+        }
+        for cloud in smokes.view(520).clouds() {
+            reached += cloud.state.holes.len();
+            hash.word(cloud.state.holes.len() as u32);
+            for hole in &cloud.state.holes {
+                hash.vec(hole.a);
+            }
+        }
+    }
+    println!(
+        "determinism hash of blasts against walls: {:#018x}, {reached} reached",
+        hash.0
+    );
+    if EXPECTED_BLASTS != 0 {
+        assert_eq!(
+            hash.0, EXPECTED_BLASTS,
+            "the explosions reach other clouds than on the recorded platform"
+        );
     }
 }
 
