@@ -82,7 +82,8 @@ smokescreen = "0.2"
   default asks `is_blocked` with a box of size zero). Test the whole box:
   between two smaller ones a thin wall can go unnoticed, and stop no smoke.
   The second question lets smoke fill right up to walls that only clip a
-  voxel. If your collision code can't test a point, answer with
+  voxel, and keeps it from starting in the hollow inside of a wall it pops
+  against. If your collision code can't test a point, answer with
   `is_blocked(point, half a voxel)`: smoke then stops up to half a voxel
   short of such walls.
 - `fill_cloud` runs a whole fill outside the world (on a worker thread,

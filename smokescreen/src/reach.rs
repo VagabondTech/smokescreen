@@ -22,8 +22,9 @@ const MOST_BLOCKS: u32 = 1024;
 /// The longest line it follows, in voxels.
 const LONGEST: f32 = 4096.0;
 
-/// How many voxels out of a solid one it looks for an open one to start from.
-const WAY_OUT: i32 = 3;
+/// How many voxels out of a solid one an explosion, and a grenade's smoke,
+/// looks for an open one to start from.
+pub(crate) const WAY_OUT: i32 = 3;
 
 /// Whether a straight line from an explosion reaches some of a cloud, within
 /// the explosion's radius and with no wall in the way. Where the cloud will
@@ -76,7 +77,7 @@ pub(crate) fn reaches<L: Level + ?Sized>(
 }
 
 /// Every voxel from one corner of a box to the other, both included.
-fn voxels(lo: IVec3, hi: IVec3) -> impl Iterator<Item = IVec3> {
+pub(crate) fn voxels(lo: IVec3, hi: IVec3) -> impl Iterator<Item = IVec3> {
     (lo.z..=hi.z).flat_map(move |z| (lo.y..=hi.y).flat_map(move |y| (lo.x..=hi.x).map(move |x| IVec3::new(x, y, z))))
 }
 

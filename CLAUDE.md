@@ -94,8 +94,8 @@ cargo run --example presets                 # every preset and look; also basic,
    with crisp ones (`EXPECTED_CRISP`); and separately levels voxelised from
    meshes (`EXPECTED_MESHES`) and from boxes thinner than the gap between two
    voxels as `BoxObstacles` tests them (`EXPECTED_THIN`), with clouds filled
-   in them.
-   All six must match on every platform. If you change results on purpose,
+   in them, and clouds popped right against walls (`EXPECTED_STARTS`).
+   All seven must match on every platform. If you change results on purpose,
    re-record them and check them on x86-64 *and* aarch64 (CI runs macOS ARM,
    Linux and Windows).
    Locally, aarch64 under emulation:
@@ -112,7 +112,8 @@ cargo run --example presets                 # every preset and look; also basic,
    split calls `work.begin(n)`, which waits for a fresh tick rather than
    overrunning one. `split_fills_are_identical` and
    `any_budget_gives_the_same_cloud` check the result is the same whatever
-   the budget.
+   the budget, and `any_budget_finds_the_same_way_out_of_a_wall` also that no
+   tick asks the level more than its budget and one small step allow.
 4. **Queries allocate nothing** (`queries_do_not_allocate`). Use stack
    buffers (`holes::HoleBuffer`, `chords::Intervals`), and set a large one
    up only once it's needed: the one for holes alone took 8 % of a check
@@ -171,7 +172,9 @@ cargo run --example presets                 # every preset and look; also basic,
    fill asks at points computed from each voxel's lattice index in the
    caller's units (`fill::level_center`; `reach.rs` asks there too), and
    `VoxelObstacles` computes its cells' centres the same way
-   (`Lattice::centre`); keep the two in step to the last bit.
+   (`Lattice::centre`); keep the two in step to the last bit. It knows what's
+   inside only for solid voxels and the open ones beside them, so the fill
+   may ask `is_inside` of no others (`fill::Side::Clear`).
    `tests/walls.rs` covers all of it.
 9. **Every cloud that counts is drawn.** `Tuning::max_clouds` (default 32)
    caps the clouds the rule counts; the renderer has 32 slots. Crystal
@@ -182,7 +185,7 @@ cargo run --example presets                 # every preset and look; also basic,
 | Path | What |
 |---|---|
 | `smokescreen/src/world.rs` | `Smokes` (pops, holes, ticks, fill budget, snapshots and pinned views, queries), `Tuning`, `Config` and `Config::validate`, `CloudSpec`, `CloudSource`, `View` |
-| `smokescreen/src/fill.rs` | The fill state machine: spread, padding clipped wall voxels, bricks, sample cells, halo, region and air distance transforms, puff seeding, binning; sources |
+| `smokescreen/src/fill.rs` | The fill state machine: the voxel a grenade's smoke starts from, spread, padding clipped wall voxels, bricks, sample cells, halo, region and air distance transforms, puff seeding, binning; sources |
 | `smokescreen/src/grid.rs` | The fill grid, bricks and front bounds for skipping, sample cells (walls, and samples that read nothing), chamfer distance transforms |
 | `smokescreen/src/volume.rs` | Volumetric rule: density integral, skipping empty bricks, inactive parts and samples that read nothing |
 | `smokescreen/src/facets.rs` | Polyhedra, puffs, bins, the blended faceted SDF and its exact integrator |
@@ -212,6 +215,17 @@ cargo run --example presets                 # every preset and look; also basic,
 
 ## Gotchas
 
+- Which voxel a grenade's smoke starts from against a wall (`Start::new` in
+  `fill.rs`) is a compromise. Under a terrain everything counts as inside, so
+  a passage there looks like the hollow of a wall. "Outside first, wherever"
+  sent every smoke popped by a bunker's front wall out of the bunker;
+  "clear first" sent more of those in gaps behind crates through thin walls;
+  taking what is inside before going further out left them stuck in the
+  crate or wall. The order there did best of a dozen tried over some 90
+  scenes. `tests/walls.rs` tests walls, cellars, bunkers and gaps: a change
+  that helps one of them easily breaks another. An open voxel of the
+  grenade's own, or above it, is taken without asking, so smoke that isn't
+  right against a wall is as it always was.
 - The smoke composite runs in Bevy's `Core3d` schedule between
   `main_opaque_pass_3d` (and the transmissive pass) and
   `main_transparent_pass_3d`. With MSAA, the overlay passes draw into
