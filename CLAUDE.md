@@ -249,7 +249,7 @@ cargo run --example presets                 # every preset and look; also basic,
   second did worse in both ways: more explosions that clear nothing, and more
   that clear smoke through a wall.
 - A mesh's face right between two voxels blocks the one behind it, whichever
-  way it looks (`Boundaries` in `level.rs`). Three things about it are easy to
+  way it looks (`Boundaries` in `level.rs`). Four things about it are easy to
   get wrong. It's the boundary that moves, for the voxels on both sides of it:
   moving one voxel's side alone opens gaps in walls. It goes by what is inside,
   not by the triangles' facing alone: that sent all smoke popped within 10 cm
@@ -257,7 +257,10 @@ cargo run --example presets                 # every preset and look; also basic,
   beside a face too, or the edge of a crate blocks the voxel past it. A rule
   that moved fewer of those had more voxels wrong, not fewer: judge a change
   by random levels of boxes on the lattice, like those of
-  `meshes_on_the_lattice_block_their_own_voxels`.
+  `meshes_on_the_lattice_block_their_own_voxels`. And a flat face is compared
+  with a boundary once for both its voxels (`Boundaries::holds`): tested against
+  the box of each, floors exactly 3 mm above a boundary were in neither, by
+  rounding. Steeper ones cross it, so for them the boxes will do.
 - The smoke composite runs in Bevy's `Core3d` schedule between
   `main_opaque_pass_3d` (and the transmissive pass) and
   `main_transparent_pass_3d`. With MSAA, the overlay passes draw into

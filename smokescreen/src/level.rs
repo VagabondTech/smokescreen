@@ -556,13 +556,58 @@ fn covers(t: &[[f32; 2]; 3], q: [f32; 2]) -> bool {
     })
 }
 
-/// How far from a boundary between voxels triangles find it, as a share of a
-/// voxel.
-const ON_BOUNDARY: f32 = 0.01;
+/// How far up each axis triangles find the boundaries between voxels, as a
+/// share of a voxel.
+const SHIFT: f32 = 0.01;
 
-/// Where triangles find the boundaries between voxels: a hundredth of a voxel
-/// from where they are, so that a surface lying right on one is in a single
-/// voxel. They are further up each axis, which gives a floor to the voxel
+/// The same for flat faces, and how near a boundary a face counts as lying on
+/// it. It's a little more, as a face may well be exactly a hundredth of a voxel
+/// off one (3 mm, with voxels of 30 cm): rounding could put it on either side.
+const ON_BOUNDARY: f32 = 0.011;
+
+/// A triangle as good as flat across an axis: from one voxel to the next it
+/// rises by a thousandth of a voxel at most.
+///
+/// Testing a triangle against one voxel and then the next one up works out the
+/// boundary between them twice, not always to the last bit. A triangle that
+/// crosses it is in one of them all the same. But one that lies along it, at
+/// just that height, could be in neither.
+struct Flat {
+    axis: usize,
+    /// A point on it, in voxels from where the region starts.
+    on: Vec3,
+    /// How far it rises along its axis per voxel along the other two.
+    slope: Vec3,
+}
+
+impl Flat {
+    fn new(t: &[Vec3; 3], lattice: &Lattice) -> Option<Self> {
+        const RISE: f32 = 0.001;
+        let t = t.map(|p| (p - lattice.origin()) / lattice.voxel_size);
+        let size = t[0].max(t[1]).max(t[2]) - t[0].min(t[1]).min(t[2]);
+        let axis = size.min_position();
+        if size[axis] > RISE * (1.0 + size.element_sum()) {
+            return None;
+        }
+        let mut slope = Vec3::ZERO;
+        if size[axis] > RISE {
+            let normal = (t[1] - t[0]).cross(t[2] - t[0]);
+            slope = -normal / normal[axis];
+            slope[axis] = 0.0;
+        }
+        (slope.abs().element_sum() <= RISE).then_some(Self { axis, on: t[0], slope })
+    }
+
+    /// Where it crosses the middle of the row of voxels along its axis that
+    /// holds this one, in voxels from where the region starts.
+    fn crosses(&self, c: IVec3) -> f32 {
+        self.on[self.axis] + self.slope.dot(c.as_vec3() + 0.5 - self.on)
+    }
+}
+
+/// Where triangles find the boundaries between voxels: about a hundredth of a
+/// voxel from where they are, so that a surface lying right on one is in a
+/// single voxel. They are further up each axis, which gives a floor to the voxel
 /// below it. Only where a wall or a ceiling lies on one that looks down the
 /// axis is it further down, which gives that to the voxel behind it as well.
 ///
@@ -588,7 +633,6 @@ impl Boundaries {
     /// Where the voxel before the surface is inside something too, it marks the
     /// one behind it in `bits`: left hollow where one wall runs on behind
     /// another's end, that would thin out the smoke in the corner between them.
-    /// So too where the region ends right at the surface.
     fn new(triangles: &[[Vec3; 3]], lattice: Lattice, windings: &Windings, bits: &mut [u64]) -> Self {
         let (origin, v) = (lattice.origin(), lattice.voxel_size);
         let max_cell = lattice.dims.as_vec3() - 1.0;
@@ -599,8 +643,8 @@ impl Boundaries {
             let hi = (t[0].max(t[1]).max(t[2]) - origin) / v;
             // On a boundary, or so little off it that it's sure to be in the
             // voxel that gets it.
-            let boundary = (lo + 0.9 * ON_BOUNDARY).floor();
-            let on = hi.cmple(boundary + 1.1 * ON_BOUNDARY);
+            let boundary = (lo + ON_BOUNDARY).floor();
+            let on = hi.cmple(boundary + ON_BOUNDARY);
             if !on.any() {
                 continue;
             }
@@ -615,45 +659,55 @@ impl Boundaries {
             (first[axis], last[axis]) = (boundary[axis] - 1.0, boundary[axis] - 1.0);
             // What's inside goes by the voxels whose middle it reaches across,
             // or else by the one its own middle is in.
-            let middle = ((lo + hi) * 0.5).floor().clamp(Vec3::ZERO, max_cell);
+            let middle = ((lo + hi) * 0.5).floor().min(max_cell);
             let (from, to) = ((lo - 0.5).ceil().min(middle), (hi - 0.5).floor().max(middle));
             let behind = IVec3::AXES[axis];
             let mut half = Vec3::splat(v * (0.5 - ON_BOUNDARY));
             half[axis] = v;
             for c in voxels(first.as_ivec3(), last.as_ivec3()) {
-                let Some(j) = lattice.index(c + behind) else {
+                let (Some(i), Some(j)) = (lattice.index(c), lattice.index(c + behind)) else {
                     continue;
                 };
                 let mut by = c.as_vec3().clamp(from, to).as_ivec3();
                 by[axis] = c[axis];
                 let inside = windings.at(by + behind);
-                match lattice.index(c) {
-                    Some(i) if inside > windings.at(by).max(0) => {
-                        // Not where a surface that looks up the axis goes on
-                        // from it: the voxel behind that one is this one.
-                        if by != c && windings.at(c) > windings.at(c + behind).max(0) {
-                            continue;
-                        }
-                        if down[axis].is_empty() {
-                            down[axis] = vec![0; bits.len()];
-                        }
-                        set_bit(&mut down[axis], i);
+                if inside > windings.at(by).max(0) {
+                    // Not where a surface that looks up the axis goes on from
+                    // it: the voxel behind that one is this one.
+                    if by != c && windings.at(c) > windings.at(c + behind).max(0) {
+                        continue;
                     }
-                    _ if by == c && inside >= 1 && triangle_overlaps_box(t, lattice.cell_centre(c), half) => {
-                        set_bit(bits, j);
+                    if down[axis].is_empty() {
+                        down[axis] = vec![0; bits.len()];
                     }
-                    _ => {}
+                    set_bit(&mut down[axis], i);
+                } else if by == c && inside >= 1 && triangle_overlaps_box(t, lattice.cell_centre(c), half) {
+                    set_bit(bits, j);
                 }
             }
         }
         Self { lattice, down }
     }
 
+    /// Is a flat face in this voxel, or in one before or behind it along its
+    /// axis? Both voxels at a boundary compare it with the same number, so it's
+    /// always in one of the two, and only in one.
+    fn holds(&self, face: &Flat, c: IVec3, i: usize) -> bool {
+        let (k, dims) = (c[face.axis], self.lattice.dims);
+        let down = &self.down[face.axis];
+        let step = [1, dims.x, dims.x * dims.y][face.axis] as usize;
+        let boundary = |k: i32, down: bool| k as f32 + if down { -ON_BOUNDARY } else { ON_BOUNDARY };
+        let at = face.crosses(c);
+        at >= boundary(k, k > 0 && bit(down, i - step)) && at < boundary(k + 1, bit(down, i))
+    }
+
     /// The middle of a voxel between its boundaries, and half its size.
-    fn voxel(&self, c: IVec3, i: usize) -> (Vec3, Vec3) {
+    /// Those that aren't further down are `up` the axes by that share of a
+    /// voxel.
+    fn voxel(&self, c: IVec3, i: usize, up: f32) -> (Vec3, Vec3) {
         let v = self.lattice.voxel_size;
         let shift = v * ON_BOUNDARY;
-        let (mut centre, mut half) = (self.lattice.cell_centre(c) + shift, Vec3::splat(v * 0.5));
+        let (mut centre, mut half) = (self.lattice.cell_centre(c) + v * up, Vec3::splat(v * 0.5));
         let mut step = 1;
         for (axis, down) in self.down.iter().enumerate() {
             if !down.is_empty() {
@@ -744,13 +798,14 @@ impl VoxelObstacles {
     /// caller's units): every voxel a triangle passes through is solid. The
     /// region covers the triangles plus `margin` all round.
     ///
-    /// A face that lies exactly on the boundary between two voxels blocks the
-    /// one behind it and leaves the one before it open, whichever way it looks:
-    /// smoke lies right on a floor there, not a voxel above it, and what pops
-    /// exactly on a wall starts before it, not inside. (A single sheet, or a
-    /// wall less than half a voxel thick, always blocks the one lower along
-    /// the axis.) Uses only exact arithmetic, so every machine gets the same
-    /// voxels from the same triangles.
+    /// A face that lies on the boundary between two voxels, or up to a
+    /// hundredth of a voxel off it, blocks the one behind it and leaves the
+    /// one before it open, whichever way it looks: smoke lies right on a floor
+    /// there, not a voxel above it, and what pops exactly on a wall starts
+    /// before it, not inside. (A single sheet, or a wall less than half a voxel
+    /// thick, always blocks the one lower along the axis.) Uses only exact
+    /// arithmetic, so every machine gets the same voxels from the same
+    /// triangles.
     ///
     /// Only surfaces are voxelised (a closed mesh stays hollow inside), so
     /// which side of a surface is solid comes from the way its triangles
@@ -776,27 +831,42 @@ impl VoxelObstacles {
             hi = Vec3::ZERO;
         }
         let v = voxel_size;
-        let lattice = Lattice::around(lo - margin, hi + margin, v);
+        // So far down at least that it holds the voxel below any ground.
+        let below = margin.max(2.0 * ON_BOUNDARY * v);
+        let lattice = Lattice::around(lo - below, hi + margin, v);
         let (origin, dims) = (lattice.origin(), lattice.dims);
         let words = lattice.count().div_ceil(64);
         let mut bits = vec![0u64; words];
         let windings = Windings::new(triangles, lattice, up);
         let boundaries = Boundaries::new(triangles, lattice, &windings, &mut bits);
-        let shift = v * ON_BOUNDARY;
+        let shift = v * 2.0 * ON_BOUNDARY;
         let max_cell = dims.as_ivec3() - 1;
         for t in triangles {
             let tmin = t[0].min(t[1]).min(t[2]);
             let tmax = t[0].max(t[1]).max(t[2]);
-            let c0 = (((tmin - origin - shift) / v).floor().as_ivec3() - 1).clamp(IVec3::ZERO, max_cell);
+            let c0 = ((tmin - origin - shift) / v)
+                .floor()
+                .as_ivec3()
+                .clamp(IVec3::ZERO, max_cell);
             let c1 = ((tmax - origin + shift) / v)
                 .floor()
                 .as_ivec3()
                 .clamp(IVec3::ZERO, max_cell);
+            let flat = Flat::new(t, &lattice);
+            let up = if flat.is_some() { ON_BOUNDARY } else { SHIFT };
             for z in c0.z..=c1.z {
                 for y in c0.y..=c1.y {
                     for x in c0.x..=c1.x {
+                        let c = IVec3::new(x, y, z);
                         let i = (x as u32 + dims.x * (y as u32 + dims.y * z as u32)) as usize;
-                        let (centre, half) = boundaries.voxel(IVec3::new(x, y, z), i);
+                        if flat.as_ref().is_some_and(|face| !boundaries.holds(face, c, i)) {
+                            continue;
+                        }
+                        let (centre, mut half) = boundaries.voxel(c, i, up);
+                        // Along its axis that has been settled.
+                        if let Some(face) = &flat {
+                            half[face.axis] = v;
+                        }
                         if triangle_overlaps_box(t, centre, half) {
                             set_bit(&mut bits, i);
                         }
@@ -1249,15 +1319,19 @@ mod tests {
 
     #[test]
     fn slivers_at_the_end_of_the_region_are_no_trouble() {
-        // Rounding can put the middle of one so thin past the last voxel.
+        // Rounding can put the middle of one so thin past the last voxel. (The
+        // region goes on above them, for something to be behind them.)
         for k in (-60..60).filter(|&k| k != 0) {
-            let end = 0.3 * k as f32;
-            for ulps in [-3, -2, -1, 1, 2, 3] {
-                let near = f32::from_bits((end.to_bits() as i32 + ulps) as u32);
-                let (a, b) = (Vec3::new(end, 0.3, 0.3), Vec3::new(end, 0.3, 0.9));
-                for c in [Vec3::new(near, 0.3, 0.3), Vec3::new(near, 0.9, 0.3)] {
-                    for t in [[a, b, c], [a, c, b]] {
-                        VoxelObstacles::from_triangles(&[t], 0.3, 0.0, UpAxis::Y);
+            for v in [0.3, 0.25] {
+                let end = v * k as f32;
+                for ulps in [-3, -2, -1, 1, 2, 3] {
+                    let near = f32::from_bits((end.to_bits() as i32 + ulps) as u32);
+                    let (a, b) = (Vec3::new(end, v, v), Vec3::new(end, v, 3.0 * v));
+                    for c in [Vec3::new(near, v, v), Vec3::new(near, 3.0 * v, v)] {
+                        for t in [[a, b, c], [a, c, b]] {
+                            let above = [Vec3::new(end, 5.0 * v, v); 3];
+                            VoxelObstacles::from_triangles(&[t, above], v, 0.0, UpAxis::Y);
+                        }
                     }
                 }
             }
