@@ -5,9 +5,9 @@
 //! with the faceted core rule and volumetric samples half a voxel apart; and
 //! apart from those, with the faceted chord rule, with explosions that walls
 //! stop, and with crisp ones. And hash levels voxelised from meshes and from
-//! thin boxes, with clouds filled in them, and clouds popped right against
-//! walls. The hashes must be the same on every platform the game ships on:
-//! run this in CI on each.
+//! thin boxes, with clouds filled in them, and clouds and smoke walls popped
+//! right against walls. The hashes must be the same on every platform the
+//! game ships on: run this in CI on each.
 
 mod common;
 
@@ -336,11 +336,36 @@ fn thin_boxes_are_the_same_everywhere() {
 /// Recorded on aarch64-apple-darwin, like `EXPECTED`.
 const EXPECTED_STARTS: u64 = 0x894d_211b_b9c7_709f;
 
+/// Recorded on aarch64-apple-darwin, like `EXPECTED`. The same with smoke
+/// walls, apart, so that adding them left `EXPECTED_STARTS` as it was.
+const EXPECTED_LINES: u64 = 0x2aa6_f355_8f23_8eb6;
+
 /// Smoke popped right against the walls of the test level, where a rule of
 /// its own decides which voxel it starts from: against every side of every
 /// box, as boxes in metres and in Z-up inches, and as meshes.
 #[test]
 fn pops_against_walls_are_the_same_everywhere() {
+    let hash = pops_against_walls(false);
+    println!("determinism hash of pops against walls: {hash:#018x}");
+    if EXPECTED_STARTS != 0 {
+        assert_eq!(hash, EXPECTED_STARTS, "the clouds differ from the recorded platform");
+    }
+}
+
+/// Smoke walls along the same sides and over the tops of the same boxes,
+/// which reach into the voxels they lie in.
+#[test]
+fn smoke_walls_against_walls_are_the_same_everywhere() {
+    let hash = pops_against_walls(true);
+    println!("determinism hash of smoke walls against walls: {hash:#018x}");
+    if EXPECTED_LINES != 0 {
+        assert_eq!(hash, EXPECTED_LINES, "the clouds differ from the recorded platform");
+    }
+}
+
+/// Hash the clouds popped against every side of every box of the test level:
+/// grenades, or with `lines` smoke walls, on top of the boxes too.
+fn pops_against_walls(lines: bool) -> u64 {
     let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
     let mut rng = common::Rng(0x0dd5_1de5_0f00_0005);
     let voxels = VoxelObstacles::from_triangles(&meshes(), 0.3, 1.2, UpAxis::Y);
@@ -352,7 +377,7 @@ fn pops_against_walls_are_the_same_everywhere() {
     ] {
         let config = Config::new(units, 128.0);
         for (i, (lo, hi)) in common::boxes().into_iter().enumerate() {
-            for side in 0..4 {
+            for side in 0..if lines { 5 } else { 4 } {
                 let away = rng.range(0.0, 0.3);
                 let mut pop = Vec3::new(
                     rng.range(lo.x, hi.x),
@@ -363,12 +388,19 @@ fn pops_against_walls_are_the_same_everywhere() {
                     0 => pop.x = lo.x - away,
                     1 => pop.x = hi.x + away,
                     2 => pop.z = lo.z - away,
-                    _ => pop.z = hi.z + away,
+                    3 => pop.z = hi.z + away,
+                    _ => pop.y = hi.y + 0.1 * away,
                 }
                 let style = [Style::Volumetric, Style::Faceted, Style::Crystal][(i + side) % 3];
                 let m = units.metres_per_unit;
-                let spec = CloudSpec::new(units.from_internal(pop), 0, (4 * i + side) as u32, style)
+                let mut spec = CloudSpec::new(units.from_internal(pop), 0, (4 * i + side) as u32, style)
                     .with_volume(10.0 / (m * m * m));
+                if lines {
+                    let along = if side < 2 { Vec3::Z } else { Vec3::X };
+                    spec.source = CloudSource::Line {
+                        end: units.from_internal(pop + along * 3.0),
+                    };
+                }
                 let grid = fill_cloud(&config, &spec, level).grid;
                 for (&d, &o) in grid.distance.iter().zip(&grid.occupancy) {
                     hash.word(d as u32 | (o as u32) << 8);
@@ -376,8 +408,5 @@ fn pops_against_walls_are_the_same_everywhere() {
             }
         }
     }
-    println!("determinism hash of pops against walls: {:#018x}", hash.0);
-    if EXPECTED_STARTS != 0 {
-        assert_eq!(hash.0, EXPECTED_STARTS, "the clouds differ from the recorded platform");
-    }
+    hash.0
 }
