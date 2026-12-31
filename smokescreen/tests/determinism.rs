@@ -197,7 +197,7 @@ fn determinism_hash_crisp_explosions() {
 }
 
 /// Recorded on aarch64-apple-darwin, like `EXPECTED`.
-const EXPECTED_MESHES: u64 = 0x2ba4_de51_bbe2_e893;
+const EXPECTED_MESHES: u64 = 0xbc6c_46b4_1ab5_4b9b;
 
 /// Hash a voxelised level, and the test clouds filled in it. How many of their
 /// voxels are padded?
@@ -335,11 +335,11 @@ fn thin_boxes_are_the_same_everywhere() {
 }
 
 /// Recorded on aarch64-apple-darwin, like `EXPECTED`.
-const EXPECTED_STARTS: u64 = 0x894d_211b_b9c7_709f;
+const EXPECTED_STARTS: u64 = 0x4c43_4d7d_6514_1109;
 
 /// Recorded on aarch64-apple-darwin, like `EXPECTED`. The same with smoke
 /// walls, apart, so that adding them left `EXPECTED_STARTS` as it was.
-const EXPECTED_LINES: u64 = 0xc55c_45b5_d889_6d70;
+const EXPECTED_LINES: u64 = 0xc4e3_4d95_34e0_a154;
 
 /// Smoke popped right against the walls of the test level, where a rule of
 /// its own decides which voxel it starts from: against every side of every
@@ -365,7 +365,7 @@ fn smoke_walls_against_walls_are_the_same_everywhere() {
 }
 
 /// Recorded on aarch64-apple-darwin, like `EXPECTED`.
-const EXPECTED_BLASTS: u64 = 0x835e_25fc_a86b_84f8;
+const EXPECTED_BLASTS: u64 = 0x75ca_85f5_9a02_2cc8;
 
 /// Explosions right against the same sides and tops, where a rule of its own
 /// decides which voxels their lines start from: which clouds they reach.

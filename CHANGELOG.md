@@ -5,6 +5,32 @@ versions) are marked **results**.
 
 ## Unreleased
 
+- **results** A mesh wall (`SmokeObstacle`, `VoxelObstacles::from_triangles`)
+  whose face lies right between two voxels, at a multiple of 30 cm by default,
+  blocks the one behind that face. If it looked towards -X or -Z it blocked
+  the one before it instead, as did a ceiling. The one behind it stayed open,
+  though it's inside the wall. That's common in levels built on a grid.
+  - What went off exactly on such a wall, as a grenade does in games that take
+    the point where it hit, started inside it: about two in three smokes, 79 %
+    of the fires and shockwaves, and all of them 1 mm into the wall. Smoke
+    popped within 30 cm under such a ceiling always started above it. Now none
+    does, except about two in three smokes popped exactly on a ceiling.
+  - Explosions that walls stop (`HoleSettings::explosion_through_walls` off)
+    cleared the smoke past such a wall when they went off exactly on it, if it
+    was 20 or 30 cm thick: 97 % of them. Now all clear their own side.
+  - All the room between such walls and ceilings counts as room for smoke. Of
+    a passage 90 cm wide and 2.4 m high it was 58 %. So smoke goes less far
+    in there: 8.7 m instead of 10.5 along a corridor 2.1 m wide.
+  - Walls less than half a voxel (15 cm) thick, and single sheets, are as they
+    were: what goes off exactly on them can still start past them.
+  - Only levels with such meshes come out differently. Terrains, floors and
+    `BoxObstacles` give the same results, bit for bit. Update servers and
+    clients together, and make any voxels you store or ship
+    (`VoxelObstacles::to_bytes`) again.
+  - Making them takes 22 to 25 % less time for a terrain (71 ms instead of 95
+    for 300,000 triangles, 100 m across, on an Apple M4), and 13 to 17 % more
+    for a level full of boxes right between voxels: 50 ms instead of 44 for
+    176 on 100 m. Other levels of boxes take 3 % more.
 - **results** Smoke popped a little under the ground comes up. Only the
   surface of a terrain is solid to the core, or of a floor or a crate made of
   a mesh (`SmokeObstacle`, `VoxelObstacles::from_triangles`). The voxels right

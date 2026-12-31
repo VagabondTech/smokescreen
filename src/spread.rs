@@ -1391,8 +1391,9 @@ mod tests {
     /// from where the hollow is no further than the open air.
     #[test]
     fn beside_a_mesh_it_goes_off_in_the_open() {
-        for into in [0.02, 0.1, 0.2] {
-            // A block 3 m wide, all of its faces so far into their voxels.
+        for into in [0.0, 0.02, 0.1, 0.2] {
+            // A block 3 m wide, all of its faces so far into their voxels. Or
+            // right between two, where one that goes off on them is as well.
             let (lo, hi) = (Vec3::splat(-1.5 - into), Vec3::splat(1.5 + into));
             let block = meshes(&faces(lo, hi, true));
             for off in [0.0, 0.05, 0.15, 0.29 - into] {
