@@ -121,6 +121,28 @@ versions) are marked **results**.
   Bevy's clock many times faster: at normal speed that never jumps so far.
 - Changing `Smoke::density` on a grown smoke changes the light inside it too,
   not only how much it hides.
+- Fires and shockwaves show if they go off a little under the ground. Only the
+  surface of a terrain is solid to them, or of a floor or a crate made of a
+  mesh (`SmokeObstacle`, `VoxelObstacles::from_triangles`). The voxels right
+  under it are open, and a blast in one of them stayed down there: at most a
+  strip of flames showed along the ground, and no shockwave. That happened to
+  a quarter of the grenades that went off 5 to 10 cm under a flat terrain, and
+  to four in five of those 20 to 30 cm under it. Now they start right above
+  the surface: down to 30 cm at most 3 % still don't show, on slopes, on
+  crates and in floors at least 60 cm thick too, or up to 9 % on a slope right
+  beside a wall.
+  - Some that weren't in the ground didn't show either, as they started in the
+    hollow inside of a mesh: up to 4 % of those 10 to 30 cm off a wall at
+    least 40 cm thick, up to 9 % of those as far under a ceiling like that,
+    and 6 % of those on a steep slope right beside a wall. Now all of them do.
+  - One case got worse: a blast right under the ceiling of a cellar, if its
+    roof is at most 20 cm thick and the terrain lies right on it. Of those 10
+    to 20 cm below the ceiling 62 to 100 % now come out on top, up from 24 to
+    49 %, and of those 30 to 45 cm below it 13 to 42 %, where none did. From
+    60 cm on all of them stay in. The same goes for a floor made of a single
+    sheet with open air below. And of the blasts within 10 cm of a bunker's
+    front wall 20 cm thick, 22 to 53 % go off outside, up from 16 to 49 %.
+  - No results change: fires and shockwaves are looks.
 
 ## 0.2.2 (2026-12-26)
 
