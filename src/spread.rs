@@ -207,23 +207,59 @@ impl<'a> Flood<'a> {
         flood
     }
 
-    /// Where it can spread from: where it goes off, or if a floor or a wall
-    /// reaches into the level's voxel there, an open one near it. The one with
-    /// the least wall on the way there, so it stays on its own side of what it
-    /// lies on; of those the nearest, and rather above it than below. By the
-    /// level's voxels and not its own, which may be as big as a wall is thick:
-    /// the next one could be in the room below.
+    /// Where it can spread from: the [nearest open spot](Self::nearest_open),
+    /// unless that's under the ground. Only the surface of a terrain or a mesh
+    /// is solid to the level, so right under it the voxels are open too, and
+    /// nobody would see a blast in them. From there it starts [right above the
+    /// surface](Self::above_ground) instead.
+    ///
+    /// Under a terrain a cellar's air counts as inside as well, but above it
+    /// there's no such spot, unless its roof is thin. And if the nearest open
+    /// spot is straight below, that's most likely a ceiling it lies against.
     fn open_spot(&self) -> Option<Vec3> {
+        let near = self.nearest_open()?;
+        let under_ground = near != IVec3::NEG_Y && self.inside(self.beside(near));
+        let above = if under_ground { self.above_ground() } else { None };
+        Some(self.beside(above.unwrap_or(near)))
+    }
+
+    /// Where it goes off, or if a floor or a wall reaches into the level's
+    /// voxel there, an open one near it, as steps from there. The one with the
+    /// least wall on the way, so it stays on its own side of what it lies on;
+    /// of those the nearest, rather in open air than just inside a wall, and
+    /// rather above it than below. By the level's voxels and not its own, which
+    /// may be as big as a wall is thick: the next one could be in the room
+    /// below.
+    fn nearest_open(&self) -> Option<IVec3> {
         if !self.blocked(self.origin) {
-            return Some(self.origin);
+            return Some(IVec3::ZERO);
         }
         // It may be deep in the ground, too.
         steps()
             .chain([IVec3::Y * 2, IVec3::Y * 3])
-            .map(|step| (step, self.origin + step.as_vec3() * self.look))
-            .filter(|(_, spot)| !self.blocked(*spot))
-            .min_by_key(|(step, spot)| (self.wall_to(*spot), step.length_squared(), -step.y))
-            .map(|(_, spot)| spot)
+            .filter(|step| !self.blocked(self.beside(*step)))
+            .min_by_key(|step| {
+                let spot = self.beside(*step);
+                (self.wall_to(spot), step.length_squared(), self.inside(spot), -step.y)
+            })
+    }
+
+    /// The nearest spot in open air two of the level's voxels up, if the one
+    /// between is solid: only right beside solid ones can the level say what's
+    /// inside.
+    fn above_ground(&self) -> Option<IVec3> {
+        if !self.blocked(self.beside(IVec3::Y)) {
+            return None;
+        }
+        (0..9)
+            .map(|i| IVec3::new(i % 3 - 1, 2, i / 3 - 1))
+            .filter(|step| !self.blocked(self.beside(*step)) && !self.inside(self.beside(*step)))
+            .min_by_key(|step| step.length_squared())
+    }
+
+    /// The spot so many of the level's voxels from where it goes off.
+    fn beside(&self, step: IVec3) -> Vec3 {
+        self.origin + step.as_vec3() * self.look
     }
 
     /// How much wall there is on the way from where it goes off to a point, in
@@ -232,7 +268,7 @@ impl<'a> Flood<'a> {
         let parts = (12.0 * self.origin.distance(to) / self.look).ceil() as u32;
         (0..parts)
             .map(|part| self.origin.lerp(to, part as f32 / parts as f32))
-            .filter(|point| self.level.is_inside(self.units.from_internal(*point)))
+            .filter(|point| self.inside(*point))
             .count()
     }
 
@@ -271,6 +307,12 @@ impl<'a> Flood<'a> {
     fn blocked(&self, point: Vec3) -> bool {
         self.level
             .is_blocked(self.units.from_internal(point), 0.5 * self.level_voxel)
+    }
+
+    /// Whether a point is inside something: in a wall, or under the surface of
+    /// a mesh or a terrain, where the voxels may be open.
+    fn inside(&self, point: Vec3) -> bool {
+        self.level.is_inside(self.units.from_internal(point))
     }
 
     /// Whether there's a wall between two points. Asked at every one of the
@@ -753,6 +795,59 @@ mod tests {
         way.min + (((p - way.min) / way.voxel_size).floor() + 0.5) * way.voxel_size
     }
 
+    /// The triangles of a box, facing outwards, or inwards as a room's do.
+    fn faces(min: Vec3, max: Vec3, outwards: bool) -> Vec<[Vec3; 3]> {
+        let corner = |i: usize| Vec3::select(BVec3::new(i & 1 != 0, i & 2 != 0, i & 4 != 0), max, min);
+        let sides = [
+            [0, 4, 6, 2],
+            [1, 3, 7, 5],
+            [0, 1, 5, 4],
+            [2, 6, 7, 3],
+            [0, 2, 3, 1],
+            [4, 5, 7, 6],
+        ];
+        sides
+            .into_iter()
+            .flat_map(|[a, b, c, d]| [[a, b, c], [a, c, d]])
+            .map(|[a, b, c]| if outwards { [a, b, c] } else { [a, c, b] }.map(corner))
+            .collect()
+    }
+
+    /// A terrain: a single sheet that faces up.
+    fn sheet(height: impl Fn(Vec3) -> f32) -> Vec<[Vec3; 3]> {
+        let [a, b, c, d] = [(-9.0, -9.0), (-9.0, 9.0), (9.0, 9.0), (9.0, -9.0)].map(|(x, z)| {
+            let p = Vec3::new(x, 0.0, z);
+            p.with_y(height(p))
+        });
+        vec![[a, b, c], [a, c, d]]
+    }
+
+    /// A level of meshes: only their surfaces are solid.
+    fn meshes(triangles: &[[Vec3; 3]]) -> SharedLevel {
+        Arc::new(VoxelObstacles::from_triangles(triangles, 0.3, 0.6, UpAxis::Y))
+    }
+
+    /// Checks that one set off at `origin` gets to `near`, and to no open spot
+    /// that isn't on the right side.
+    fn stays_on_its_side<T: Spreads>(
+        blast: &T,
+        level: &SharedLevel,
+        origin: Vec3,
+        near: Vec3,
+        right: impl Fn(Vec3) -> bool,
+    ) {
+        let way = way_of(blast, level, origin);
+        assert!(found(&way, near).is_some(), "{origin}: nothing at {near}");
+        let (dims, each) = (way.dims.as_ivec3(), if way.keeps_corners { 4 } else { 1 });
+        for (i, texel) in way.texels.chunks(each).enumerate() {
+            let i = i as i32;
+            let at = IVec3::new(i % dims.x, i / dims.x % dims.y, i / dims.x / dims.y);
+            let p = way.min + (at.as_vec3() + 0.5) * way.voxel_size;
+            let there = whole(texel[each - 1]) <= 1.0 && !level.is_blocked(p, 0.15);
+            assert!(!there || right(p), "{origin}: it got to {p}");
+        }
+    }
+
     #[test]
     fn halves_are_halves() {
         for value in [0.0, 0.001, 0.1, 0.5, 0.74999, 1.0, NEVER, 1.9] {
@@ -1176,6 +1271,137 @@ mod tests {
                     if thick > 0.2 {
                         check(&Fireball::bomb(), &voxels(level), origin, sides);
                     }
+                }
+            }
+        }
+    }
+
+    /// Only the surface of a terrain is solid, or of a floor or a crate made of
+    /// a mesh. One set off a little under it shows all the same, as it does on
+    /// it: also on slopes, and right beside a wall that goes on down.
+    #[test]
+    fn a_little_under_the_ground_it_comes_up() {
+        // Three ways for the ground to lie on the level's voxels, and for the
+        // blast.
+        for i in 0..9 {
+            let height = 0.02 + 0.1 * (i % 3) as f32;
+            let at = Vec3::new(0.05 + 0.1 * (i / 3) as f32, 0.0, 0.25 - 0.1 * (i / 3) as f32);
+            for deep in [0.0, 0.07, 0.14, 0.2] {
+                let check = |level: &SharedLevel, ground: &dyn Fn(Vec3) -> f32, right: &dyn Fn(Vec3) -> bool| {
+                    let origin = at.with_y(ground(at) - deep);
+                    let near = origin + Vec3::Y;
+                    stays_on_its_side(&Fireball::grenade(), level, origin, near, right);
+                    stays_on_its_side(&Shockwave::grenade(), level, origin, near, right);
+                };
+                for slope in [Vec3::ZERO, Vec3::X * 0.3, Vec3::Z * -0.8] {
+                    let ground = |p: Vec3| height + p.dot(slope);
+                    let above = |p: Vec3| p.y > ground(p);
+                    let terrain = sheet(ground);
+                    check(&meshes(&terrain), &ground, &above);
+                    // A wall 10 cm beside it, on either side.
+                    for side in [-1.0, 1.0] {
+                        let face = at.x + 0.1 * side;
+                        let (near, far) = (Vec3::new(face, -9.0, -9.0), Vec3::new(face + 0.4 * side, 9.0, 9.0));
+                        let wall = faces(near.min(far), near.max(far), true);
+                        let right = |p: Vec3| above(p) && (p.x - face) * side < 0.0;
+                        check(&meshes(&[terrain.clone(), wall].concat()), &ground, &right);
+                    }
+                }
+                // A floor, and a crate on one.
+                let (level, corner) = (|_: Vec3| height, Vec3::new(9.0, height, 9.0));
+                let floor = meshes(&faces(-corner.with_y(0.7 - height), corner, true));
+                check(&floor, &level, &|p| p.y > height);
+                // Straight up: that's where the middle of its grid is.
+                let way = way_of(&Fireball::grenade(), &floor, at.with_y(height - deep));
+                let middle = way.min + ((way.dims / 2).as_vec3() + 0.5) * way.voxel_size;
+                assert!(middle.xz().distance(at.xz()) < 1e-3, "{at}, {deep} deep: {middle}");
+                let (lo, hi) = (Vec3::new(-0.4, height - 0.9, -0.3), Vec3::new(0.6, height, 0.7));
+                let crated = [
+                    faces(-corner.with_y(2.0), corner.with_y(lo.y), true),
+                    faces(lo, hi, true),
+                ];
+                let beside = |p: Vec3| p.y > lo.y && !(p.cmpgt(lo).all() && p.cmplt(hi).all());
+                check(&meshes(&crated.concat()), &level, &beside);
+            }
+        }
+    }
+
+    /// Under the ceiling of a house it stays in the room, however thin the
+    /// roof; in a cellar too, though under a terrain all of it counts as
+    /// inside, if its roof with the soil on it is thicker than a voxel.
+    #[test]
+    fn under_a_low_ceiling_it_stays_there() {
+        for i in 0..12 {
+            // How far the ceiling is into its voxel, and the blast below that.
+            let (into, deep) = ([0.02, 0.1, 0.2, 0.28][i % 4], [0.01, 0.15, 0.29][i / 4]);
+            let (lo, hi) = (Vec3::new(-2.4, 0.1, -2.3), Vec3::new(2.5, 2.4 + into, 2.6));
+            let origin = Vec3::new(0.05 + 0.1 * (i % 3) as f32, 2.4 - deep, 0.1);
+            let near = origin - Vec3::Y * 0.8;
+            let right = |p: Vec3| p.cmpgt(lo).all() && p.cmplt(hi).all();
+            let check = |level: &SharedLevel, origin: Vec3| {
+                stays_on_its_side(&Fireball::grenade(), level, origin, near, right);
+            };
+            let room = |roof: f32| {
+                let (min, max) = (lo - 0.4, (hi + 0.4).with_y(hi.y + roof));
+                [faces(min, max, true), faces(lo, hi, false)].concat()
+            };
+            for roof in [0.1, 0.25, 0.4, 0.7] {
+                check(&meshes(&room(roof)), origin);
+                let (min, max) = ((lo - 0.4).with_y(hi.y), (hi + 0.4).with_y(hi.y + roof));
+                let mut house = vec![(min.to_array(), max.to_array())];
+                for (from, to) in [
+                    (lo - 0.4, (hi + 0.4).with_y(lo.y)),
+                    (lo - 0.4, (hi + 0.4).with_x(lo.x)),
+                    ((lo - 0.4).with_x(hi.x), hi + 0.4),
+                    (lo - 0.4, (hi + 0.4).with_z(lo.z)),
+                    ((lo - 0.4).with_z(hi.z), hi + 0.4),
+                ] {
+                    house.push((from.to_array(), to.with_y(to.y.min(hi.y)).to_array()));
+                }
+                check(&boxes(&house), origin);
+            }
+            for (roof, soil) in [(0.1, 0.25), (0.3, 0.05), (0.3, 1.0), (0.7, 0.0)] {
+                let cellar = [room(roof), sheet(|_| hi.y + roof + soil)].concat();
+                check(&meshes(&cellar), origin);
+                // Low in the ceiling's own voxel too, from where the way out
+                // through that roof has no more wall on it than the room.
+                if roof == 0.3 {
+                    check(&meshes(&cellar), origin.with_y(2.41));
+                }
+            }
+        }
+    }
+
+    /// On a cellar's floor it's the same as if no ground lay over the room.
+    #[test]
+    fn on_a_cellars_floor_it_is_as_in_any_room() {
+        let (lo, hi) = (Vec3::new(-2.4, 0.05, -2.3), Vec3::new(2.5, 2.5, 2.6));
+        let room = [faces(lo - 0.4, hi + 0.4, true), faces(lo, hi, false)].concat();
+        let cellar = [room.clone(), sheet(|_| 4.0)].concat();
+        for off in [0.02, 0.1, 0.2, 0.3, 0.5] {
+            let origin = Vec3::new(0.1, lo.y + off, 0.1);
+            let [one, other] = [&room, &cellar].map(|level| way_of(&Fireball::grenade(), &meshes(level), origin));
+            assert_eq!(one.min, other.min, "{off} above the floor");
+            assert!(one.texels == other.texels, "{off} above the floor");
+        }
+    }
+
+    /// Beside a mesh, on it or under it, it goes off in the open and not in the
+    /// hollow inside: also from the far end of the voxel the mesh reaches into,
+    /// from where the hollow is no further than the open air.
+    #[test]
+    fn beside_a_mesh_it_goes_off_in_the_open() {
+        for into in [0.02, 0.1, 0.2] {
+            // A block 3 m wide, all of its faces so far into their voxels.
+            let (lo, hi) = (Vec3::splat(-1.5 - into), Vec3::splat(1.5 + into));
+            let block = meshes(&faces(lo, hi, true));
+            for off in [0.0, 0.05, 0.15, 0.29 - into] {
+                for face in FACES {
+                    let face = face.as_vec3();
+                    let across = Vec3::new(0.13, 0.22, 0.07) * (1.0 - face.abs());
+                    let origin = face * (hi + off) + across;
+                    let outside = |p: Vec3| !(p.cmpgt(lo).all() && p.cmplt(hi).all());
+                    stays_on_its_side(&Fireball::grenade(), &block, origin, origin + 0.8 * face, outside);
                 }
             }
         }

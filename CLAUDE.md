@@ -337,6 +337,15 @@ cargo run --example presets                 # every preset and look; also basic,
   servers too: only finding their ways and drawing them needs a renderer.
   Everything about them goes by the drawn tick (`spread::age`), so an entity
   goes once its fire and its wave are both over as drawn, not as simulated.
+- Where a blast starts (`open_spot` in `src/spread.rs`) is a compromise. Under
+  a terrain a cellar's air counts as inside, just as the soil does, so a thin
+  roof looks like the ground from below. It comes up from inside only if the
+  voxel above it is solid with open air above that, and never if the nearest
+  open spot is straight below: under a ceiling that's the room. Letting it
+  come up from there too, counting the spot itself in `wall_to`, or putting
+  open air before what's nearest sent more blasts out through the roofs of
+  cellars. Asking only for a spot not below it left more of them under the
+  ground in the corner between a slope and a wall.
 - A fire is drawn after the smokes, so its march works out how much of it the
   ones in front hide, from their baked density cut as `detail_density` cuts it
   (`as_drawn` in `fire_march.wesl`: keep the two in step). By the uncut cloud,
