@@ -5,7 +5,7 @@
 
 mod common;
 
-use smokescreen::glam::Vec3;
+use smokescreen::glam::{IVec3, UVec3, Vec3};
 use smokescreen::*;
 
 fn config() -> Config {
@@ -311,7 +311,7 @@ fn smoke_stays_in_rooms_of_thin_panes() {
         let mut filled = 0;
         for i in (0..grid.distance.len()).filter(|&i| grid.distance[i] != grid::EMPTY_VOXEL) {
             let (i, d) = (i as u32, grid.dims);
-            let cell = smokescreen::glam::UVec3::new(i % d.x, (i / d.x) % d.y, i / (d.x * d.y));
+            let cell = UVec3::new(i % d.x, (i / d.x) % d.y, i / (d.x * d.y));
             let c = grid.min + (cell.as_vec3() + 0.5) * grid.voxel_size;
             assert!(
                 c.cmpgt(Vec3::from(lo) - 0.06).all() && c.cmplt(Vec3::from(hi) + 0.06).all(),
@@ -452,7 +452,7 @@ fn padded_voxels_are_lit_like_their_neighbours() {
     let mut near = 0;
     for (i, sun) in lit.iter().map(|l| l[0]).enumerate() {
         let d = grid.dims;
-        let c = smokescreen::glam::UVec3::new(i as u32 % d.x, (i as u32 / d.x) % d.y, i as u32 / (d.x * d.y));
+        let c = UVec3::new(i as u32 % d.x, (i as u32 / d.x) % d.y, i as u32 / (d.x * d.y));
         let centre = grid.min + (c.as_vec3() + 0.5) * grid.voxel_size;
         let filled = grid.distance[i] != grid::EMPTY_VOXEL;
         if filled && centre.y > 0.0 && centre.x > 2.07 - 0.7 {
@@ -461,6 +461,141 @@ fn padded_voxels_are_lit_like_their_neighbours() {
         }
     }
     assert!(near > 100, "only {near} voxels by the wall");
+}
+
+/// The light a sample at `p` reads, 0 to 1, from the voxels around it that
+/// aren't solid, as the volumetric march reads it, and from all of them, as
+/// the faceted look does. `None` where there's little smoke to see it on.
+fn light_at(grid: &grid::Grid, light: impl Fn(usize) -> u8, p: Vec3) -> Option<[f32; 2]> {
+    let at = (p - grid.min) / grid.voxel_size - 0.5;
+    let f = at - at.floor();
+    let [mut open, mut all, mut smoke, mut lit, mut lit_all] = [0.0; 5];
+    for k in 0..8 {
+        let corner = UVec3::new(k & 1, k >> 1 & 1, k >> 2);
+        let c = at.floor().as_uvec3() + corner;
+        let i = (c.x + grid.dims.x * (c.y + grid.dims.y * c.z)) as usize;
+        let share = Vec3::select(corner.cmpeq(UVec3::ONE), f, 1.0 - f).element_product();
+        let light = share * light(i) as f32 / 255.0;
+        (all, lit_all) = (all + share, lit_all + light);
+        if grid.occupancy[i] != grid::occupancy::SOLID {
+            (open, lit) = (open + share, lit + light);
+        }
+        if grid.distance[i] != grid::EMPTY_VOXEL {
+            smoke += share;
+        }
+    }
+    (smoke > 0.02 && smoke > 0.5 * open).then(|| [lit / open, lit_all / all])
+}
+
+/// With smoke on both sides of a wall, the sun on one side doesn't light the
+/// other, and the shade there doesn't darken the first, wherever the wall and
+/// the smoke lie on the grid.
+#[test]
+fn no_light_comes_through_a_wall() {
+    let rays = light::LightRays {
+        sun: Some(Vec3::new(-0.75, 0.6, 0.1)),
+        sun_length: 30.0,
+        sky_length: 0.0,
+    };
+    for k in 0..48 {
+        let thick = [0.3, 0.45, 0.6, 1.2][k % 4];
+        let (x, aside) = (0.01 + 0.05 * (k / 4 % 6) as f32, 0.3 * (k / 24) as f32);
+        let mut level = cuboid(Vec3::new(x, -0.3, -3.0), Vec3::new(x + thick, 3.0, 3.0), true);
+        level.extend(cuboid(Vec3::new(-15.0, -0.6, -15.0), Vec3::new(15.0, 0.0, 15.0), true));
+        let level = VoxelObstacles::from_triangles(&level, 0.3, 1.2, UpAxis::Y);
+        // Popped beside the wall's end, it goes round it to both sides.
+        let pop = Vec3::new(x + 0.5 * thick + aside, 0.05, 3.7);
+        let shape = fill_cloud(&config(), &CloudSpec::new(pop, 0, 7, Style::Volumetric), &level);
+        let lit = light::visibility(&shape.grid, &level, &Units::METRES_Y_UP, &rays);
+        for (face, sun) in [(x + thick + 0.01, 0.0), (x - 0.01, 1.0)] {
+            let mut seen = 0;
+            for j in 0..160 {
+                let p = Vec3::new(face, 0.25 + 0.15 * (j % 8) as f32, 2.0 - 0.1 * (j / 8) as f32);
+                let Some([open, all]) = light_at(&shape.grid, |i| lit[i][0], p) else {
+                    continue;
+                };
+                seen += 1;
+                let at = format!("at {p}, by a wall {thick} thick at {x}, smoke from {pop}");
+                assert!((open - sun).abs() < 0.01, "{open} of the sun {at}, not {sun}");
+                // One solid voxel can't have the light of both sides; two can.
+                if thick >= 0.6 {
+                    assert!(
+                        (all - sun).abs() < 0.01,
+                        "{all} of the sun {at}, solid voxels too, not {sun}"
+                    );
+                }
+            }
+            assert!(seen > 20, "only {seen} places with smoke by the wall at {face}");
+        }
+    }
+}
+
+/// Smoke in a roofed passage a voxel wide is as dark as the passage is,
+/// wherever it lies on the grid: also where none of every second voxel, which
+/// cast the rays, are in it. And so is all that faceted puffs are lit from
+/// there, up to two voxels past the ones they fill.
+#[test]
+fn smoke_in_a_narrow_passage_is_as_dark_as_it() {
+    let rays = light::LightRays {
+        sun: Some(Vec3::new(-0.75, 0.6, 0.1)),
+        sun_length: 30.0,
+        sky_length: 20.0,
+    };
+    for k in 0..12 {
+        let (x, aside) = (0.05 * (k % 6) as f32, 0.3 * (k / 6) as f32);
+        let walls = [
+            (Vec3::new(x - 2.0, 0.0, -3.0), Vec3::new(x, 3.0, 3.0)),
+            (Vec3::new(x + 0.6, 0.0, -3.0), Vec3::new(x + 2.6, 3.0, 3.0)),
+            (Vec3::new(x - 2.0, 1.8, -3.0), Vec3::new(x + 2.6, 3.0, 3.0)),
+            (Vec3::new(-15.0, -0.6, -15.0), Vec3::new(15.0, 0.0, 15.0)),
+        ];
+        let level: Vec<_> = walls.iter().flat_map(|&(lo, hi)| cuboid(lo, hi, true)).collect();
+        let level = VoxelObstacles::from_triangles(&level, 0.3, 1.2, UpAxis::Y);
+        // Popped before one end, it runs in.
+        let pop = Vec3::new(x + 0.3 + aside, 0.05, 3.5);
+        let shape = fill_cloud(&config(), &CloudSpec::new(pop, 0, 7, Style::Volumetric), &level);
+        let lit = light::visibility(&shape.grid, &level, &Units::METRES_Y_UP, &rays);
+        let mut seen = 0;
+        for j in 0..80 {
+            let p = Vec3::new(x + 0.3, 0.25 + 0.15 * (j % 8) as f32, 1.5 - 0.1 * (j / 8) as f32);
+            for (channel, name) in ["sun", "sky"].iter().enumerate() {
+                if let Some([light, _]) = light_at(&shape.grid, |i| lit[i][channel], p) {
+                    seen += 1;
+                    assert!(light < 0.01, "{light} of the {name} at {p}, smoke from {pop}");
+                }
+            }
+        }
+        assert!(
+            seen > 100,
+            "only {seen} places with smoke in the passage at {x}, from {pop}"
+        );
+
+        let shape = fill_cloud(&config(), &CloudSpec::new(pop, 0, 7, Style::Faceted), &level);
+        let lit = light::visibility(&shape.grid, &level, &Units::METRES_Y_UP, &rays);
+        let (grid, d) = (&shape.grid, shape.grid.dims.as_ivec3());
+        let mut seen = 0;
+        for i in (0..grid.len()).filter(|&i| grid.region[i] < 128) {
+            let c = IVec3::new(i as i32 % d.x, i as i32 / d.x % d.y, i as i32 / (d.x * d.y));
+            let p = grid.min + (c.as_vec3() + 0.5) * grid.voxel_size;
+            if !(x..x + 0.6).contains(&p.x) || p.y > 1.8 || !(0.6..1.5).contains(&p.z) {
+                continue;
+            }
+            seen += 1;
+            for k in 0..25 {
+                let n = c + IVec3::new(k % 5 - 2, k / 5 - 2, 0);
+                let light = lit[(n.x + d.x * (n.y + d.y * n.z)) as usize];
+                assert_eq!(
+                    light,
+                    [0, 0],
+                    "sun and sky at voxel {n}, two from {c}, smoke from {pop}"
+                );
+            }
+        }
+        assert!(
+            seen > 5,
+            "only {seen} voxels for puffs in the passage at {x}, from {pop}"
+        );
+    }
 }
 
 /// A box as triangles facing outwards (counter-clockwise seen from

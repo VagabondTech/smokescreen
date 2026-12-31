@@ -157,7 +157,12 @@ cargo run --example presets                 # every preset and look; also basic,
    filtered open mask, `smoke_open_atlas`), so smoke stays dense right up
    to walls, and the rule counts the density the picture draws (check
    with the demo's volumetric `agreement` run, `SMOKE_DEMO_NOISE=0`, and
-   `tools/agreement.py`). The fill pads solid voxels a
+   `tools/agreement.py`). The march reads light the same way (the bake
+   stores none for solid voxels, and all of it is divided by the open mask),
+   so none comes through a wall. Faceted puffs are lit without the mask, up
+   to two voxels past their region: `light::visibility` gives the solid and
+   the unknown voxels there the light of the open ones before them, which
+   nothing else reads. The fill pads solid voxels a
    wall only clips (`occupancy::PADDED`, open to samples; the `Pad*` stages
    in `fill.rs`), never where smoke could show past a wall
    (`unsafe_to_pad`). The core and the shaders must keep doing the same
