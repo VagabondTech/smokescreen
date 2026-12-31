@@ -8,9 +8,9 @@
 use glam::{IVec3, Vec3};
 
 use crate::{
-    grid::{EMPTY_VOXEL, Grid, occupancy},
+    grid::{EMPTY_VOXEL, Grid, decode_region, occupancy},
     level::Level,
-    math::sin_cos,
+    math::{BYTE_TO_UNIT, sin_cos},
     units::Units,
 };
 
@@ -27,8 +27,9 @@ pub struct LightRays {
 /// Per voxel `[sun, sky]` visibility, 0..255 each: smoke under a roof or deep
 /// in an alley sees less sky; smoke in the shadow of a wall no sun.
 ///
-/// Rays are cast from every second voxel along each axis (an 8× saving) and a
-/// 3×3×3 average fills the voxels in between, which also softens shadow
+/// Rays are cast from every second voxel along each axis (an 8× saving), and
+/// from those that have none of these beside them, in a gap a voxel wide, say.
+/// A 3×3×3 average fills the voxels in between, which also softens shadow
 /// edges inside the cloud.
 pub fn visibility<L: Level + ?Sized>(grid: &Grid, level: &L, units: &Units, rays: &LightRays) -> Vec<[u8; 2]> {
     let count = grid.len();
@@ -43,27 +44,35 @@ pub fn visibility<L: Level + ?Sized>(grid: &Grid, level: &L, units: &Units, rays
         IVec3::new(i % dims.x, (i % plane) / dims.x, i / plane)
     };
     let center = |c: IVec3| grid.min + (c.as_vec3() + 0.5) * grid.voxel_size;
-    let filled: Vec<bool> = grid.distance.iter().map(|&d| d != EMPTY_VOXEL).collect();
-    let (mut cmin, mut cmax) = (IVec3::MAX, IVec3::MIN);
-    for (i, f) in filled.iter().enumerate() {
-        if *f {
-            let c = decode(i);
-            cmin = cmin.min(c);
-            cmax = cmax.max(c);
-        }
-    }
-    let lo = (cmin - 1).max(IVec3::ZERO);
-    let hi = (cmax + 1).min(dims - 1);
+    let filled = |i: usize| grid.distance[i] != EMPTY_VOXEL;
     // Not from padded voxels: a wall reaches into them, so in a voxelised
     // level every ray from one would start inside it. They take their
     // neighbours' light like any other voxel without rays.
+    let open = |i: usize| filled(i) && grid.occupancy.get(i) != Some(&occupancy::PADDED);
+    let second = |i: usize| {
+        let c = decode(i);
+        (c.x | c.y | c.z) & 1 == 0 && open(i)
+    };
     let sampled: Vec<bool> = (0..count)
-        .map(|i| {
-            let c = decode(i);
-            let padded = grid.occupancy.get(i) == Some(&occupancy::PADDED);
-            filled[i] && !padded && (c.x | c.y | c.z) & 1 == 0
-        })
+        .map(|i| open(i) && (second(i) || !neighbours(i, dims).any(second)))
         .collect();
+    let around = |voxels: Vec<usize>| -> Vec<usize> {
+        let mut near = vec![false; count];
+        for i in voxels {
+            neighbours(i, dims).for_each(|n| near[n] = true);
+        }
+        (0..count).filter(|&i| near[i]).collect()
+    };
+    // The voxels whose light is read. For a sample in the smoke: those that
+    // hold some, and those beside them. Faceted puffs fill the region instead,
+    // and are lit from up to a voxel outside it.
+    let in_region = |i: usize| decode_region(BYTE_TO_UNIT[grid.region[i] as usize]) < 0.0;
+    let region: Vec<usize> = (0..count).filter(|&i| in_region(i)).collect();
+    let read = if region.is_empty() {
+        around((0..count).filter(|&i| filled(i)).collect())
+    } else {
+        around(around(region))
+    };
     let v = grid.voxel_size;
     let hit = |p: Vec3, d: Vec3, len: f32| {
         level.ray_hit(
@@ -77,31 +86,26 @@ pub fn visibility<L: Level + ?Sized>(grid: &Grid, level: &L, units: &Units, rays
         && sun != Vec3::ZERO
     {
         let len = units.length_to_internal(rays.sun_length);
-        let raw: Vec<u8> = (0..count)
-            .map(|i| {
-                if sampled[i] && hit(center(decode(i)) + sun * v * 0.75, sun, len) {
-                    0
-                } else {
-                    255
-                }
-            })
-            .collect();
-        smooth(&mut out, 0, &raw, &sampled, dims, lo, hi);
+        let light = |i: usize| {
+            if hit(center(decode(i)) + sun * v * 0.75, sun, len) {
+                0
+            } else {
+                255
+            }
+        };
+        let light = (0..count).map(|i| sampled[i].then(|| light(i))).collect();
+        smooth(&mut out, 0, light, read.clone(), grid);
     }
     if rays.sky_length > 0.0 {
         let dirs = sky_directions();
         let len = units.length_to_internal(rays.sky_length);
-        let raw: Vec<u8> = (0..count)
-            .map(|i| {
-                if !sampled[i] {
-                    return 255;
-                }
-                let c = center(decode(i));
-                let open = dirs.iter().filter(|d| !hit(c + **d * v * 0.75, **d, len)).count();
-                (open * 255 / dirs.len()) as u8
-            })
-            .collect();
-        smooth(&mut out, 1, &raw, &sampled, dims, lo, hi);
+        let light = |i: usize| {
+            let c = center(decode(i));
+            let open = dirs.iter().filter(|d| !hit(c + **d * v * 0.75, **d, len)).count();
+            (open * 255 / dirs.len()) as u8
+        };
+        let light = (0..count).map(|i| sampled[i].then(|| light(i))).collect();
+        smooth(&mut out, 1, light, read, grid);
     }
     out
 }
@@ -117,62 +121,61 @@ fn sky_directions() -> [Vec3; 6] {
     dirs
 }
 
-/// Write a 3×3×3 average of `raw` (over voxels marked in `valid`) into one
-/// channel. Voxels just outside the cloud get their filled neighbours'
-/// average, so trilinear filtering at the boundary doesn't darken the edge;
-/// voxels with no sample that near (a wall layer whose only sampled plane
-/// lies inside the wall) get their neighbours' averages in a second pass,
-/// so smoke pressed against a shaded wall isn't lit up along it.
-fn smooth(out: &mut [[u8; 2]], channel: usize, raw: &[u8], valid: &[bool], dims: IVec3, lo: IVec3, hi: IVec3) {
-    let index = |c: IVec3| (c.x + dims.x * (c.y + dims.y * c.z)) as usize;
-    let neighbours = |c: IVec3| {
-        (-1..=1)
-            .flat_map(move |dz| (-1..=1).flat_map(move |dy| (-1..=1).map(move |dx| c + IVec3::new(dx, dy, dz))))
-            .filter(move |nc| nc.cmpge(IVec3::ZERO).all() && nc.cmplt(dims).all())
+/// The voxels of the 3×3×3 block around one, itself among them.
+fn neighbours(i: usize, dims: IVec3) -> impl Iterator<Item = usize> {
+    let i = i as i32;
+    let plane = dims.x * dims.y;
+    let c = IVec3::new(i % dims.x, (i % plane) / dims.x, i / plane);
+    let near = |c: i32, dim: i32| (c - 1).max(0)..=(c + 1).min(dim - 1);
+    near(c.z, dims.z).flat_map(move |z| {
+        near(c.y, dims.y).flat_map(move |y| near(c.x, dims.x).map(move |x| (x + dims.x * (y + dims.y * z)) as usize))
+    })
+}
+
+/// Write a 3×3×3 average of `light`, which the voxels that cast rays have,
+/// into one channel of the voxels in `to`. Those just outside the cloud are
+/// among them, so trilinear filtering at the boundary doesn't darken the edge.
+///
+/// Voxels with no ray that near (along a wall, and in it) then take the
+/// average of what their neighbours got, a round at a time until all have
+/// some. Not from solid ones: those have the light of whatever is on their
+/// other side too, which mustn't come through the wall. And from padded ones,
+/// which a wall clips, only where there are no others: a solid voxel then has
+/// the light of the side whose samples read it the most. What is left then
+/// lies deeper in a wall, and does take the light of the solid ones before it.
+fn smooth(out: &mut [[u8; 2]], channel: usize, mut light: Vec<Option<u8>>, mut to: Vec<usize>, grid: &Grid) {
+    let dims = grid.dims.as_ivec3();
+    let average = |light: &[Option<u8>], i: usize, kinds: usize| {
+        // The sum and number of the open voxels, of the padded ones, and of the
+        // solid ones, with those in a wall that the fill never asked about.
+        let mut near = [(0u32, 0u32); 3];
+        for n in neighbours(i, dims) {
+            if let Some(light) = light[n] {
+                let kind = match grid.occupancy.get(n) {
+                    None | Some(&occupancy::OPEN) => 0,
+                    Some(&occupancy::PADDED) => 1,
+                    _ => 2,
+                };
+                near[kind].0 += light as u32;
+                near[kind].1 += 1;
+            }
+        }
+        near[..kinds].iter().find_map(|(sum, number)| sum.checked_div(*number))
     };
-    let mut done = vec![false; out.len()];
-    for z in lo.z..=hi.z {
-        for y in lo.y..=hi.y {
-            for x in lo.x..=hi.x {
-                let c = IVec3::new(x, y, z);
-                let (mut sum, mut n) = (0u32, 0u32);
-                for nc in neighbours(c) {
-                    let ni = index(nc);
-                    if valid[ni] {
-                        sum += raw[ni] as u32;
-                        n += 1;
-                    }
-                }
-                if let Some(average) = sum.checked_div(n) {
-                    out[index(c)][channel] = average as u8;
-                    done[index(c)] = true;
-                }
+    for kinds in [2, 3] {
+        loop {
+            let found: Vec<_> = to
+                .iter()
+                .filter_map(|&i| Some((i, average(&light, i, kinds)?)))
+                .collect();
+            if found.is_empty() {
+                break;
             }
-        }
-    }
-    let mut filled = Vec::new();
-    for z in lo.z..=hi.z {
-        for y in lo.y..=hi.y {
-            for x in lo.x..=hi.x {
-                let c = IVec3::new(x, y, z);
-                if done[index(c)] {
-                    continue;
-                }
-                let (mut sum, mut n) = (0u32, 0u32);
-                for nc in neighbours(c) {
-                    let ni = index(nc);
-                    if done[ni] {
-                        sum += out[ni][channel] as u32;
-                        n += 1;
-                    }
-                }
-                if let Some(average) = sum.checked_div(n) {
-                    filled.push((index(c), average as u8));
-                }
+            for (i, average) in found {
+                light[i] = Some(average as u8);
+                out[i][channel] = average as u8;
             }
+            to.retain(|&i| light[i].is_none());
         }
-    }
-    for (i, v) in filled {
-        out[i][channel] = v;
     }
 }

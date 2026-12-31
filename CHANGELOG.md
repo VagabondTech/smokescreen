@@ -5,6 +5,20 @@ versions) are marked **results**.
 
 ## Unreleased
 
+- Light no longer comes through walls, and smoke in a narrow passage is as
+  dark as the passage. Smoke in the shade of a wall had a bright strip along
+  it, and smoke on its sunlit side a dark one: along a wall 30 cm thick,
+  0.29 of the sun was drawn on average where none shone. In a roofed passage
+  40 to 60 cm wide, the smoke was drawn in full sun or in none depending on
+  where it had popped. Now volumetric smoke has only the light of its own
+  side, by any wall at least a voxel (30 cm) thick. By thinner walls some
+  still comes through, but less: 0.26 of the sun instead of 0.42 by one of
+  10 cm. Faceted smoke is lit right in such passages and by walls of 60 cm,
+  and better than before by walls of 20 to 40 cm: 0.13 of the sun instead of
+  0.34 by one of 30 cm. Only the light changes, not what the smoke hides.
+- The light a new cloud gets from the level is worked out in about 1 ms on an
+  Apple M4 instead of 6 (3 ms for a faceted cloud). In a browser that is on
+  the game's main thread, elsewhere on a worker thread.
 - **results** Smoke no longer goes straight through thin walls and floors
   made of `BoxObstacles`. One less than about 6 cm thick (a fifth of a
   voxel) that lay right between two voxels blocked neither of them: a 5 cm

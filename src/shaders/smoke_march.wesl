@@ -191,9 +191,10 @@ fn sample_lit(slot: SmokeSlot, p: vec3<f32>) -> vec4<f32> {
 }
 
 // Filtered open mask: the share of the voxels a sample reads that aren't
-// solid. Solid voxels hold no smoke, so dividing filtered density by this
-// averages the open voxels only, as the core does: smoke pressed against a
-// wall or floor stays as dense as the voxels in front of it.
+// solid. Solid voxels hold no smoke and no light, so dividing filtered
+// density and light by this averages the open voxels only, as the core does
+// for density: smoke pressed against a wall or floor stays as dense as the
+// voxels in front of it, and has their light.
 fn sample_open(slot: SmokeSlot, p: vec3<f32>) -> f32 {
     return textureSampleLevel(open_atlas, linear_clamp, atlas_uvw(slot, p), 0.0).r;
 }
@@ -275,16 +276,17 @@ fn sample_smoke(
     multi_weight: f32,
 ) -> StepSample {
     var out: StepSample;
-    let lit = sample_lit(slot, p);
-    out.coarse = lit.r;
-    if (lit.r <= 0.002) {
+    let baked = sample_lit(slot, p);
+    out.coarse = baked.r;
+    if (baked.r <= 0.002) {
         return out;
     }
-    // Solid voxels hold no smoke: average the open ones only. Smoke against
-    // a wall is then as dense as the smoke in front of it, so the noise
-    // doesn't fray a see-through layer along the wall either.
-    let open = sample_open(slot, p);
-    let base = min(lit.r / max(open, 0.004), 1.0);
+    // Solid voxels hold no smoke and no light: average the open ones only.
+    // Smoke against a wall is then as dense as the smoke in front of it, so
+    // the noise doesn't fray a see-through layer along the wall either, and
+    // none of the light on the wall's other side comes through.
+    let lit = baked / max(sample_open(slot, p), 0.004);
+    let base = min(lit.r, 1.0);
     @if(NOISE_FILLED) {
         let seen = globals.sun_color.rgb * (lit.g * phase_sun + lit.b * multi_weight)
             + globals.ambient.rgb * lit.a;

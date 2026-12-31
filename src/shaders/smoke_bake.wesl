@@ -121,9 +121,12 @@ fn bake_lighting(@builtin(global_invocation_id) gid: vec3<u32>) {
     // seen. Its density is 0, and the march reads that from here: store it
     // and skip the marches. (Faceted smokes read lighting at their puffs'
     // surfaces, which can reach past the box, and are baked in full.)
+    // The same for a solid voxel, which has the light of whatever is on its
+    // other side: the march leaves it out, as it does for density.
     if (slot.holes.z != STYLE_FACETED) {
         let centre = slot.grid_min.xyz + (vec3<f32>(b.local) + 0.5) * voxel_size;
-        if (any(centre + voxel_size < slot.drawn_min.xyz) || any(centre - voxel_size > slot.drawn_max.xyz)) {
+        let solid = textureLoad(open_in, b.texel, 0).r < 0.5;
+        if (solid || any(centre + voxel_size < slot.drawn_min.xyz) || any(centre - voxel_size > slot.drawn_max.xyz)) {
             textureStore(lit_out, b.texel, vec4<f32>(0.0));
             return;
         }
