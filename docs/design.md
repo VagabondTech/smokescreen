@@ -54,7 +54,7 @@ It stops after `volume / voxel³` voxels, about 3,300 for the default 90 m³. A 
 Shape controls:
 - Moving up costs 1.4× and moving down 0.9×, so the cloud is a wide dome that pours off ledges.
 - Low-frequency noise on the step costs makes the outline lumpy.
-- A line source starts every voxel along the line at distance 0 (a wall); a box source starts each voxel in the box as far out as it lies across it, so a fog bank fills from the middle and feathers at the edges.
+- A line source starts the voxels along the line at distance 0 (a wall); a box source starts each voxel in the box as far out as it lies across it, so a fog bank fills from the middle and feathers at the edges.
 
 Each voxel stores **when** the smoke reaches it (normalised distance), not whether it's filled. The GPU animates the growth front from that value, so nothing is re-uploaded while the smoke blooms.
 
@@ -78,6 +78,8 @@ A grenade's smoke starts from the voxel it lies in, or from the one above if a f
 Voxels lower than the grenade's come after all others, as under a thin floor lies the room below. What's outside goes by the same marks as above, and the level is asked only about open voxels beside solid ones, all that a `VoxelObstacles` knows. (Up to 0.2.2 the smoke started from the first open one of the 26 voxels around, in a fixed order. More than half of the smokes popped 5–10 cm from a wall or crate made of a mesh came out past it or inside it.)
 
 Some still start in the wrong place. By a wall 10 cm thick, up to 2 % of those popped 5–10 cm off it start past it, and by one of 5 cm 10–17 %. Under a ceiling, or a wall that leans over the grenade, the voxel above can already be past it. And under a terrain a passage less than four voxels wide looks just like the hollow of a wall. So where one 80 cm wide ends at a bunker's front wall, most smokes popped within 20 cm of that wall start outside. Up to 0.2.2 about 30 % did: that is the price of finding the way out of gaps, which are far more common.
+
+A smoke wall starts like a row of grenades: at every point along its line, from the voxel the point lies in or from the one above. A point where both are solid is in a wall and starts nothing, so a line that ends in a thin wall starts no smoke past it. Only if that's true of all its points, as along the foot of a wall, does each look for the best voxel around, in the order above. (Up to 0.2.2 a line took only the voxels it lay in, and a floor mostly reaches into those: of the smoke walls 3 cm above floors at random heights, 81–90 % gave no smoke at all.) A line that leaves the foot of a wall at a few degrees starts only where it has got clear of the wall: at 2°, 6–12 % of those 4–8 m long cover less than nine tenths of their length.
 
 `VoxelObstacles::from_level` asks its source both questions, at the very points a fill asks them (both compute a voxel's centre from its lattice index), so voxelised levels give exactly the source's clouds. Padding costs about 7% more fill work in a level full of walls off the lattice (instruction counts) and nothing for faceted and crystal clouds, whose puffs are clipped by the fill's region instead.
 

@@ -5,7 +5,7 @@
 
 mod common;
 
-use smokescreen::glam::{IVec3, UVec3, Vec3};
+use smokescreen::glam::{IVec3, UVec3, Vec3, Vec3Swizzles};
 use smokescreen::*;
 
 fn config() -> Config {
@@ -866,21 +866,31 @@ fn volume(units: Units, cubic_metres: f32) -> f32 {
     cubic_metres / (m * m * m)
 }
 
-/// 10 m³ of smoke popped at `pop`: how many voxels it fills, and the middles
-/// of those that aren't where they should be. All in metres, Y up.
-fn astray<L: Level>(units: Units, level: &L, pop: Vec3, style: Style, ok: impl Fn(Vec3) -> bool) -> (u32, Vec<Vec3>) {
-    let spec = CloudSpec::new(units.from_internal(pop), 0, 7, style).with_volume(volume(units, 10.0));
+/// The middles of the open voxels that 10 m³ of smoke fills, from `pop`, or
+/// along a line from there to `end`. All in metres, Y up.
+fn smoke<L: Level>(units: Units, level: &L, pop: Vec3, end: Option<Vec3>, style: Style) -> Vec<Vec3> {
+    let source = end.map_or(CloudSource::Point, |end| CloudSource::Line {
+        end: units.from_internal(end),
+    });
+    let spec = CloudSpec::new(units.from_internal(pop), 0, 7, style)
+        .with_volume(volume(units, 10.0))
+        .with_source(source);
     let grid = fill_cloud(&Config::new(units, 128.0), &spec, level).grid;
-    let astray = (0..grid.distance.len())
+    (0..grid.distance.len())
         .filter(|&i| grid.distance[i] != grid::EMPTY_VOXEL && grid.occupancy[i] == grid::occupancy::OPEN)
         .map(|i| {
             let (i, d) = (i as u32, grid.dims);
             let cell = UVec3::new(i % d.x, (i / d.x) % d.y, i / (d.x * d.y));
             grid.min + (cell.as_vec3() + 0.5) * grid.voxel_size
         })
-        .filter(|&c| !ok(c))
-        .collect();
-    (grid.filled, astray)
+        .collect()
+}
+
+/// 10 m³ of smoke popped at `pop`: how many voxels it fills, and the middles
+/// of those that aren't where they should be. All in metres, Y up.
+fn astray<L: Level>(units: Units, level: &L, pop: Vec3, style: Style, ok: impl Fn(Vec3) -> bool) -> (u32, Vec<Vec3>) {
+    let smoke = smoke(units, level, pop, None, style);
+    (smoke.len() as u32, smoke.into_iter().filter(|&c| !ok(c)).collect())
 }
 
 const STYLES: [Style; 3] = [Style::Volumetric, Style::Faceted, Style::Crystal];
@@ -1114,6 +1124,112 @@ fn smoke_popped_in_a_narrow_gap_comes_out() {
             made.0,
             made.1.len()
         );
+    }
+}
+
+/// A smoke wall from `a` to `b`: all of its smoke is where it should be, and
+/// there is some over every point of the line that should have any.
+fn check_smoke_wall<L: Level>(units: Units, level: &L, [a, b]: [Vec3; 2], style: Style, ok: impl Fn(Vec3) -> bool) {
+    let smoke = smoke(units, level, a, Some(b), style);
+    let astray = smoke.iter().filter(|&&c| !ok(c)).count();
+    assert!(
+        smoke.len() >= 370 && astray == 0,
+        "{units:?}, a line from {a} to {b}: {} voxels of smoke, {astray} of them astray",
+        smoke.len()
+    );
+    let points = (a.distance(b) / 0.3).ceil() as i32;
+    for p in (0..=points).map(|i| a.lerp(b, i as f32 / points as f32)) {
+        let over = |c: &Vec3| (c.xz() - p.xz()).length() < 0.45 && (-0.1..1.0).contains(&(c.y - p.y));
+        assert!(
+            !ok(p) || smoke.iter().any(over),
+            "{units:?}, a line from {a} to {b}: no smoke at {p}"
+        );
+    }
+}
+
+/// A smoke wall can lie right on the ground, whatever its height on the
+/// lattice, and on a slope. The floor reaches into the voxels it lies in, so
+/// none of them may be open.
+#[test]
+fn smoke_walls_stand_on_any_ground() {
+    let mut rng = common::Rng(0x0dd5_1de5_0f00_0007);
+    for i in 0..240 {
+        let units = [Units::METRES_Y_UP, common::z_up_inches()][i / 4 % 2];
+        let v = Config::new(units, 128.0).tuning.voxel_size;
+        let style = STYLES[i / 8 % 3];
+        let height = if i % 9 == 0 { 0.0 } else { rng.range(0.0, 0.3) };
+        let slope = if i % 4 == 3 {
+            Vec3::new(rng.range(-0.4, 0.4), 0.0, rng.range(-0.4, 0.4))
+        } else {
+            Vec3::ZERO
+        };
+        let ground = |p: Vec3| height + p.dot(slope);
+        // Somewhere on it, up to 10 cm over it.
+        let (from, along) = (
+            rng.point(Vec3::splat(-0.3), Vec3::splat(0.3)),
+            rng.point(Vec3::splat(-1.0), Vec3::ONE),
+        );
+        let along = along.with_y(0.0).normalize() * rng.range(1.5, 3.0);
+        let up = if i % 5 == 0 { 0.0 } else { rng.range(0.0, 0.1) };
+        let line = [from - along, from + along].map(|p| p.with_y(ground(p) + up));
+        let ok = |c: Vec3| c.y > ground(c) - 0.05;
+        let floor = obstacle(units, Vec3::new(-6.0, height - 0.6, -6.0), Vec3::new(6.0, height, 6.0));
+        if i % 4 == 0 {
+            let level = BoxObstacles {
+                boxes: vec![floor],
+                ground: None,
+            };
+            check_smoke_wall(units, &level, line, style, ok);
+            continue;
+        }
+        let tris = if i % 4 == 1 {
+            cuboid(floor.min, floor.max, true)
+        } else {
+            // A terrain: a single sheet that faces up.
+            let [a, b, c, d] = [(-6.0, -6.0), (-6.0, 6.0), (6.0, 6.0), (6.0, -6.0)].map(|(x, z)| {
+                let p = Vec3::new(x, 0.0, z);
+                units.from_internal(p.with_y(ground(p)))
+            });
+            vec![[a, b, c], [a, c, d]]
+        };
+        let level = VoxelObstacles::from_triangles(&tris, v, v, units.up);
+        check_smoke_wall(units, &level, line, style, ok);
+    }
+}
+
+/// Along the foot of a wall, all the voxels a smoke wall lies in and those
+/// above them may be solid. It stands on its own side of the wall then, and
+/// one that starts inside a wall and comes out leaves no smoke behind it.
+#[test]
+fn smoke_walls_stay_on_their_side_of_a_wall() {
+    let units = Units::METRES_Y_UP;
+    let mut rng = common::Rng(0x0dd5_1de5_0f00_0008);
+    for i in 0..120 {
+        let thick = [0.2, 0.3, 0.6][i % 3];
+        let style = STYLES[i / 6 % 3];
+        let face = rng.point(Vec3::ZERO, Vec3::splat(0.3));
+        let low = face.y - 0.5;
+        let boxes = vec![
+            obstacle(units, Vec3::new(face.x - thick, low, -8.0), Vec3::new(face.x, 4.0, 8.0)),
+            obstacle(units, Vec3::new(-8.0, low, -8.0), Vec3::new(8.0, face.y, 8.0)),
+        ];
+        let ok = |c: Vec3| c.x > face.x - 0.03 && c.y > face.y - 0.03;
+        let (x, y, long) = (rng.range(0.02, 0.3), rng.range(0.0, 0.1), rng.range(3.0, 6.0));
+        let mut lines = vec![[Vec3::new(x, y, -0.5 * long), Vec3::new(x, y, 0.5 * long)]];
+        if thick < 0.5 {
+            let inside = -thick * rng.range(0.5, 1.0);
+            lines.push([Vec3::new(inside, y, 0.0), Vec3::new(long, y, 0.5)]);
+        }
+        for line in lines.into_iter().map(|line| line.map(|p| face + p)) {
+            if i % 2 == 0 {
+                let boxes = boxes.clone();
+                check_smoke_wall(units, &BoxObstacles { boxes, ground: None }, line, style, ok);
+            } else {
+                let tris: Vec<_> = boxes.iter().flat_map(|b| cuboid(b.min, b.max, true)).collect();
+                let level = VoxelObstacles::from_triangles(&tris, 0.3, 0.6, UpAxis::Y);
+                check_smoke_wall(units, &level, line, style, ok);
+            }
+        }
     }
 }
 

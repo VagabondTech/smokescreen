@@ -265,15 +265,26 @@ impl Level for Passage {
 }
 
 /// Smoke popped against a wall has to look for a voxel to start from, in the
-/// passage at every one around. That is split like the rest: any budget gives
-/// the same cloud, and no tick does more than one small step too many.
+/// passage at every one around, and a smoke wall along its foot at every point.
+/// That is split like the rest: any budget gives the same cloud, and no tick
+/// does more than one small step too many.
 #[test]
 fn any_budget_finds_the_same_way_out_of_a_wall() {
     let in_the_room = Vec3::new(-5.0, 0.05, 6.25);
-    let levels: [(&dyn Level, Vec3); 2] = [(&common::level(), in_the_room), (&Passage, Vec3::new(0.35, 0.13, 0.1))];
-    for (level, origin) in levels {
+    let foot = Vec3::new(0.35, 0.13, 0.1);
+    let line = CloudSource::Line {
+        end: foot + Vec3::Z * 3.0,
+    };
+    let pops: [(&dyn Level, Vec3, CloudSource); 3] = [
+        (&common::level(), in_the_room, CloudSource::Point),
+        (&Passage, foot, CloudSource::Point),
+        (&Passage, foot, line),
+    ];
+    for (level, origin, source) in pops {
         let level = Counted(level, AtomicU32::new(0));
-        let spec = CloudSpec::new(origin, 0, 7, Style::Volumetric).with_volume(10.0);
+        let spec = CloudSpec::new(origin, 0, 7, Style::Volumetric)
+            .with_volume(10.0)
+            .with_source(source);
         let whole = fill_cloud(&config(), &spec, &level);
         assert!(whole.grid.filled > 300, "{} voxels filled", whole.grid.filled);
         for budget in [1, 7, 333] {
@@ -295,7 +306,7 @@ fn any_budget_finds_the_same_way_out_of_a_wall() {
             let shape = smokes.cloud(id).and_then(|c| c.shape().cloned()).expect("filled");
             assert_eq!(*shape, whole, "popped at {origin}, budget {budget}");
             // A step asks about a voxel and its 26 neighbours at the most.
-            println!("popped at {origin}, budget {budget}: at most {most} queries in a tick");
+            println!("popped at {origin}, {source:?}, budget {budget}: at most {most} queries in a tick");
             assert!(
                 most <= budget / query_units + 28,
                 "popped at {origin}, budget {budget}: {most} queries in one tick"

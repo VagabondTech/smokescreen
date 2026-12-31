@@ -5,6 +5,16 @@ versions) are marked **results**.
 
 ## Unreleased
 
+- **results** A smoke wall (`Smoke::wall`, `SmokeSource::Line`,
+  `CloudSource::Line`) can lie right on the ground. It gave no smoke at all
+  where the floor reached into the voxels it lay in: about nine in ten times
+  3 cm above a floor at a random height, two in three at 10 cm. (On a floor
+  at a height of 0 m it worked.) Now it starts from the voxels above then, as
+  a grenade does. One along the foot of a wall starts on its own side of it.
+  - Only smoke walls with a floor or a wall in the voxels they lie in come
+    out differently: as well as those that gave no smoke, mostly ones on
+    slopes and steps, which had gaps. All other smoke is the same, bit for
+    bit. Update servers and clients together.
 - **results** Smoke popped right beside a wall starts on its own side of it.
   Where the wall reached into the voxel the grenade lay in and the one above,
   the smoke started from the first open voxel round them in a fixed order:
