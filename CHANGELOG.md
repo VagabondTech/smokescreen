@@ -5,6 +5,18 @@ versions) are marked **results**.
 
 ## Unreleased
 
+- **results** A flat face of a mesh (`SmokeObstacle`,
+  `VoxelObstacles::from_triangles`) stops smoke wherever it lies. One exactly
+  a hundredth of a voxel past the boundary between two, 3 mm past a multiple
+  of 30 cm by default, could get lost between them by rounding. One in twelve
+  such floors blocked nothing, at 2.403 m for example, and 42 to 49 % of the
+  smoke popped on one lay below it. Walls could get lost the same way.
+  - A ground made of a single sheet, right between two voxels and with nothing
+    lower in the level, blocked nothing either if `from_triangles` was given
+    a `margin` of 0. Now it does. (`SmokeObstacle` always leaves a margin.)
+  - Only meshes with a face about 3 mm off a multiple of 30 cm come out
+    differently. Update servers and clients together, and make any voxels you
+    store or ship (`VoxelObstacles::to_bytes`) again.
 - **results** A mesh wall (`SmokeObstacle`, `VoxelObstacles::from_triangles`)
   whose face lies right between two voxels, at a multiple of 30 cm by default,
   blocks the one behind that face. If it looked towards -X or -Z it blocked
@@ -27,10 +39,10 @@ versions) are marked **results**.
     `BoxObstacles` give the same results, bit for bit. Update servers and
     clients together, and make any voxels you store or ship
     (`VoxelObstacles::to_bytes`) again.
-  - Making them takes 22 to 25 % less time for a terrain (71 ms instead of 95
-    for 300,000 triangles, 100 m across, on an Apple M4), and 13 to 17 % more
-    for a level full of boxes right between voxels: 50 ms instead of 44 for
-    176 on 100 m. Other levels of boxes take 3 % more.
+  - Making them takes a third less time for a terrain: 66 ms instead of 100
+    for 300,000 triangles, 100 m across, on an Apple M4. For a level full of
+    boxes right between voxels it takes 3 to 5 % more, for other boxes 2 to 3 %
+    less.
 - **results** Smoke popped a little under the ground comes up. Only the
   surface of a terrain is solid to the core, or of a floor or a crate made of
   a mesh (`SmokeObstacle`, `VoxelObstacles::from_triangles`). The voxels right

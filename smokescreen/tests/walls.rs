@@ -792,15 +792,16 @@ fn voxelised_level_is_exact_on_voxel_boundaries() {
 }
 
 /// A mesh whose faces lie right between voxels blocks those behind them and
-/// none before them, whichever way they look. Also where boxes stand on each
-/// other, touch, or reach into each other, and with a region that ends right
-/// at them. In metres and in Z-up inches. (Where two meet only along an edge,
-/// or three in one spot, a voxel more can be blocked at the end of an edge.)
+/// none before them, whichever way they look, and just the same if they are up
+/// to a hundredth of a voxel off. Also where boxes stand on each other, touch,
+/// or reach into each other, and with a region that ends right at them. In
+/// metres and in Z-up inches. (Where two meet only along an edge, or three in
+/// one spot, a voxel more can be blocked at the end of an edge.)
 #[test]
 fn meshes_on_the_lattice_block_their_own_voxels() {
     let mut rng = common::Rng(0x0dd5_1de5_0f00_0010);
     let mut more = 0;
-    for i in 0..400 {
+    for i in 0..800 {
         let units = [Units::METRES_Y_UP, common::z_up_inches()][i % 2];
         let v = Config::new(units, 128.0).tuning.voxel_size;
         let mut boxes: Vec<(IVec3, IVec3)> = Vec::new();
@@ -815,9 +816,22 @@ fn meshes_on_the_lattice_block_their_own_voxels() {
                 boxes.push((lo, hi));
             }
         }
+        // The second half of them a little off, each face by itself.
+        let mut near = |p: IVec3| {
+            let mut off = || {
+                let hair = rng.range(-0.01, 0.01);
+                [0.0, 0.01, -0.01, hair][rng.next_u32() as usize % 4]
+            };
+            let off = if i < 400 {
+                Vec3::ZERO
+            } else {
+                Vec3::new(off(), off(), off())
+            };
+            (p.as_vec3() + off) * v
+        };
         let tris: Vec<_> = boxes
             .iter()
-            .flat_map(|&(lo, hi)| cuboid(lo.as_vec3() * v, hi.as_vec3() * v, true))
+            .flat_map(|&(lo, hi)| cuboid(near(lo), near(hi), true))
             .collect();
         let margin = [0.0, v][i / 8 % 2];
         let level = VoxelObstacles::from_triangles(&tris, v, margin, units.up);
@@ -826,7 +840,7 @@ fn meshes_on_the_lattice_block_their_own_voxels() {
         let blocked = |c: IVec3| level.is_blocked((c.as_vec3() + 0.5) * v, 0.5 * v);
         for k in 0..17 * 17 * 17 {
             let c = IVec3::new(k % 17, k / 17 % 17, k / 289) - 5;
-            let case = || format!("voxel {c} of {v}, boxes {boxes:?}, a margin of {margin}");
+            let case = || format!("level {i}, voxel {c} of {v}, boxes {boxes:?}, a margin of {margin}");
             if !inside(c) {
                 assert!(!blocked(c) || boxes.len() > 2, "blocked before a face: {}", case());
                 more += blocked(c) as u32;
@@ -918,9 +932,12 @@ fn no_mesh_has_gaps_between_its_voxels() {
     let mut rng = common::Rng(0x0dd5_1de5_0f00_0012);
     for i in 0..240 {
         let v = [0.3, 0.25, 0.3 / 0.0254][i % 3];
-        // Two in three lie between voxels, half of those a hair off it.
+        // Two in three lie between voxels, half of those a hair off it. And
+        // half of these by the hundredth of a voxel that triangles are off the
+        // boundaries where they look for them.
         let at = |rng: &mut common::Rng, x: f32| {
             let hair = rng.range(-0.02, 0.02);
+            let hair = [0.01, -0.01, hair, hair][rng.next_u32() as usize % 4];
             [x.round(), x.round() + hair, x][rng.next_u32() as usize % 3]
         };
         let point = |rng: &mut common::Rng, p: Vec3| Vec3::new(at(rng, p.x), at(rng, p.y), at(rng, p.z));
@@ -930,15 +947,18 @@ fn no_mesh_has_gaps_between_its_voxels() {
             let lo = point(&mut rng, lo);
             let hi = lo + rng.point(Vec3::splat(0.1), Vec3::splat(5.0));
             let hi = point(&mut rng, hi).max(lo + 0.02);
+            // Every other one leans: a sheet by a lot, a box by so little that
+            // its walls still lie along a boundary.
+            let lean = [0.0, rng.range(-1.0, 1.0)][k % 2];
+            let leant = |by: f32| move |p: Vec3| p + Vec3::new(p.y - lo.y, 0.0, p.y - lo.y) * by * lean;
             match (i / 3 + k) % 5 {
-                0 | 1 => tris.extend(cuboid(lo, hi, true)),
-                2 => tris.extend(cuboid(lo, hi, false)),
+                0 | 1 => tris.extend(cuboid(lo, hi, true).iter().map(|t| t.map(leant(0.01)))),
+                2 => tris.extend(cuboid(lo, hi, false).iter().map(|t| t.map(leant(0.01)))),
                 3 => {
-                    // One face of a box: a sheet. Every other one leans.
+                    // One face of a box: a sheet.
                     let face = 2 * (rng.next_u32() as usize % 6);
-                    let lean = if k % 2 == 0 { rng.range(-0.3, 0.3) } else { 0.0 };
-                    let leant = |p: Vec3| p + Vec3::new(p.y, 0.0, p.y) * lean;
-                    tris.extend(cuboid(lo, hi, true)[face..face + 2].iter().map(|t| t.map(leant)));
+                    let sheet = &cuboid(lo, hi, true)[face..face + 2];
+                    tris.extend(sheet.iter().map(|t| t.map(leant(0.3))));
                 }
                 _ => tris.extend((0..6).map(|_| {
                     let mut near = || {
@@ -968,6 +988,133 @@ fn no_mesh_has_gaps_between_its_voxels() {
                 }
             }
         }
+    }
+}
+
+/// A flat face blocks one voxel of every row that crosses it, never two and
+/// never none, wherever it lies. Up to a hundredth of a voxel past a boundary
+/// (3 mm, with voxels of 30 cm) that's the one before the boundary. Sheets
+/// facing either way or both, across each axis, level or leaning by a hair,
+/// near the origin or far off, and also as the last thing in a region without a
+/// margin.
+#[test]
+fn a_flat_face_blocks_one_voxel_wherever_it_lies() {
+    let mut rng = common::Rng(0x0dd5_1de5_0f00_0013);
+    for i in 0..40_000 {
+        let v = [0.3, 0.25, 0.2, 0.4, 1.0, 0.3 / 0.0254][i % 6];
+        let axis = i / 6 % 3;
+        // In voxels: a boundary, and how far off it. Every other one is
+        // written in decimals, as in a level's editor.
+        let k = rng.range(-1.0, 1.0) * [20.0, 300.0, 2500.0][i / 18 % 3];
+        let off = [0.0, 0.01, -0.01, 0.0105, 0.011, -0.011, 0.012, -0.012][i / 54 % 8];
+        let at = (k.round() as f64 + off) * v as f64;
+        let at = if i % 4 < 2 { (at * 1.0e4).round() / 1.0e4 } else { at } as f32;
+        let at = [at.next_down(), at, at.next_up()][rng.next_u32() as usize % 3];
+        // By how much it rises from voxel to voxel, across.
+        let lean = [0.0, 0.0, 1.0e-6, 1.0e-5, 1.0e-4][i % 5] * v;
+        let corner = |a: f32, b: f32| {
+            let mut p = Vec3::ZERO;
+            (p[axis], p[(axis + 1) % 3], p[(axis + 2) % 3]) = (at + (a - 0.4 * b) * lean, a * v, b * v);
+            p
+        };
+        let q = [
+            corner(-1.3, -1.3),
+            corner(1.3, -1.3),
+            corner(1.3, 1.3),
+            corner(-1.3, 1.3),
+        ];
+        let faces = [
+            [q[0], q[1], q[2]],
+            [q[0], q[2], q[3]],
+            [q[0], q[2], q[1]],
+            [q[0], q[3], q[2]],
+        ];
+        let tris = [&faces[..2], &faces[2..], &faces[..]][i % 7 % 3];
+        let margin = [0.0, 1.0e-3, 1.0][i % 11 % 3] * v;
+        let level = VoxelObstacles::from_triangles(tris, v, margin, UpAxis::Y);
+        let near = (at / v).round() as i32;
+        for row in 0..4 {
+            let blocked: Vec<i32> = (-3..3)
+                .filter(|j| {
+                    let mut c = IVec3::ZERO;
+                    (c[axis], c[(axis + 1) % 3], c[(axis + 2) % 3]) = (near + j, row % 2 - 1, row / 2 - 1);
+                    level.is_blocked((c.as_vec3() + 0.5) * v, 0.5 * v)
+                })
+                .collect();
+            assert!(
+                blocked == [-1] || off > 0.01 && blocked == [0],
+                "case {i}: a face across axis {axis} at {at}, {off} of a voxel of {v} past a boundary, leaning by {lean}, a margin of {margin}: blocks {blocked:?} of the voxels -3 to 2 from there"
+            );
+        }
+    }
+}
+
+/// Wide sheets that lean by a hair, like the plains of a terrain, block the
+/// voxels they lie in and no others, and leave no hole where they pass from one
+/// layer of voxels into the next.
+#[test]
+fn wide_sheets_that_lean_a_little_block_the_voxels_they_lie_in() {
+    let mut rng = common::Rng(0x0dd5_1de5_0f00_0015);
+    for i in 0..360 {
+        let v = [0.3, 0.25, 0.3 / 0.0254][i % 3];
+        let axis = i / 3 % 3;
+        // In voxels: how far it rises from one to the next, and how high it is.
+        let lean = [1.0e-5, 1.0e-4, 1.0e-3, 3.0e-3][i / 9 % 4];
+        let (a, b) = (rng.range(-lean, lean), rng.range(-lean, lean));
+        let middle = rng.range(-0.02, 0.02) + (i % 7) as f32;
+        let height = |x: f32, y: f32| middle + a * x + b * y;
+        let corner = |x: f32, y: f32| {
+            let mut p = Vec3::ZERO;
+            (p[axis], p[(axis + 1) % 3], p[(axis + 2) % 3]) = (height(x, y), x, y);
+            p * v
+        };
+        let (p, q) = (corner(-150.0, -3.0), corner(150.0, 3.0));
+        let tris = [[p, corner(150.0, -3.0), q], [p, q, corner(-150.0, 3.0)]];
+        let level = VoxelObstacles::from_triangles(&tris, v, v, UpAxis::Y);
+        for (x, y) in (-150..150).flat_map(|x| (-3..3).map(move |y| (x, y))) {
+            let at = height(x as f32 + 0.5, y as f32 + 0.5);
+            let blocked: Vec<i32> = (at.floor() as i32 - 2..=at.floor() as i32 + 2)
+                .filter(|&k| {
+                    let mut c = IVec3::ZERO;
+                    (c[axis], c[(axis + 1) % 3], c[(axis + 2) % 3]) = (k, x, y);
+                    level.is_blocked((c.as_vec3() + 0.5) * v, 0.5 * v)
+                })
+                .collect();
+            // It may be a little past a boundary, and rises on the way across.
+            let off = 0.0125 + 0.5 * (a.abs() + b.abs());
+            let lies_in = |k: &i32| at > *k as f32 - off && at < *k as f32 + 1.0 + off;
+            assert!(
+                !blocked.is_empty() && blocked.iter().all(lies_in),
+                "sheet {i} across axis {axis}, leaning by {a} and {b} a voxel of {v}: at {at} over {x}, {y} it blocks {blocked:?}"
+            );
+        }
+    }
+}
+
+/// Smoke popped on a floor that is a single sheet stays on it, at any height:
+/// also 3 mm above a boundary between voxels, and where nothing lies below it
+/// in a level voxelised without a margin.
+#[test]
+fn smoke_stays_on_a_floor_that_is_a_single_sheet() {
+    let mut rng = common::Rng(0x0dd5_1de5_0f00_0014);
+    for i in 0..240 {
+        let units = [Units::METRES_Y_UP, common::z_up_inches()][i % 2];
+        let storey = 0.3 * rng.range(-30.0, 30.0).round();
+        let floor = storey + [0.003, 0.0, -0.003, 0.0031, 0.1][i / 2 % 5];
+        let v = Config::new(units, 128.0).tuning.voxel_size;
+        // The face of a box that looks up.
+        let b = obstacle(units, Vec3::new(-4.0, floor - 1.0, -4.0), Vec3::new(4.0, floor, 4.0));
+        let looks_up = |t: &[Vec3; 3]| (t[1] - t[0]).cross(t[2] - t[0]).dot(units.up_vector()) > 0.0;
+        let tris: Vec<_> = cuboid(b.min, b.max, true).into_iter().filter(looks_up).collect();
+        assert_eq!(tris.len(), 2);
+        let level = VoxelObstacles::from_triangles(&tris, v, [0.0, v][i / 10 % 2], units.up);
+        let pop = Vec3::new(rng.range(-0.5, 0.5), floor + 0.05, rng.range(-0.5, 0.5));
+        let (filled, astray) = astray(units, &level, pop, STYLES[i % 3], |c| c.y > floor - 0.03);
+        assert!(
+            filled >= 370 && astray.is_empty(),
+            "case {i}, {units:?}: a floor at {floor}, popped at {pop}: {filled} voxels of smoke, {} of them under it",
+            astray.len()
+        );
     }
 }
 
