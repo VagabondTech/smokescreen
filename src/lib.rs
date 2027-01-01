@@ -1091,7 +1091,8 @@ pub struct Smoke {
     pub source: SmokeSource,
     /// Grow with the wind like this, once [`SmokeWind`] has said what it is.
     /// `None`, the default, for a smoke that stays as it first fills. A rule,
-    /// and for volumetric smoke only. Not reflected.
+    /// and for volumetric smoke only. One that never ends, such as
+    /// [`Smoke::fog_bank`], drifts away for good. Not reflected.
     #[reflect(ignore)]
     pub wind_growth: Option<WindGrowth>,
     /// Volume in cubic world units. `None` uses [`Tuning::volume`] (90 m³ by

@@ -535,7 +535,7 @@ fn wind_is_the_same_everywhere() {
 }
 
 /// Recorded on aarch64-apple-darwin, like `EXPECTED`.
-const EXPECTED_GROWTH: u64 = 0x2df1_74f0_7fcc_34e6;
+const EXPECTED_GROWTH: u64 = 0xbcf4_2825_992d_4cc9;
 
 /// Clouds that grow with the wind in the test level, in metres and in Z-up
 /// inches, while the wind turns, picks up and drops, with bullets, and with
@@ -579,6 +579,20 @@ fn clouds_that_grow_with_the_wind_are_the_same_everywhere() {
             // One of them stays as it is.
             smokes.pop(CloudSpec {
                 wind_growth: (i != 5).then_some(growths[i % 3]),
+                ..spec
+            });
+        }
+        // And a smoke wall and a box.
+        let half_extents = units.from_internal(Vec3::new(3.0, 1.5, 2.0)).abs();
+        let end = units.from_internal(Vec3::new(4.0, 0.05, -9.0));
+        for (source, origin) in [
+            (CloudSource::Line { end }, Vec3::new(-5.0, 0.05, -5.0)),
+            (CloudSource::Box { half_extents }, Vec3::new(-14.0, 1.5, 2.0)),
+        ] {
+            let spec = CloudSpec::new(units.from_internal(origin), 300, 77, Style::Volumetric);
+            smokes.pop(CloudSpec {
+                source,
+                wind_growth: Some(growths[0]),
                 ..spec
             });
         }

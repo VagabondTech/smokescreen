@@ -38,6 +38,12 @@ pub(crate) enum Source {
     Box { half: Vec3 },
 }
 
+/// How far out (voxels) smoke starts at the sides of a box. In its middle it
+/// starts at 0.
+pub(crate) fn rim(half: Vec3, voxel: f32) -> f32 {
+    half.max(Vec3::splat(voxel * 0.5)).min_element() / voxel
+}
+
 /// How the wind draws a cloud out ([`crate::WindGrowth`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Drawn {
@@ -103,6 +109,15 @@ pub(crate) struct FillSpec {
 }
 
 impl FillSpec {
+    /// What the grid is centred on: the middle of what the cloud spreads from.
+    pub fn center(&self) -> Vec3 {
+        match self.source {
+            // Of a later fill, `origin` is that already.
+            Source::Line { end } if self.from.is_empty() => (self.origin + end) * 0.5,
+            _ => self.origin,
+        }
+    }
+
     /// How many voxels the grid has, and how many of them `volume` is.
     fn voxels(&self, volume: f32) -> (usize, usize) {
         let count = self.dims.max(UVec3::splat(4)).element_product() as usize;
@@ -706,12 +721,7 @@ impl FillJob {
             dims.y as f32 * spec.floor_fraction,
             dims.z as f32 * 0.5,
         ) * v;
-        // Centred on what the cloud spreads from.
-        let center = match spec.source {
-            Source::Line { end } => (spec.origin + end) * 0.5,
-            Source::Point | Source::Box { .. } => spec.origin,
-        };
-        let first = (center - offset) / v;
+        let first = (spec.center() - offset) / v;
         let first = if spec.aligned {
             // The nearest to where it would be, seen from above.
             let brick = BRICK as f32;
@@ -1042,8 +1052,8 @@ impl FillJob {
                 // Rounded: each voxel starts as far out as it lies across the
                 // box (ellipsoidally), so the box fills from the middle and
                 // its edges feather like any other cloud's.
+                let scale = rim(half, self.v);
                 let half = half.max(Vec3::splat(self.v * 0.5));
-                let scale = half.min_element() / self.v;
                 let lo = self.voxel_at(origin - half);
                 let hi = self.voxel_at(origin + half);
                 for z in lo.z..=hi.z {

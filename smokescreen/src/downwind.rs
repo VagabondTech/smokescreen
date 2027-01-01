@@ -1,13 +1,13 @@
 //! Smoke that grows where the wind takes it.
 //!
-//! The smoke itself is never moved. Two dozen points in it are: each goes with
-//! the air at its own place, and once a second the cloud is filled again. It
-//! spreads from where the points are now and from everywhere they have been
-//! lately, where there's less and less left of it, and it spreads further
-//! downwind than to the sides. So the cloud grows ahead of the points and
-//! clears behind them, and it's still a fill: it goes round corners and in at
-//! doors, and never through a wall. In between, the cloud goes over from one
-//! fill to the next.
+//! The smoke itself is never moved. Two dozen points in it are (more in a smoke
+//! wall or a box): each goes with the air at its own place, and once a second
+//! the cloud is filled again. It spreads from where the points are now and from
+//! everywhere they have been lately, where there's less and less left of it,
+//! and it spreads further downwind than to the sides. So the cloud grows ahead
+//! of the points and clears behind them, and it's still a fill: it goes round
+//! corners and in at doors, and never through a wall. In between, the cloud goes
+//! over from one fill to the next.
 //!
 //! Where the points have been follows from the grenade, the level and the wind
 //! since the pop, and it takes microseconds to work out. So a cloud at a tick
@@ -26,7 +26,7 @@ use std::{cell::Cell, sync::Arc};
 use glam::{IVec3, Vec3};
 
 use crate::{
-    fill::{CloudShape, Drawn, FillJob, FillSpec, Work, level_center},
+    fill::{CloudShape, Drawn, FillJob, FillSpec, Source, Work, level_center, rim},
     grid::{BRICK, EMPTY_VOXEL, FILLED_MAX, Grid, occupancy},
     holes::{HoleKind, HoleSettings},
     level::Level,
@@ -40,7 +40,9 @@ use crate::{
 ///
 /// It goes by the wind over open ground, which [`crate::Smokes::wind`] tells
 /// the world, and by where that gets to in the level ([`crate::Level::air`]).
-/// Only volumetric clouds grow: the other styles stay where they popped.
+/// Only volumetric clouds grow: the other styles stay where they popped. Smoke
+/// walls and boxes grow as a whole. A cloud that never ends, such as a fog
+/// bank, drifts away for good.
 ///
 /// It hides more than a cloud that stays. Seen from the side in the open, with
 /// these defaults, it hides 1.3 times as much over its life in a wind of 2 m/s,
@@ -77,10 +79,22 @@ impl Default for WindGrowth {
 
 // How the points move. Times are in seconds, lengths in metres.
 
-/// How many points carry a cloud, and from how far out they're taken, as a
-/// share of the cloud.
+/// How many points carry a grenade's cloud, and from how far out they're
+/// taken, as a share of the cloud.
 const POINTS: usize = 24;
 const WITHIN: f32 = 0.6;
+/// One of a smoke wall or a box has more: up to so many for what it was filled
+/// from, until nowhere the smoke of those gets there later than it did by more
+/// than this share of how far it spread.
+const ALONG: usize = 40;
+const LATER: f32 = 0.3;
+/// Smoke starts ever later towards the sides of a box, so a few points would
+/// lose those. There each has smoke this much of the way to the next round it,
+/// besides its own.
+const BETWEEN: f32 = 0.4;
+/// From about how many voxels points are chosen at the most, as it's all done
+/// in one tick.
+const MANY: usize = 1500;
 /// From one fill to the next.
 const EVERY: f32 = 1.0;
 /// How often between two fills the points are moved.
@@ -142,12 +156,21 @@ pub(crate) struct Carried {
     pub start: f32,
 }
 
-/// The points of a cloud just filled, the grenade's first. Each next one is
-/// the furthest from all those before it.
-fn points(shape: &CloudShape) -> Vec<Carried> {
+/// The points of a cloud just filled. First what it was filled from: the
+/// grenade's one point, or as many along a smoke wall as it takes. Each of the
+/// others is the furthest from all those before it.
+fn points(shape: &CloudShape, source: Source) -> Vec<Carried> {
     let g = &shape.grid;
     let d = g.dims.as_ivec3();
-    let out_to = (WITHIN * FILLED_MAX * 255.0) as u8;
+    let (mut along, within, between) = match source {
+        Source::Point => (1, WITHIN, 0.0),
+        Source::Line { .. } => (ALONG, WITHIN, 0.0),
+        Source::Box { half } => {
+            let rim = rim(half, g.voxel_size) / shape.reach;
+            (ALONG, rim.clamp(WITHIN, 1.0), BETWEEN)
+        }
+    };
+    let out_to = (within * FILLED_MAX * 255.0) as u8;
     let near: Vec<(IVec3, u8)> = g
         .distance
         .iter()
@@ -158,25 +181,55 @@ fn points(shape: &CloudShape) -> Vec<Carried> {
             (IVec3::new(i % d.x, i / d.x % d.y, i / d.x / d.y), byte)
         })
         .collect();
-    let Some(mut next) = (0..near.len()).min_by_key(|&k| near[k].1) else {
+    let Some(first) = (0..near.len()).min_by_key(|&k| near[k].1) else {
         return Vec::new();
     };
-    let mut gaps = vec![i32::MAX; near.len()];
-    let mut out = Vec::with_capacity(POINTS);
-    while out.len() < POINTS {
+    let apart = cbrt(near.len() as f32);
+    // Of a large cloud, one in so many of them will do.
+    let one_in = near.len().div_ceil(MANY) as u32;
+    let kept = |k: usize| k == first || hash_u32(k as u32).is_multiple_of(one_in);
+    let mut next = (0..first).filter(|&k| kept(k)).count();
+    let near: Vec<_> = (0..near.len()).filter(|&k| kept(k)).map(|k| near[k]).collect();
+    let start = |byte: u8| byte as f32 / (FILLED_MAX * 255.0) * shape.reach;
+    // How far each is from the points so far, squared, and how much later their
+    // smoke gets there than it did.
+    let mut far = vec![(i32::MAX, f32::MAX); near.len()];
+    let mut out = Vec::with_capacity(along + POINTS);
+    while out.len() < along + POINTS - 1 {
         let (c, byte) = near[next];
         out.push(Carried {
             at: g.min + (c.as_vec3() + 0.5) * g.voxel_size,
-            start: byte as f32 / (FILLED_MAX * 255.0) * shape.reach,
+            start: start(byte),
         });
-        for (gap, (o, _)) in gaps.iter_mut().zip(&near) {
-            *gap = (*gap).min((*o - c).length_squared());
+        // The first of them, where several are as far or as late.
+        let (mut furthest, mut latest) = ((0, 0), (0.0, 0));
+        for (k, (gap, late)) in far.iter_mut().enumerate() {
+            let (o, byte_there) = near[k];
+            let apart = (o - c).length_squared();
+            *gap = (*gap).min(apart);
+            *late = late.min(start(byte) + (apart as f32).sqrt() - start(byte_there));
+            if *gap > furthest.0 {
+                furthest = (*gap, k);
+            }
+            if *late > latest.0 {
+                latest = (*late, k);
+            }
         }
-        // The first of them, where several are as far.
-        next = (0..near.len()).fold(0, |best, k| if gaps[k] > gaps[best] { k } else { best });
-        if gaps[next] == 0 {
+        if out.len() < along {
+            if latest.0 > LATER * shape.reach {
+                next = latest.1;
+                continue;
+            }
+            along = out.len();
+        }
+        if furthest.0 == 0 {
             break;
         }
+        next = furthest.1;
+    }
+    let apart = apart / cbrt(out.len() as f32);
+    for p in &mut out {
+        p.start = (p.start - between * apart).max(0.0);
     }
     out
 }
@@ -427,8 +480,9 @@ impl Way {
 struct Place {
     points: Arc<[Carried]>,
     middle: Vec3,
-    /// That fill comes out as the one before it.
-    same: bool,
+    /// The number of the fill it comes out as: its own, or that of the last
+    /// one before the cloud stood still.
+    fill: usize,
 }
 
 /// What's being worked on: how the points get to the next fill, or that fill,
@@ -475,12 +529,12 @@ impl Downwind {
 
     /// The first fill is done.
     pub fn begin(&mut self, shape: Arc<CloudShape>) {
-        let points: Arc<[Carried]> = points(&shape).into();
+        let points: Arc<[Carried]> = points(&shape, self.first.source).into();
         self.reach = shape.reach * self.first.voxel;
         self.path = vec![Place {
             middle: middle(&points),
             points,
-            same: false,
+            fill: 0,
         }];
         self.fills = vec![Some(shape)];
         self.job = None;
@@ -503,7 +557,7 @@ impl Downwind {
 
     /// The tick of a fill.
     fn tick_of(&self, n: usize) -> u64 {
-        self.start_tick + n as u64 * self.every
+        self.start_tick.saturating_add(n as u64 * self.every)
     }
 
     /// The wind changed at `tick`: forget what was worked out without knowing.
@@ -555,18 +609,19 @@ impl Downwind {
 
     /// They've got to the next one.
     fn arrive<L: Level>(&mut self, way: Way, around: Around<L>) {
-        let before = &self.path[self.path.len() - 1];
+        let n = self.path.len();
+        let before = &self.path[n - 1];
         let place = if way.points[..] == before.points[..] {
             Place {
                 points: before.points.clone(),
                 middle: before.middle,
-                same: self.stands_still(self.path.len(), around),
+                fill: if self.stands_still(n, around) { before.fill } else { n },
             }
         } else {
             Place {
                 middle: middle(&way.points),
                 points: way.points.into(),
-                same: false,
+                fill: n,
             }
         };
         self.path.push(place);
@@ -633,14 +688,14 @@ impl Downwind {
     }
 
     fn spec<L: Level>(&self, n: usize, around: Around<L>) -> FillSpec {
-        let up = self.first.origin.y + self.path[n].middle.y - self.path[0].middle.y;
+        let up = self.first.center().y + self.path[n].middle.y - self.path[0].middle.y;
         let v = self.first.voxel;
         let (trail, fringe) = self.trail(n);
         let center = self.center(n, &trail, fringe, around);
         // From the fill before it, the cloud goes over to this one in that
         // one's grid: so it has to fit in there too.
         let before = if Arc::ptr_eq(&self.path[n - 1].points, &self.path[0].points) {
-            self.first.origin
+            self.first.center()
         } else {
             let (trail, fringe) = self.trail(n - 1);
             self.center(n - 1, &trail, fringe, around)
@@ -719,11 +774,9 @@ impl Downwind {
     }
 
     /// Fill number `n`, worked out on the spot if it isn't there.
-    fn fill<L: Level>(&mut self, mut n: usize, around: Around<L>) -> Arc<CloudShape> {
+    fn fill<L: Level>(&mut self, n: usize, around: Around<L>) -> Arc<CloudShape> {
         self.follow(n, around);
-        while self.path[n].same {
-            n -= 1;
-        }
+        let n = self.path[n].fill;
         if let Some(Some(shape)) = self.fills.get(n) {
             return shape.clone();
         }
@@ -764,7 +817,7 @@ impl Downwind {
         // As far on as the wind is known.
         let (n, _) = self.at(tick);
         let to_do = |m: &usize| match self.path.get(*m) {
-            Some(place) => !place.same && !matches!(self.fills.get(*m), Some(Some(_))),
+            Some(place) => place.fill == *m && !matches!(self.fills.get(*m), Some(Some(_))),
             None => true,
         };
         let next = (n + 1..=n + 2).find(to_do)?;
@@ -794,7 +847,7 @@ impl Downwind {
                     }
                 }
                 _ if self.path.len() <= n => self.job = Some(Job::Way(self.set_off(around))),
-                _ if self.path[n].same => return true,
+                _ if self.path[n].fill != n => return true,
                 Some(Job::Fill(m, mut job)) if m == n => {
                     if job.step(around.level, around.units, work) {
                         self.keep(n, Arc::new(job.into_shape()));
@@ -815,11 +868,8 @@ impl Downwind {
     /// Forget the fills from before `oldest`: if anyone asks after all, they can
     /// be worked out again.
     pub fn forget(&mut self, oldest: u64) {
-        let (mut n, _) = self.at(oldest);
-        n = n.min(self.path.len().saturating_sub(1));
-        while self.path.get(n).is_some_and(|p| p.same) {
-            n -= 1;
-        }
+        let n = self.at(oldest).0.min(self.path.len().saturating_sub(1));
+        let n = self.path.get(n).map_or(0, |p| p.fill);
         for fill in self.fills.iter_mut().take(n).skip(1) {
             *fill = None;
         }
@@ -887,20 +937,31 @@ impl Between {
 
     /// The box round what either fill holds, in the first one's grid, and the
     /// voxels in it with one more round them. The outermost ones of the grid
-    /// stay empty, as in any fill: a sample from past them reads them.
+    /// stay empty, as in any fill: a sample from past them reads them. If
+    /// nothing is in there, as in a level that has closed round the cloud, it's
+    /// no voxels at all.
     fn voxels(&self) -> ((Vec3, Vec3), Part) {
         let (a, b) = (&self.from.grid, &self.to.grid);
         let (d, v) = (a.dims.as_ivec3(), a.voxel_size);
+        let around = |g: &Grid| {
+            if g.is_empty() {
+                (Vec3::MAX, Vec3::MIN)
+            } else {
+                (g.bounds_min, g.bounds_max)
+            }
+        };
+        let (one, other) = (around(a), around(b));
         let bounds = (
-            a.bounds_min.min(b.bounds_min).max(a.min + v),
-            a.bounds_max.max(b.bounds_max).min(a.min + (d - 1).as_vec3() * v),
+            one.0.min(other.0).max(a.min + v),
+            one.1.max(other.1).min(a.min + (d - 1).as_vec3() * v),
         );
         let lo = ((bounds.0 - a.min) / v).round().as_ivec3() - 1;
         let hi = ((bounds.1 - a.min) / v).round().as_ivec3();
+        let lo = lo.clamp(IVec3::ONE, d - 1);
         let part = Part {
             d,
-            lo: lo.max(IVec3::ONE),
-            hi: hi.min(d - 1),
+            lo,
+            hi: hi.clamp(lo, d - 1),
             shift: self.shift(),
         };
         (bounds, part)
@@ -951,7 +1012,7 @@ impl Between {
                 // Known from either; a voxel one of them has padded holds smoke.
                 occupancy: voxels.put_together(&ga.occupancy, &gb.occupancy, occupancy::UNKNOWN, |a, b| a.max(b)),
                 // None only if there's none in either.
-                filled: ga.filled.max(gb.filled),
+                filled: if voxels.is_empty() { 0 } else { ga.filled.max(gb.filled) },
                 bounds_min: bounds.0,
                 bounds_max: bounds.1,
                 // These say what can be skipped, so they only have to be low
@@ -1013,6 +1074,10 @@ struct Part {
 }
 
 impl Part {
+    fn is_empty(&self) -> bool {
+        self.hi.cmple(self.lo).any()
+    }
+
     /// `a` and `b` voxel by voxel, by `with`. Outside the part, and past the
     /// end of `b`, there's `none`.
     fn put_together<T: Copy>(&self, a: &[T], b: &[T], none: T, with: impl Fn(T, T) -> T) -> Vec<T> {
@@ -1073,6 +1138,56 @@ mod tests {
         fn air(&self, _: Vec3, wind: Vec3) -> Vec3 {
             self.1.fetch_add(1, Ordering::Relaxed);
             wind
+        }
+    }
+
+    /// A level may close round a cloud, so that its next fills hold nothing,
+    /// and one may lie past the grid of the one before.
+    #[test]
+    fn fills_that_hold_nothing_or_lie_apart_go_together() {
+        let units = Units::METRES_Y_UP;
+        let config = crate::Config::new(units, 128.0);
+        let spec = crate::CloudSpec::new(Vec3::new(0.0, 0.05, 0.0), 0, 5, crate::Style::Volumetric);
+        let spec = crate::world::make_fill_spec(&config.tuning, 0.3, &units, &spec);
+        let fill = |x: f32, closed: bool| {
+            let all = ObstacleBox {
+                min: Vec3::splat(-90.0),
+                max: Vec3::splat(90.0),
+            };
+            let level = BoxObstacles::new(closed.then_some(all).into_iter().collect());
+            let spec = FillSpec {
+                origin: Vec3::new(x, 0.05, 0.0),
+                dims: glam::UVec3::new(20, 12, 24),
+                volume: 20.0,
+                ..spec.clone()
+            };
+            Arc::new(crate::fill::fill_now(spec, &level, &units))
+        };
+        // Of these grids, 6 m long, the first two overlap, and the last one is
+        // past both.
+        let fills: Vec<_> = [0.0, 2.4, 30.0]
+            .into_iter()
+            .flat_map(|x| [fill(x, false), fill(x, true)])
+            .collect();
+        for from in &fills {
+            for to in &fills {
+                let (from, to) = (from.clone(), to.clone());
+                let apart = (from.grid.min.x - to.grid.min.x).abs() > 6.0;
+                let some = !from.is_empty() || (!to.is_empty() && !apart);
+                for part in [0, 1, 128, 255] {
+                    let between = Between {
+                        from: from.clone(),
+                        to: to.clone(),
+                        part,
+                    };
+                    let now = between.shape();
+                    assert_eq!(now.is_empty(), !some);
+                    // At first the smoke of the second one doesn't show yet.
+                    let there = now.grid.distance.iter().any(|d| *d != EMPTY_VOXEL);
+                    assert!(there == some || (some && part < 128), "{part}: {there}, not {some}");
+                    assert_eq!(between.light(None, None).len(), now.grid.len());
+                }
+            }
         }
     }
 

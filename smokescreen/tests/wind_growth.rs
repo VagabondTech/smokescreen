@@ -317,6 +317,85 @@ fn a_level_may_fill_up() {
     assert!(much[6] == (0, false) && much[11] == (1, true), "{much:?}");
 }
 
+/// A smoke wall, and a box of smoke, each `long` across the wind: what of the
+/// line from its middle to either end hides what's behind it, in metres, at one
+/// age.
+fn hides_across(source: CloudSource, long: f32, wind_growth: Option<WindGrowth>, seed: u32, age: f32) -> f32 {
+    let mut smokes = Smokes::new(config(), FlatGround::default());
+    smokes.wind(BREEZE, 0);
+    let (at, volume) = match source {
+        CloudSource::Box { half_extents } => (Vec3::Y * half_extents.y, Some(8.0 * half_extents.element_product())),
+        _ => (Vec3::new(0.0, 0.05, -0.5 * long), None),
+    };
+    smokes.pop(CloudSpec {
+        source,
+        wind_growth,
+        volume,
+        seed,
+        ..spec(at)
+    });
+    let view = smokes.view(tick(age));
+    let hidden = |z: f32| view.blocks_sight(Vec3::new(-20.0, 1.0, z), Vec3::new(30.0, 1.0, z));
+    let to = |way: f32| (0..100).map(|i| i as f32 * 0.1).take_while(|z| hidden(way * z)).count() as f32 * 0.1;
+    to(1.0).min(to(-1.0))
+}
+
+/// A smoke wall and a box grow as a whole: no gaps open in them, and they get
+/// little shorter than ones that stay.
+#[test]
+fn walls_and_boxes_stay_in_one_piece() {
+    let half_extents = Vec3::new(2.0, 1.5, 4.0);
+    let sources = [
+        (
+            CloudSource::Line {
+                end: Vec3::new(0.0, 0.05, 3.0),
+            },
+            6.0,
+        ),
+        (
+            CloudSource::Line {
+                end: Vec3::new(0.0, 0.05, 5.5),
+            },
+            11.0,
+        ),
+        (CloudSource::Box { half_extents }, 8.0),
+    ];
+    for (source, long) in sources {
+        for seed in [1, 2, 3] {
+            let stays = hides_across(source, long, None, seed, 6.0);
+            for age in [1.5, 2.0, 2.5, 3.0, 4.0, 6.0, 8.0, 11.0] {
+                let grows = hides_across(source, long, Some(WindGrowth::default()), seed, age);
+                assert!(
+                    grows > stays - 0.9,
+                    "{source:?}, seed {seed}, {age} s: {grows:.1} m, not {stays:.1}"
+                );
+            }
+        }
+    }
+}
+
+/// A grid that's too small for a smoke wall leaves some of it out, and does no
+/// harm.
+#[test]
+fn a_wall_may_be_longer_than_its_grid() {
+    let mut config = config();
+    config.tuning.wind_grid_dims = UVec3::new(20, 12, 24);
+    for end in [Vec3::new(9.0, 0.0, 9.0), Vec3::new(-14.0, 1.0, 2.0)] {
+        let mut smokes = Smokes::new(config.clone(), FlatGround::default());
+        smokes.wind(BREEZE, 0);
+        smokes.pop(CloudSpec {
+            source: CloudSource::Line { end },
+            wind_growth: Some(WindGrowth::default()),
+            ..spec(Vec3::ZERO)
+        });
+        for t in (0..tick(18.0)).step_by(16) {
+            smokes.advance(t);
+            let there = smokes.view(t).clouds().count();
+            assert!(there == 1 || t < tick(0.5), "{end} at tick {t}");
+        }
+    }
+}
+
 /// Counts what a level is asked.
 struct Counted<L>(L, AtomicU32);
 
