@@ -175,7 +175,8 @@ versions) are marked **results**.
     on 48 % instead of 33 % at the cheapest dial step. Wider things hardly
     change.
   - Nothing changes without MSAA, and no results change. On an Apple M4 it
-    costs nothing measurable at 1080p, and 0.07 ms a frame close up at 4K.
+    costs nothing measurable at 1080p. Close up at 4K it's 0.07 ms a frame for
+    volumetric smoke, and 0.7 % of the frame time for faceted smoke.
 - Fires and shockwaves show if they go off a little under the ground. Only the
   surface of a terrain is solid to them, or of a floor or a crate made of a
   mesh (`SmokeObstacle`, `VoxelObstacles::from_triangles`). The voxels right

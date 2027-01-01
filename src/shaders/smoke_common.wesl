@@ -186,8 +186,9 @@ fn ray_aabb(ro: vec3<f32>, inv_rd: vec3<f32>, bmin: vec3<f32>, bmax: vec3<f32>) 
 // over those things.
 //
 // The reads are written out because in a loop each waits for the one before:
-// close up at 4K on an Apple M4 that cost 0.3 ms a frame more than reading one
-// sample, and this 0.07. With 2 samples the second is read three times.
+// with volumetric smoke close up at 4K on an Apple M4, that cost 0.3 ms a
+// frame more than reading one sample, and this 0.07. With 2 samples the second
+// is read three times.
 @if(MULTISAMPLED)
 fn farthest_depth(depth: texture_depth_multisampled_2d, px: vec2<i32>) -> f32 {
     let last = i32(textureNumSamples(depth)) - 1;
