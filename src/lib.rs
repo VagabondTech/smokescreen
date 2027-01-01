@@ -857,6 +857,19 @@ pub struct SmokeCamera {
     /// where the far side alone allows a half. Off, the far side of the
     /// farthest smoke's box decides, as in 0.1. On by default.
     pub measured_depth: bool,
+    /// With MSAA, draw smoke and fires only onto those of a pixel's samples
+    /// that lie behind where they begin. So thin things in front of a smoke,
+    /// such as a wire, a fence or a far player's limbs, stay whole, and edges
+    /// there are as smooth as they are without one. On by default.
+    ///
+    /// Off, up to a pixel of smoke covers the edges of whatever stands in
+    /// front of it, and what's thinner than that disappears. It saves a pass
+    /// over the camera's multisampled texture on every frame with smoke or a
+    /// fire in view: about 0.3 ms at 1080p on an Apple M4, and 0.9 ms at 4K.
+    /// While something transparent is in view, that pass is due anyway.
+    ///
+    /// Without MSAA this does nothing.
+    pub exact_edges: bool,
 }
 
 /// Fraction of the camera resolution (per axis) the volumetric smoke is
@@ -913,6 +926,7 @@ impl SmokeCamera {
             volumetric: None,
             facets: None,
             measured_depth: true,
+            exact_edges: true,
         }
     }
 
@@ -3570,6 +3584,11 @@ mod tests {
         let registry = app.world().resource::<AppTypeRegistry>().clone();
         let smoke: Smoke = from_reflect_with_fallback(&partial, app.world_mut(), &registry.read());
         assert_eq!((smoke.density, smoke.lifetime, smoke.tint), (0.3, None, Color::WHITE));
+        let mut partial = DynamicStruct::default();
+        partial.set_represented_type(Some(SmokeCamera::type_info()));
+        partial.insert("quality", SmokeCamera::LOW.quality);
+        let camera: SmokeCamera = from_reflect_with_fallback(&partial, app.world_mut(), &registry.read());
+        assert_eq!(camera, SmokeCamera::LOW);
     }
 
     #[test]

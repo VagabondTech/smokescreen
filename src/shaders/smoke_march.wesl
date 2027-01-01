@@ -82,7 +82,7 @@
 // nothing up to the sample it lands on) counts as cloud the noise took.
 
 import package::shaders::smoke_common::{
-    SmokeGlobals, SmokeSlot, SmokeView, MAX_SLOTS, PI, STYLE_FACETED,
+    SmokeGlobals, SmokeSlot, SmokeView, FLAG_EXACT_EDGES, MAX_SLOTS, PI, STYLE_FACETED,
     farthest_depth, hg_phase, ray_aabb, interleaved_gradient_noise, remap, sstep
 };
 
@@ -104,6 +104,10 @@ import package::shaders::smoke_common::{
 const OPAQUE_BELOW: f32 = 0.01;
 @else
 const OPAQUE_BELOW: f32 = 0.05;
+
+// The smoke a ray meets begins where it first leaves less than this share of
+// the scene to see (`not_begun`).
+const NOT_YET: f32 = 0.95;
 
 // Room for the smokes one ray meets, in the march that adds them up.
 @if(RAY_SMOKES_8)
@@ -128,6 +132,26 @@ const RAY_SMOKES: u32 = MAX_SLOTS;
 // frames the camera measures (`view.params.w`): `smoke_depth.wesl` counts it
 // for the resolution the march runs at.
 @group(0) @binding(9) var depth_out: texture_storage_2d<r32float, write>;
+// With exact edges (`FLAG_EXACT_EDGES`), as the depth buffer holds them: x: how
+// far off the scene is that a ray was marched up to, y: where its smoke begins,
+// or 0 without any. The composite goes by them.
+@group(0) @binding(10) var edges_out: texture_storage_2d<rg32float, write>;
+
+// Writes down what one ray found. `seen` is for `depth_out`, `edges` for
+// `edges_out`. With exact edges an opaque ray also brings along where its smoke
+// begins, as less than 0 in place of the scene's share, which is 0. Close up
+// most rays are opaque, and the composite then needn't read `edges_out`.
+fn store(px: vec2<u32>, smoke: vec4<f32>, seen: f32, edges: vec2<f32>) {
+    let exact = (view.facet.w & FLAG_EXACT_EDGES) != 0u;
+    let share = select(smoke.a, -edges.y, exact && smoke.a <= 0.0);
+    textureStore(smoke_out, px, vec4<f32>(smoke.rgb, share));
+    if (view.params.w != 0u) {
+        textureStore(depth_out, px, vec4<f32>(seen));
+    }
+    if (exact) {
+        textureStore(edges_out, px, vec4<f32>(edges, 0.0, 0.0));
+    }
+}
 
 // A ray's sample sequence (see the top of the file). Without growth it is
 // arithmetic: t_k = t_0 + k·b. Between jumps a ray steps by the recurrence
@@ -333,6 +357,18 @@ fn sample_smoke(
     return out;
 }
 
+// Whether the smoke a ray has met so far hides next to nothing. With
+// NOISE_FILLED it also begins once the ray has met as much of the rule's cloud
+// as is filled back in.
+fn not_begun(transmittance: f32, rule: vec4<f32>) -> bool {
+    @if(NOISE_FILLED) {
+        return transmittance > NOT_YET && rule.w <= globals.fairness.y;
+    }
+    @else {
+        return transmittance > NOT_YET;
+    }
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
     let px = view.rect.xy + gid.xy;
@@ -400,10 +436,7 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     if (count == 0u) {
-        textureStore(smoke_out, px, vec4<f32>(0.0, 0.0, 0.0, 1.0));
-        if (view.params.w != 0u) {
-            textureStore(depth_out, px, vec4<f32>(0.0));
-        }
+        store(px, vec4<f32>(0.0, 0.0, 0.0, 1.0), 0.0, vec2<f32>(raw_depth, 0.0));
         return;
     }
 
@@ -437,6 +470,9 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
     // scene still showed through. Carrying it cost nothing measurable on an
     // Apple M4; it is written out only on frames the camera measures.
     var seen = 0.0;
+    // Where the step starts in which the smoke begins: what's nearer stands in
+    // front of it. On a ray that meets less smoke than that, its last step.
+    var front = 0.0;
 
     // With SINGLE_SMOKE every ray that gets here meets exactly one smoke.
     @if(SINGLE_SMOKE) let one = true;
@@ -452,10 +488,7 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
         var k = seq_first(seq, max(drawn.x, t_begin));
         var t = seq_t(seq, k);
         if (t_stop <= t) {
-            textureStore(smoke_out, px, vec4<f32>(0.0, 0.0, 0.0, 1.0));
-            if (view.params.w != 0u) {
-                textureStore(depth_out, px, vec4<f32>(0.0));
-            }
+            store(px, vec4<f32>(0.0, 0.0, 0.0, 1.0), 0.0, vec2<f32>(raw_depth, 0.0));
             return;
         }
         loop {
@@ -489,6 +522,7 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
                 continue;
             }
+            front = select(front, t, not_begun(transmittance, rule));
             if (smp.sigma > 0.0) {
                 seen = select(seen, t + dt, transmittance > 0.2);
                 // Energy-conserving integration over the step (Hillaire 2015).
@@ -585,6 +619,7 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
                 continue;
             }
+            front = select(front, t, not_begun(transmittance, rule));
             if (sigma_t > 0.0) {
                 seen = select(seen, t + dt, transmittance > 0.2);
                 let step_t = exp(-sigma_t * span);
@@ -611,8 +646,8 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
         radiance /= 1.0 - transmittance;
         transmittance = 0.0;
     }
-    textureStore(smoke_out, px, vec4<f32>(radiance * view.march.x, transmittance));
-    if (view.params.w != 0u) {
-        textureStore(depth_out, px, vec4<f32>(seen));
-    }
+    // A point `t` along the ray is as deep as `near / t` in the depth buffer.
+    let near = distance(near_point.xyz / near_point.w, ro);
+    let raw_front = select(near / max(front, 1e-3), 0.0, transmittance > 0.999);
+    store(px, vec4<f32>(radiance * view.march.x, transmittance), seen, vec2<f32>(raw_depth, raw_front));
 }

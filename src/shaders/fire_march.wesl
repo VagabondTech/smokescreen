@@ -28,8 +28,8 @@
 // frame.
 
 import package::shaders::smoke_common::{
-    SmokeGlobals, SmokeSlot, SmokeView, FLAG_AS_SHOWN, STOPPED, STYLE_FACETED, farthest_depth, ray_aabb,
-    interleaved_gradient_noise, remap, sstep
+    SmokeGlobals, SmokeSlot, SmokeView, FLAG_AS_SHOWN, FLAG_EXACT_EDGES, STOPPED, STYLE_FACETED, farthest_depth,
+    ray_aabb, interleaved_gradient_noise, remap, sstep
 };
 
 // `render/fire.rs`: `GpuFire`.
@@ -72,9 +72,22 @@ struct Fire {
 @group(0) @binding(8) var<uniform> globals: SmokeGlobals;
 @group(0) @binding(9) var lit_atlas: texture_3d<f32>;
 @group(0) @binding(10) var open_atlas: texture_3d<f32>;
+// With exact edges, as `smoke_march.wesl` writes them for the smokes: how far
+// off the scene is, and where the fire begins.
+@group(0) @binding(11) var edges_out: texture_storage_2d<rg32float, write>;
+
+// Writes down what one ray found.
+fn store(px: vec2<u32>, shown: vec4<f32>, edges: vec2<f32>) {
+    textureStore(fire_out, px, shown);
+    if ((view.facet.w & FLAG_EXACT_EDGES) != 0u) {
+        textureStore(edges_out, px, vec4<f32>(edges, 0.0, 0.0));
+    }
+}
 
 // A ray ends once less than this share of the scene shows through.
 const OPAQUE_BELOW: f32 = 0.03;
+// The fire begins where it first leaves less than this share to see.
+const NOT_YET: f32 = 0.95;
 
 // The most steps through each smoke before the fire. They're no shorter than
 // its voxels, and end where it's drawn opaque: `OPAQUE_BELOW` in
@@ -262,7 +275,7 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
     let t_end = min(hit.y, t_scene);
     let stopped = select(0.0, STOPPED, view.params.y != 0u && t_scene < hit.y);
     if (t_end <= t) {
-        textureStore(fire_out, px, vec4<f32>(0.0, 0.0, 0.0, 1.0 + stopped));
+        store(px, vec4<f32>(0.0, 0.0, 0.0, 1.0 + stopped), vec2<f32>(raw_depth, 0.0));
         return;
     }
 
@@ -288,6 +301,8 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
     var colour = vec3<f32>(0.0);
     // How far off what's seen of it is, each part by how much it shows.
     var far = 0.0;
+    // Where it begins.
+    var front = 0.0;
     for (var i = 0u; i < view.params.x; i++) {
         if (t >= t_end || through < OPAQUE_BELOW) {
             break;
@@ -365,13 +380,14 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
         let seen = mix(shade, fire_colour(hot), burning);
 
         let kept = exp(-thick * now.extinction * min(dt, t_end - t) * select(1.0, 0.8 - 0.55 * now.after, burning < 0.5));
+        front = select(front, t, through > NOT_YET);
         colour += through * (1.0 - kept) * seen;
         far += through * (1.0 - kept) * t;
         through *= kept;
         t += dt;
     }
     if (through > 0.999) {
-        textureStore(fire_out, px, vec4<f32>(0.0, 0.0, 0.0, 1.0 + stopped));
+        store(px, vec4<f32>(0.0, 0.0, 0.0, 1.0 + stopped), vec2<f32>(raw_depth, 0.0));
         return;
     }
     let clear = past_smokes(ro, rd, inv_rd, far / (1.0 - through), jitter);
@@ -386,5 +402,6 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     // How far off the scene is makes no difference to an opaque one.
     let shows = 1.0 - (1.0 - through) * clear + select(stopped, 0.0, opaque);
-    textureStore(fire_out, px, vec4<f32>(colour * clear, shows));
+    let near = distance(near_point.xyz / near_point.w, ro);
+    store(px, vec4<f32>(colour * clear, shows), vec2<f32>(raw_depth, near / max(front, 1e-3)));
 }

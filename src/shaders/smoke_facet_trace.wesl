@@ -2,11 +2,12 @@
 // smoke's rectangle, and blend over the scene. Opaque, except for a thin
 // anti-aliasing fringe outside the silhouette, which only ever adds smoke.
 // (Reduced resolutions use the coarse, classify, retrace and composite passes
-// instead.)
+// instead.) With EXACT_EDGES it goes only onto those of a pixel's samples that
+// lie behind its surface (see `smoke_composite.wesl`).
 
-import package::shaders::smoke_common::{FLAG_DEBUG_SILHOUETTE, farthest_depth};
+import package::shaders::smoke_common::{Drawn, FLAG_DEBUG_SILHOUETTE, SKY, depth_samples, drawn, farthest};
 import package::shaders::smoke_facets::{
-    view, depth_texture, trace_all, pixel_ray, scene_distance, shade, inside_slot, whiteout
+    view, depth_texture, trace_all, pixel_ray, raw_depth_at, scene_distance, shade, inside_slot, whiteout
 };
 
 struct FullscreenOutput {
@@ -35,21 +36,22 @@ fn finish(light: vec3<f32>) -> vec3<f32> {
 }
 
 @fragment
-fn fragment(in: FullscreenOutput) -> @location(0) vec4<f32> {
+fn fragment(in: FullscreenOutput) -> Drawn {
     let target_px = vec2<i32>(floor(in.position.xy));
     let local = vec2<f32>(target_px) - view.viewport.xy + 0.5;
     let ray = pixel_ray(local);
 
     let inside = inside_slot(ray.ro);
     if (inside >= 0) {
-        return vec4<f32>(finish(whiteout(u32(inside))), 1.0);
+        return drawn(vec4<f32>(finish(whiteout(u32(inside))), 1.0), SKY, 1.0);
     }
 
-    let raw_depth = farthest_depth(depth_texture, target_px);
-    let t_scene = scene_distance(local, ray.rd, raw_depth);
+    let samples = depth_samples(depth_texture, target_px);
+    let t_scene = scene_distance(local, ray.rd, farthest(samples));
     let hit = trace_all(ray.ro, ray.rd, 0.0, t_scene, view.facet_f.y, view.facet_f.x, 0.0, view.facet.y);
     if (hit.trace.hit) {
-        return vec4<f32>(finish(shade(hit.slot, ray.ro + ray.rd * hit.trace.t, ray.rd)), 1.0);
+        let color = finish(shade(hit.slot, ray.ro + ray.rd * hit.trace.t, ray.rd));
+        return drawn(vec4<f32>(color, 1.0), samples, raw_depth_at(local, hit.trace.t));
     }
     // Anti-aliasing: a miss that passed within half a pixel of the surface.
     let coverage = clamp(0.5 - hit.trace.near_ratio, 0.0, 1.0);
@@ -57,5 +59,5 @@ fn fragment(in: FullscreenOutput) -> @location(0) vec4<f32> {
         discard;
     }
     let color = finish(shade(hit.near_slot, ray.ro + ray.rd * hit.trace.near_t, ray.rd));
-    return vec4<f32>(color * coverage, coverage);
+    return drawn(vec4<f32>(color * coverage, coverage), samples, raw_depth_at(local, hit.trace.near_t));
 }

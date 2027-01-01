@@ -21,7 +21,7 @@ use crate::{
 
 /// `smoke_common.wesl`: what a fire's march writes is already as the screen
 /// shows it, so the composite leaves its brightness alone.
-const FLAG_AS_SHOWN: u32 = 16;
+pub(super) const FLAG_AS_SHOWN: u32 = 16;
 
 /// `fire_march.wesl`'s `Fire`. In the internal frame.
 #[derive(ShaderType, Clone, Copy)]
@@ -154,6 +154,8 @@ pub(super) struct FireUniforms {
 #[derive(Component)]
 pub(super) struct ViewFires {
     msaa: bool,
+    /// How they're drawn only onto the samples behind where they begin, if so.
+    exact: Option<ExactEdges>,
     march: CachedComputePipelineId,
     smooth: CachedComputePipelineId,
     composite: OverlayPipelines,
@@ -172,6 +174,12 @@ impl ViewFires {
     pub(super) fn smooth_count(&self) -> usize {
         self.draws.iter().filter(|draw| draw.smooth.is_some()).count()
     }
+
+    /// Whether their marches write down where each of them begins.
+    #[cfg(test)]
+    pub(super) fn edges(&self) -> bool {
+        self.draws.iter().all(|draw| draw.edges.is_some())
+    }
 }
 
 struct FireDraw {
@@ -180,6 +188,8 @@ struct FireDraw {
     /// That with its grain evened out, where it is. The composite reads this
     /// one then.
     smooth: Option<CachedTexture>,
+    /// With exact edges, where the fire begins along each ray.
+    edges: Option<CachedTexture>,
     way: TextureView,
     fire_offset: u32,
     view_offset: u32,
@@ -225,6 +235,7 @@ pub(super) fn init_fire(
                     uniform_buffer::<GpuGlobals>(false),
                     texture_3d(TextureSampleType::Float { filterable: true }),
                     texture_3d(TextureSampleType::Float { filterable: true }),
+                    texture_storage_2d(TextureFormat::Rg32Float, StorageTextureAccess::WriteOnly),
                 ),
             ),
         )
@@ -354,16 +365,9 @@ pub(super) fn prepare_fires(
                 return None;
             }
             seen.sort_by(|(.., a), (.., b)| b.total_cmp(a));
-            let composite = [msaa.samples(), 1].map(|samples| {
-                let key = OverlayKey {
-                    kind: OverlayKind::Composite,
-                    msaa: msaa_on,
-                    samples,
-                    hdr: camera.hdr,
-                    format: view.target_format,
-                };
-                specialized.specialize(&pipeline_cache, &specializer, key)
-            });
+            let overlays = specializer.camera(view, camera, settings, msaa);
+            let exact = overlays.exact.is_some();
+            let composite = specializer.pipelines(&mut specialized, &pipeline_cache, OverlayKind::Composite, &overlays);
             // The angle of one of the screen's pixels.
             let pixel = 2.0 / (eye.zoom * eye.size.y as f32);
             let draws = seen
@@ -390,19 +394,21 @@ pub(super) fn prepare_fires(
                     uniform.rect = rect;
                     (uniform.params.x, uniform.params.y) = (MOST_STEPS, even_out as u32);
                     uniform.facet.w = if camera.hdr { 0 } else { FLAG_AS_SHOWN };
+                    if exact {
+                        uniform.facet.w |= FLAG_EXACT_EDGES;
+                    }
                     // Its far side: as far past where it was lit as the box
                     // around it goes.
                     let (lo, hi) = way.bounds;
                     let past = (way.middle - lo).max(hi - way.middle).length();
                     (uniform.facet_f.x, uniform.facet_f.y) = (away + past, pixel * divisor);
-                    let mut texture = |label| {
-                        let size = eye.low(divisor);
-                        cached_texture(&mut texture_cache, &device, label, size, TextureFormat::Rgba16Float)
-                    };
+                    let mut texture =
+                        |label, format| cached_texture(&mut texture_cache, &device, label, eye.low(divisor), format);
                     let size = UVec2::new(rect.z, rect.w) - UVec2::new(rect.x, rect.y);
                     Some(FireDraw {
-                        marched: texture("fire"),
-                        smooth: even_out.then(|| texture("fire_smooth")),
+                        marched: texture("fire", TextureFormat::Rgba16Float),
+                        smooth: even_out.then(|| texture("fire_smooth", TextureFormat::Rgba16Float)),
+                        edges: exact.then(|| texture("fire_edges", TextureFormat::Rg32Float)),
                         way: ways.0.get(fire.id)?.clone(),
                         fire_offset,
                         view_offset: uniforms.views.push(&uniform),
@@ -413,6 +419,7 @@ pub(super) fn prepare_fires(
                 .collect();
             Some(ViewFires {
                 msaa: msaa_on,
+                exact: overlays.exact,
                 march,
                 smooth,
                 composite,
@@ -450,6 +457,7 @@ pub(super) fn fire_pass(
     let msaa = fires.msaa as usize;
     // Into the same target as the smokes: see `smoke_pass`.
     let resolved = fires.msaa
+        && fires.exact.is_none()
         && transparent_phases
             .get(&extracted_view.retained_view_entity)
             .is_none_or(|phase| phase.items.is_empty());
@@ -473,7 +481,6 @@ pub(super) fn fire_pass(
     let diagnostics = diagnostics.as_deref();
     let march_layout = pipeline_cache.get_bind_group_layout(&pipelines.march.layouts[msaa]);
     let smooth_layout = pipeline_cache.get_bind_group_layout(&pipelines.smooth.layouts[msaa]);
-    let composite_layout = pipeline_cache.get_bind_group_layout(&specializer.composite_layouts[msaa]);
     let groups: Vec<_> = fires
         .draws
         .iter()
@@ -495,12 +502,17 @@ pub(super) fn fire_pass(
                     globals.clone(),
                     &gpu.lit_view,
                     &gpu.open_view,
+                    draw.edges.as_ref().map_or(&gpu.edges_unused, |t| &t.default_view),
                 )),
             );
-            let composite = device.create_bind_group(
+            let composite = composite_bind_group(
                 "fire_composite",
-                &composite_layout,
-                &BindGroupEntries::sequential((view_binding.clone(), depth_view, smooth.unwrap_or(marched))),
+                &device,
+                &pipeline_cache,
+                &specializer,
+                fires.msaa,
+                (view_binding.clone(), depth_view, smooth.unwrap_or(marched)),
+                draw.edges.as_ref(),
             );
             let smooth = smooth.map(|smooth| {
                 device.create_bind_group(
@@ -536,7 +548,7 @@ pub(super) fn fire_pass(
 
     let span = diagnostics.time_span(ctx.command_encoder(), "fire_composite");
     {
-        let mut pass = overlay_pass!(ctx, target, resolved, "fire_composite");
+        let mut pass = overlay_pass!(ctx, target, resolved, fires.exact, depth_view, "fire_composite");
         pass.set_pipeline(composite);
         for (draw, (.., group)) in fires.draws.iter().zip(&groups) {
             let s = draw.scissor;
