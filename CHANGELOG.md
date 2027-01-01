@@ -14,9 +14,11 @@ versions) are marked **results**.
   - For a level made of `SmokeObstacle` meshes, set
     `SmokePlugin::wind_round_obstacles`. It's off by default, and then nothing
     takes longer or more memory than before.
-  - On, it takes about 40 ms on an Apple M4 for a level of 60 × 9 × 60 m and
-    0.5 s for 120 × 18 × 120 m, in the background, each time the level is
-    built. It keeps 2 MB and 15 MB for those.
+  - On, it takes 40 to 65 ms on an Apple M4 for a level of 60 × 9 × 60 m, and
+    0.4 to 1 s for 120 × 18 × 120 m, in the background. It keeps 2 MB and 15 MB
+    for those. A level of 256 × 32 × 256 m takes 4 to 11 s, and 0.7 GB while it
+    works. When a marked mesh moves, smoke doesn't wait for it: the wind blows
+    as it did until the new one is ready.
   - Every machine gets the same, bit for bit. A `Level` of your own can answer
     with a `Wind`. One that doesn't says the wind is the same everywhere.
   - In the demo V switches the wind on and off, and R turns it. Streaks of air

@@ -274,7 +274,14 @@ cargo run --example presets                 # every preset and look; also basic,
   the coarser grid in the opposite order: rows let the compiler use wide
   registers, and conjugate gradients need it to be the same from either side.
   Stopping sooner (`CLOSE` at 1e-2) saves a quarter of the time, and leaves
-  the wind 4 to 5 % off in places. One settling a cycle instead of two is slower.
+  the wind 4 to 5 % off in places. One settling a cycle instead of two is
+  slower. It takes 12 steps in the test level, 20 in a town and the full 40 in
+  a large building of rooms with thin walls: judge a speed-up on all three.
+- On a large level the wind takes ten times as long as the voxels. So
+  `WindBuild` (`src/obstacles.rs`) gives smoke a moved mesh's voxels at once,
+  with the wind there was, and works out one wind at a time behind them. Only
+  the first level waits for its wind, so that whoever sees a `SmokeLevel` has
+  both (`new_voxels_dont_wait_for_their_wind`).
 - The demo's parts that come with the wind each get a switch: a key, a button
   for phones, and a setting (`SMOKE_DEMO_WIND`). Scripted captures have them
   off unless the setting asks, so that the README's clips and figures stay

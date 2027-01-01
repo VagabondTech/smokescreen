@@ -20,9 +20,11 @@ const WIDE: i32 = 2;
 /// fast as that, which a narrow gap in a long wall can get near.
 const STEPS: f32 = 4096.0;
 /// Solving stops once what's left to put right is this much of what there was
-/// to begin with. Air then goes the right way to three decimals.
+/// to begin with. That leaves the wind 1 % off at worst, and mostly far less.
 const CLOSE: f32 = 1e-3;
-/// It takes about a dozen steps to get there, whatever the size of the level.
+/// Or after this many steps. In the open it takes about 12 to get there, in a
+/// town 20. One large building full of rooms takes more than these, and is left
+/// 2 % off for 99 in 100 points.
 const MOST_STEPS: usize = 40;
 
 /// How wind goes through a level: round a building, over a wall, in at one door
@@ -56,11 +58,16 @@ impl Wind {
     ///
     /// Leave some open ground round the buildings, as at the edges of the
     /// region it blows as if nothing were there: with six metres of it the
-    /// wind among them is right to about 3 %. A region of 60 × 9 × 60 m takes
-    /// about 40 ms on an Apple M4 and 2 MB, and one of 120 × 18 × 120 m 0.5 s
-    /// and 15 MB. Like a [`VoxelObstacles`](crate::VoxelObstacles) it panics
-    /// if the region isn't finite, if the voxel size isn't above 0, or if it
-    /// has more than 2^32 - 1 voxels.
+    /// wind among them is right to about 3 %.
+    ///
+    /// On an Apple M4, 60 × 9 × 60 m take 40 to 65 ms, 120 × 18 × 120 m 0.4 to
+    /// 1 s and 256 × 32 × 256 m 4 to 11 s: the more walls and rooms, the
+    /// longer. It keeps 2, 15 and 120 MB for those, and needs six times as much
+    /// while it works.
+    ///
+    /// Like a [`VoxelObstacles`](crate::VoxelObstacles) it panics if the region
+    /// isn't finite, if the voxel size isn't above 0, or if it has more than
+    /// 2^32 - 1 voxels.
     pub fn new(level: &dyn Level, units: Units, min: Vec3, max: Vec3, voxel_size: f32) -> Self {
         Self::through(level, units, Lattice::around(min, max, voxel_size))
     }

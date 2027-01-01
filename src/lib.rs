@@ -216,10 +216,12 @@ pub struct SmokePlugin {
     /// [`Level::air`] to answer with. Off by default, as nothing in this crate
     /// needs it yet: it's for a game's own dust, leaves and flags.
     ///
-    /// On, each build of the level takes longer, still in the background: by
-    /// about 40 ms for 60 × 9 × 60 m on an Apple M4, and by 0.5 s for 120 ×
-    /// 18 × 120 m. That's whenever a marked mesh moves too. For a
-    /// [`SmokeLevel`] of your own, call [`VoxelObstacles::with_wind`] yourself.
+    /// On, the first level takes longer, still in the background. On an Apple
+    /// M4 that's 40 to 65 ms more for 60 × 9 × 60 m, and 0.4 to 1 s more for
+    /// 120 × 18 × 120 m. For 256 × 32 × 256 m it's 4 to 11 s, and 0.7 GB while
+    /// it works. Once a marked mesh moves, smoke doesn't wait for the wind: it
+    /// blows as it did until the new one is ready. For a [`SmokeLevel`] of your
+    /// own, call [`VoxelObstacles::with_wind`] yourself.
     pub wind_round_obstacles: bool,
 }
 

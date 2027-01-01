@@ -839,15 +839,22 @@ impl VoxelObstacles {
 
     /// Works out how wind goes through the level ([`Wind`]), and from then on
     /// [`Level::air`] answers with that. Do it once, as the level loads and off
-    /// the main thread: 60 × 9 × 60 m take about 40 ms on an Apple M4, and
-    /// 120 × 18 × 120 m take 0.5 s. It keeps 12 bytes for every 2 × 2 × 2
-    /// voxels, 2 MB and 15 MB for those.
+    /// the main thread: 60 × 9 × 60 m take 40 to 65 ms on an Apple M4, but a
+    /// large level takes seconds ([`Wind::new`] has the figures). It keeps 12
+    /// bytes for every 2 × 2 × 2 voxels.
     ///
     /// `units` are the ones it was built in. Leave some open ground round the
     /// buildings, as at the edges it blows as if nothing were there.
     pub fn with_wind(mut self, units: Units) -> Self {
-        self.wind = Some(Arc::new(Wind::through(&self, units, self.lattice())));
+        self.wind = Some(Arc::new(self.wind_through(units)));
         self
+    }
+
+    /// The same, for the plugin to keep beside them: it lets smoke have new
+    /// voxels before their wind is worked out.
+    #[doc(hidden)]
+    pub fn wind_through(&self, units: Units) -> Wind {
+        Wind::through(self, units, self.lattice())
     }
 
     /// Voxelise triangles (a level's render or collision mesh, in the

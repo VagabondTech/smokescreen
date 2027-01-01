@@ -438,7 +438,7 @@ fn drift(
 }
 ```
 
-For a level you make yourself, call `with_wind` on its voxels, once, off the main thread: `VoxelObstacles::from_level(…).with_wind(Units::METRES_Y_UP)`. It takes about 40 ms for 60 × 9 × 60 m on an Apple M4. The bytes of `to_bytes` don't hold it: call it again after `from_bytes`. Without it `air` gives back the wind as it is, indoors too. Leave some open ground round the buildings.
+For a level you make yourself, call `with_wind` on its voxels, once, off the main thread: `VoxelObstacles::from_level(…).with_wind(Units::METRES_Y_UP)`. It takes 40 to 65 ms for 60 × 9 × 60 m on an Apple M4, but 4 to 11 s and 0.7 GB for 256 × 32 × 256 m. The bytes of `to_bytes` don't hold it: call it again after `from_bytes`. Without it `air` gives back the wind as it is, indoors too. Leave some open ground round the buildings.
 
 ### A glTF level
 
