@@ -1,14 +1,17 @@
 //! Level geometry from meshes: mark the level's entities with
 //! [`SmokeObstacle`] and the plugin voxelises their meshes into the
 //! [`SmokeLevel`](crate::SmokeLevel) on a background thread, whenever one is
-//! added, moved or removed.
+//! added, moved or removed. If it's asked for, how wind goes round them
+//! follows, on a background thread too.
+
+use std::sync::Arc;
 
 use bevy::{
     mesh::{Indices, Mesh, PrimitiveTopology, VertexAttributeValues},
     prelude::*,
     tasks::{AsyncComputeTaskPool, Task, futures::check_ready},
 };
-use smokescreen::VoxelObstacles;
+use smokescreen::{Level, Units, VoxelObstacles, Wind};
 
 use crate::{
     SmokeConfig, SmokeLevel,
@@ -35,22 +38,85 @@ use crate::{
 /// a box for a raised floor with open air below it. Where triangles face
 /// inwards (a room made of one box seen from inside), or a wall is a single
 /// upright sheet, smoke stops up to half a voxel short of the surface.
+///
+/// [`SmokePlugin::wind_round_obstacles`](crate::SmokePlugin::wind_round_obstacles)
+/// also works out how wind goes round them.
 #[derive(Component, Clone, Copy, Debug, Default, Reflect)]
 #[reflect(Component, Default, Debug)]
 pub struct SmokeObstacle;
 
 #[derive(Resource, Default)]
 pub(crate) struct ObstacleBuild {
-    task: Option<Task<Option<VoxelObstacles>>>,
+    task: Option<Task<VoxelObstacles>>,
     dirty: bool,
+    wind: WindBuild,
 }
 
 impl ObstacleBuild {
-    /// Marked meshes are loading or being voxelised. Until the first level
-    /// exists, new smokes wait for it, so they don't spread through walls
-    /// that are about to.
+    /// Marked meshes are loading or being voxelised, or the wind round them is
+    /// being worked out. Until the first level exists, new smokes wait for it,
+    /// so they don't spread through walls that are about to.
     pub(crate) fn pending(&self) -> bool {
-        self.task.is_some() || self.dirty
+        self.task.is_some() || self.dirty || self.wind.task.is_some()
+    }
+}
+
+/// The wind round the marked meshes, if the plugin is to work it out. On a
+/// large level that takes far longer than the voxels do. So the first level
+/// waits for it, and has both, but once a mesh has moved its new voxels go in
+/// at once: until the new wind is there, it blows as it did.
+#[derive(Default)]
+struct WindBuild {
+    /// The newest of each.
+    voxels: Option<Arc<VoxelObstacles>>,
+    wind: Option<Arc<Wind>>,
+    task: Option<Task<Wind>>,
+    /// Nobody has started on the newest voxels' wind yet.
+    due: bool,
+}
+
+impl WindBuild {
+    /// Takes in voxels that have just been made, and a wind that is ready. If
+    /// there was either, this is the level now.
+    fn update(&mut self, voxels: Option<VoxelObstacles>, units: Units) -> Option<SmokeLevel> {
+        let mut new = false;
+        if let Some(voxels) = voxels {
+            (self.voxels, self.due, new) = (Some(Arc::new(voxels)), true, true);
+        }
+        if let Some(wind) = self.task.as_mut().and_then(check_ready) {
+            (self.wind, self.task, new) = (Some(Arc::new(wind)), None, true);
+        }
+        let voxels = self.voxels.clone()?;
+        // One at a time: a door makes new voxels for as long as it moves.
+        if self.due && self.task.is_none() {
+            let voxels = voxels.clone();
+            self.task = Some(AsyncComputeTaskPool::get().spawn(async move { voxels.wind_through(units) }));
+            self.due = false;
+        }
+        let wind = self.wind.clone()?;
+        new.then(|| SmokeLevel::new(WindyVoxels { voxels, wind }))
+    }
+}
+
+/// The marked meshes' voxels, and a wind that may still be the one from before
+/// some of them moved.
+struct WindyVoxels {
+    voxels: Arc<VoxelObstacles>,
+    wind: Arc<Wind>,
+}
+
+impl Level for WindyVoxels {
+    fn is_blocked(&self, center: Vec3, half_extent: f32) -> bool {
+        self.voxels.is_blocked(center, half_extent)
+    }
+    fn is_inside(&self, point: Vec3) -> bool {
+        self.voxels.is_inside(point)
+    }
+    fn air(&self, point: Vec3, wind: Vec3) -> Vec3 {
+        self.wind.at(point, wind)
+    }
+    fn ray_hit(&self, origin: Vec3, dir: Vec3, max_dist: f32) -> bool {
+        self.voxels.ray_hit(origin, dir, max_dist)
     }
 }
 
@@ -72,16 +138,19 @@ pub(crate) fn voxelise_obstacles(
     if !changed.is_empty() || removed.read().count() > 0 {
         build.dirty = true;
     }
-    if let Some(task) = build.task.as_mut() {
-        let Some(done) = check_ready(task) else {
-            return;
-        };
+    let voxels = build.task.as_mut().and_then(check_ready);
+    if voxels.is_some() {
         build.task = None;
-        if let Some(level) = done {
-            commands.insert_resource(SmokeLevel::new(level));
-        }
     }
-    if !build.dirty {
+    let level = if config.wind_round_obstacles {
+        build.wind.update(voxels, config.units)
+    } else {
+        voxels.map(SmokeLevel::new)
+    };
+    if let Some(level) = level {
+        commands.insert_resource(level);
+    }
+    if !build.dirty || build.task.is_some() {
         return;
     }
     if !warnings.warned(Mistake::ObstacleWithoutMesh)
@@ -135,7 +204,7 @@ pub(crate) fn voxelise_obstacles(
     let (voxel, up) = (config.world_voxel_size, config.units.up);
     build.task = Some(
         AsyncComputeTaskPool::get()
-            .spawn(async move { Some(VoxelObstacles::from_triangles(&triangles, voxel, voxel * 4.0, up)) }),
+            .spawn(async move { VoxelObstacles::from_triangles(&triangles, voxel, voxel * 4.0, up) }),
     );
 }
 
@@ -180,4 +249,61 @@ fn append_triangles(mesh: &Mesh, transform: &bevy::math::Affine3A, out: &mut Vec
         Err(_) => return false,
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use bevy::tasks::TaskPool;
+    use smokescreen::{BoxObstacles, ObstacleBox};
+
+    use super::*;
+
+    /// A door that moves changes the smoke's level at once. The wind round it
+    /// follows, and until it's there it blows as it did.
+    #[test]
+    fn new_voxels_dont_wait_for_their_wind() {
+        AsyncComputeTaskPool::get_or_init(TaskPool::default);
+        // Open ground with a wall across the wind, `x` metres along.
+        let wall = |x: f32| {
+            let wall = ObstacleBox::from_center_size(Vec3::new(x, 1.5, 0.0), Vec3::new(0.6, 3.0, 8.0));
+            let (lo, hi) = (Vec3::new(-12.0, -0.6, -12.0), Vec3::new(12.0, 6.0, 12.0));
+            VoxelObstacles::from_level(lo, hi, 0.3, &BoxObstacles::new(vec![wall]))
+        };
+        let blocked = |level: &SmokeLevel, x: f32| level.0.is_blocked(Vec3::new(x, 1.0, 0.0), 0.1);
+        // How much of the wind there is right behind a wall at `x`.
+        let behind = |level: &SmokeLevel, x: f32| level.0.air(Vec3::new(x + 0.7, 1.0, 0.0), Vec3::X).length();
+        let (mut build, units) = (WindBuild::default(), Units::METRES_Y_UP);
+        let wait = |build: &mut WindBuild| {
+            for _ in 0..2000 {
+                if let Some(level) = build.update(None, units) {
+                    return level;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            panic!("no wind was worked out");
+        };
+
+        // The first level has both, or there's none yet.
+        assert!(build.update(Some(wall(-6.0)), units).is_none());
+        let first = wait(&mut build);
+        assert!(blocked(&first, -6.0) && behind(&first, -6.0) < 0.5);
+        assert!(build.update(None, units).is_none(), "nothing new");
+
+        // It moves, and moves on before the wind is ready.
+        for x in [0.0, 6.0] {
+            let moved = build.update(Some(wall(x)), units).expect("the new voxels");
+            assert!(blocked(&moved, x) && !blocked(&moved, -6.0));
+            assert!(behind(&moved, 6.0) > 0.5, "the wind round {x} can't be known yet");
+        }
+        // Whatever was being worked out comes first, and then the newest.
+        let mut last = wait(&mut build);
+        while build.task.is_some() {
+            assert!(blocked(&last, 6.0));
+            last = wait(&mut build);
+        }
+        assert!(blocked(&last, 6.0) && behind(&last, 6.0) < 0.5 && behind(&last, -6.0) > 0.5);
+        assert!(!build.due);
+    }
 }

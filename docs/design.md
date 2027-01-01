@@ -47,9 +47,31 @@ They have to cover everywhere smoke can go: outside them is open air, without ev
 
 On one core of an Apple M4, at 0.3 m, `from_triangles` takes 0.07 s for hills 100 m square and 13 m high with 300,000 triangles, and 0.4 s for ones 256 m square with 1.1 million. Reading either back from bytes (2.3 and 14 MB) takes less than a millisecond. `from_level` over a `BoxObstacles` asks every box about every voxel, which is fine for a small level but not for a big one: in a region 8 m high, 176 boxes on 100 m take 0.4 s, and 1,471 on 256 m take 20 s, where the same boxes as triangles take 0.3 s. A browser gives Bevy no worker threads, so there the main thread does it in one go.
 
+**Wind, if the game asks for it.** `VoxelObstacles::with_wind`, or `SmokePlugin::wind_round_obstacles` for marked meshes, works out which way the air goes everywhere in the level, and `Level::air` answers with it (`smokescreen/src/wind.rs`). Nothing in the two crates asks yet.
+
+![Streaks of air in the demo](wind.jpg)
+
+*The demo's streaks of air, with the wind on (V). Left: it blows at the building and climbs its wall. Right: it blows along the building and bends round the pillar.*
+
+It's a simple model of air, on cells of 2 × 2 × 2 voxels. As much comes out of each cell as goes into it, and at the edges of the level it blows as it does over open ground. A face between two cells is as open as the voxels on either side leave it, in quarters, so a thin wall or a narrow door counts for what it is. That's solved for a wind along x and for one along z, with conjugate gradients and a multigrid cycle before each step. Any other wind is a blend of the two, so turning it costs nothing. What's missing is what real air does close behind a wall, where it breaks away and turns about.
+
+Cells start at every other voxel of the world, wherever the level's region does. Otherwise a door that moves at the far end of a map, and the region with it, would change the wind beside every wall: by more than a third of it at one point in a hundred.
+
+How long that takes, on one core of an Apple M4 that was busy with other work too:
+
+| Level | The test level | A town of hollow houses | One building full of rooms |
+|---|---|---|---|
+| 60 × 9 × 60 m | 37 ms, 12 steps | 45 ms, 18 steps | 65 ms, 27 steps |
+| 120 × 18 × 120 m | 0.41 to 0.48 s, 14 steps | 0.56 s, 22 steps | 1.0 s, 40 steps |
+| 256 × 32 × 256 m | | 3.8 s, 19 steps | 10.6 s, 40 steps |
+
+It stops at 40 steps, done or not. In a building of rooms 160 m wide that leaves the wind 2 % off for 99 in 100 points, and 6 % at worst, compared with one solved to the end. While it works it needs about 70 bytes a cell, 0.7 GB for the largest of those levels. Of that it keeps 12, or 120 MB: six numbers in 16 bits each, in steps of 1/4096 of the wind, up to eight times that. Asking about a point takes 16 ns. Air gets 1.65 times as fast as the wind in the test level, and 7.3 times in a gap 60 cm wide in a wall 120 m long and 24 m high.
+
+It wants some open ground round the buildings, and some sky above them. For 95 in 100 points among the buildings of the test level it was within 10 % of the wind with 1.2 m of ground round them, within 3 % with 6 m and within 0.5 % with 12 m. With 1.2 m of sky over the roof, which is what marked meshes get, it was off by about 8 % at head height by the same measure, and with 6 m by about 2 %. Right over the roof 1.2 m is too little: there the wind was 8 to 19 % off on average.
+
 **The level comes before the smokes.** A cloud keeps the shape it filled with. Smokes and blasts wait while the first level is being made from marked meshes. Holding players back is up to the game: keep the loading screen up until `SmokeLevel` exists.
 
-**When the map changes,** the old level stays in use until the new one is ready. A smoke that pops in between keeps the old map's walls, unless its fill is still running when the new level arrives: that fill starts over. So remove `SmokeLevel` along with the old map, and let nobody in, and no smoke pop, until it exists again. When a marked mesh moves in play, smokes that pop while the level is made again meet it where it was.
+**When the map changes,** the old level stays in use until the new one is ready. A smoke that pops in between keeps the old map's walls, unless its fill is still running when the new level arrives: that fill starts over. The wind, if it's asked for, can take far longer than the voxels. So they don't wait for it, but for the first level's: once a mesh has moved, the new voxels go in with the wind there was, and the new one follows (`WindBuild` in `src/obstacles.rs`). So remove `SmokeLevel` along with the old map, and let nobody in, and no smoke pop, until it exists again. When a marked mesh moves in play, smokes that pop while the level is made again meet it where it was.
 
 ## 1. Flood fill (`smokescreen`, a little each tick)
 

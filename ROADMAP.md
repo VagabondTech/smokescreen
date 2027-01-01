@@ -63,7 +63,23 @@ both).
 
 ## Next
 
-1. **Real GPUs.** Done on an Apple M4 (Metal): the showcase, the README's
+1. **Wind, growing smoke and fog.** One pull request each. Every part stays
+   off unless a game asks for it, and has a switch of its own in the demo.
+   - Wind is in. `VoxelObstacles::with_wind` works out how it goes round a
+     level, and `Level::air` says so. V switches it in the demo.
+   - Smoke that grows with it: it reaches further downwind, leaves smoke
+     behind, and goes in at doors. Each smoke says for itself whether it does,
+     and today's stays the default. It works outside the repository, with
+     tests. It hides more, 1.7 times as much over its life in a wind of
+     4.5 m/s, so it has to be played before its settings are fixed.
+     `CloudSpec` gains a field, which makes that version 0.3.
+   - Drawing it for less: each growing cloud is sent to the GPU and baked anew
+     every tick. Eight took 2.6 to 3.9 ms a frame on an Apple M4, where eight
+     of today's take 0.4 to 0.9. The GPU could go over from one fill to the
+     next by itself.
+   - Fog: low banks that go round buildings and in at doors, as a plugin of
+     its own, with smokes and fires standing in it rather than out of it.
+2. **Real GPUs.** Done on an Apple M4 (Metal): the showcase, the README's
    clips, the `tiers` sweep with `tools/fairness.py`, and the `agreement`
    run with `tools/agreement.py`; the README has the GPU costs. Metal's GPU
    timestamp queries lose the device ("Cannot allocate sample buffer"), so
@@ -71,7 +87,7 @@ both).
    `budget` mode has no measurements to steer by. Still to do: NVIDIA, AMD
    and Intel GPUs (with timestamps), `budget` mode on a real GPU, and MSAA
    and TAA on and off with HDR and LDR cameras.
-2. **Web demo.** It runs in Chrome 155 (WebGPU) on an Apple M4: every
+3. **Web demo.** It runs in Chrome 155 (WebGPU) on an Apple M4: every
    style, grenades, shooting and the dial, with no changes for WebGPU's
    limits. `.github/workflows/web.yml` builds it for pull requests and
    publishes `main` to <https://vagabondtech.github.io/smokescreen/>.
@@ -81,7 +97,7 @@ both).
    do: Firefox, Edge and Android, Safari on a Mac, other GPUs, and the
    click-to-look pointer lock with someone at the keyboard (tried only on
    a locked screen, where Chrome refuses it).
-3. **CI for the Bevy crate on macOS and Windows** (only Linux checks it
+4. **CI for the Bevy crate on macOS and Windows** (only Linux checks it
    today), and the picture-against-rule check in CI on a software
    rasteriser (Mesa lavapipe runs on GitHub's Linux runners). The demo's
    captures draw offscreen now, so that needs no virtual display.
@@ -280,7 +296,6 @@ The README's tables come from `cargo bench -p smokescreen`. The weak spots:
 - A wire format for `CloudShape`, if filling on the server and sending
   the result turns out to matter. Today clients fill from the `CloudSpec`.
 - Dynamic obstacles (a door closing on a smoke): re-fill or patch the grid.
-- Wind that moves a cloud, not just its texture.
 - Continuous emitters (today a long `grow_time` stands in for a vent).
 - Lights: spot lights, several directional lights, shadowed point lights.
 - Orthographic cameras.

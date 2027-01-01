@@ -97,8 +97,9 @@ cargo run --example presets                 # every preset and look; also basic,
    in them, clouds popped right against walls (`EXPECTED_STARTS`), smoke
    walls there (`EXPECTED_LINES`), explosions there that walls stop
    (`EXPECTED_BLASTS`), and clouds and smoke walls popped a little under a
-   terrain (`EXPECTED_SUNK`).
-   All ten must match on every platform. If you change results on purpose,
+   terrain (`EXPECTED_SUNK`); and how wind goes through the test level
+   (`EXPECTED_WIND`).
+   All eleven must match on every platform. If you change results on purpose,
    re-record them and check them on x86-64 *and* aarch64 (CI runs macOS ARM,
    Linux and Windows).
    Locally, aarch64 under emulation:
@@ -196,6 +197,7 @@ cargo run --example presets                 # every preset and look; also basic,
 | `smokescreen/src/holes.rs`, `timeline.rs` | Hole events (`Impact`, as given) and shapes; a cloud's life, the density model and `DensityTable` |
 | `smokescreen/src/reach.rs` | Whether an explosion has a straight line to a cloud (`HoleSettings::explosion_through_walls` off) |
 | `smokescreen/src/level.rs` | `Level` trait, `FlatGround`, `BoxObstacles`, `VoxelObstacles` (from boxes, a closure or triangles, with winding numbers for which side of a mesh is solid; to and from bytes) |
+| `smokescreen/src/wind.rs` | How wind goes through a level (`Wind`), worked out once: what `Level::air` answers with after `VoxelObstacles::with_wind` or with `SmokePlugin::wind_round_obstacles`. No smoke asks yet |
 | `smokescreen/src/light.rs` | Sun and sky visibility per voxel, for renderers |
 | `smokescreen/tests/` | `fill`, `queries` (late joiners too), `styles`, `walls`, `determinism`, `serde` (only with the feature) |
 | `src/lib.rs` | Plugin, `Smoke` and presets, `SmokePopped` and `SmokeEnded`, `SmokeVision`, `SmokeClock`, systems |
@@ -261,6 +263,29 @@ cargo run --example presets                 # every preset and look; also basic,
   with a boundary once for both its voxels (`Boundaries::holds`): tested against
   the box of each, floors exactly 3 mm above a boundary were in neither, by
   rounding. Steeper ones cross it, so for them the boxes will do.
+- Two things are called wind. `SmokeSettings::wind` is only the drift of the
+  volumetric noise, a look. `Level::air` is where the air goes.
+- The wind's cells (`Flow::through` in `wind.rs`) start at every other voxel
+  of the world, not of the region, or a region that grows by a voxel changes
+  the wind beside every wall (`a_larger_region_gives_the_same_wind`). On the
+  coarser grids how open a face is comes from the finer faces, never from
+  coarser voxels: the ground would cut cells off, and it would hardly
+  converge. Cells settle a row at a time, every other row first, and after
+  the coarser grid in the opposite order: rows let the compiler use wide
+  registers, and conjugate gradients need it to be the same from either side.
+  Stopping sooner (`CLOSE` at 1e-2) saves a quarter of the time, and leaves
+  the wind 4 to 5 % off in places. One settling a cycle instead of two is
+  slower. It takes 12 steps in the test level, 20 in a town and the full 40 in
+  a large building of rooms with thin walls: judge a speed-up on all three.
+- On a large level the wind takes ten times as long as the voxels. So
+  `WindBuild` (`src/obstacles.rs`) gives smoke a moved mesh's voxels at once,
+  with the wind there was, and works out one wind at a time behind them. Only
+  the first level waits for its wind, so that whoever sees a `SmokeLevel` has
+  both (`new_voxels_dont_wait_for_their_wind`).
+- The demo's parts that come with the wind each get a switch: a key, a button
+  for phones, and a setting (`SMOKE_DEMO_WIND`). Scripted captures have them
+  off unless the setting asks, so that the README's clips and figures stay
+  comparable.
 - The smoke composite runs in Bevy's `Core3d` schedule between
   `main_opaque_pass_3d` (and the transmissive pass) and
   `main_transparent_pass_3d`. With MSAA, the overlay passes draw into

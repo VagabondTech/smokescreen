@@ -17,12 +17,16 @@
 //!   In a browser it skips the experimental faceted look, which costs 20–40
 //!   times what a volumetric smoke does to draw; `?style=faceted` still
 //!   starts in it.
+//! - V: switch the wind on and off; it's off at first. R: turn it. Streaks
+//!   show how it goes round the walls and in at the door. Smoke doesn't go
+//!   with it yet
 //! - 1-6: the quality dial, cheapest to best; it starts at 3, low
 //! - B: budget mode (the dial turns itself to fit a GPU budget), [ and ]: budget -/+
 //! - M: toggle MSAA, T: toggle TAA (enables temporal jitter on the smoke)
 //! - F1: toggle the help
 //!
-//! The buttons at the top right throw, clear, and step the style and the dial.
+//! The buttons at the top right throw, clear, step the style and the dial, and
+//! switch and turn the wind.
 //!
 //! On a touch screen: drag to look, put a thumb down in the lower left for a
 //! stick that moves (look up and push forward to rise), tap the scene to
@@ -34,6 +38,8 @@
 //! - `SMOKE_DEMO_STYLE=faceted` or `crystal` starts in that style.
 //! - `SMOKE_DEMO_LDR=1` draws without HDR; `SMOKE_DEMO_MSAA=0` without MSAA.
 //! - `SMOKE_DEMO_SMOKE=0` leaves out the smoke that pops at the start.
+//! - `SMOKE_DEMO_WIND=1` starts with the wind on, `2` to `4` with it turned.
+//!   Without it a scripted capture has none.
 //! - `SMOKE_DEMO_NOISE=0` draws volumetric smoke without its noise: only the
 //!   coarse density, which is what the rule integrates.
 //! - `SMOKE_DEMO_NOISE_WITHIN_RULE=capped` or `filled` sets
@@ -229,6 +235,7 @@ fn main() {
         .init_resource::<Effects>()
         .init_resource::<Actions>()
         .init_resource::<MouseLook>()
+        .insert_resource(Breeze::at_start())
         .insert_resource(TouchControls {
             active: coarse_pointer(),
             ..default()
@@ -259,6 +266,8 @@ fn main() {
                 quality_keys,
                 style_key,
                 clear_smokes,
+                wind_keys,
+                draw_wind.after(wind_keys).after(fly_camera),
                 update_effects,
                 update_hud,
                 update_toolbar,
@@ -510,7 +519,9 @@ fn setup_level(
         Vec3::new(30.0, 8.0, 30.0),
         SmokePlugin::default().config.tuning.voxel_size,
         level.as_ref(),
-    );
+    )
+    // And once how wind goes round all that.
+    .with_wind(Units::METRES_Y_UP);
     commands.insert_resource(SmokeLevel::new(voxels));
     commands.insert_resource(Level(level));
 
@@ -714,7 +725,7 @@ fn setup_camera_and_hud(mut commands: Commands, target: Res<ShotTarget>) {
         Text::new(
             "Click to look around (Esc lets go), or hold RMB  WASD move  Space/C up/down  Shift fast\n\
              LMB shoot  G smoke grenade  H HE grenade  E bomb (try it indoors)  X clear  F style\n\
-             1-6 quality dial  B budget mode  [ ] budget -/+  M MSAA  T TAA  F1 hide help",
+             1-6 quality dial  B budget mode  [ ] budget -/+  M MSAA  T TAA  V wind  R turn it  F1 hide help",
         ),
         TextFont {
             font_size: FontSize::Px(14.0),
@@ -817,6 +828,8 @@ struct Actions {
     cycle_style: bool,
     cycle_quality: bool,
     clear: bool,
+    switch_wind: bool,
+    turn_wind: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1351,6 +1364,8 @@ enum ToolButton {
     Clear,
     Style,
     Quality,
+    Wind,
+    TurnWind,
 }
 
 /// The text of a toolbar button.
@@ -1361,9 +1376,10 @@ const BUTTON: Color = Color::srgba(0.08, 0.09, 0.11, 0.72);
 const BUTTON_HOVERED: Color = Color::srgba(0.22, 0.25, 0.3, 0.85);
 
 fn setup_toolbar(mut commands: Commands) {
-    let rows = [
-        [ToolButton::Smoke, ToolButton::He, ToolButton::Bomb],
-        [ToolButton::Clear, ToolButton::Style, ToolButton::Quality],
+    let rows: [&[ToolButton]; 3] = [
+        &[ToolButton::Smoke, ToolButton::He, ToolButton::Bomb],
+        &[ToolButton::Clear, ToolButton::Style, ToolButton::Quality],
+        &[ToolButton::Wind, ToolButton::TurnWind],
     ];
     commands
         .spawn(Node {
@@ -1386,7 +1402,7 @@ fn setup_toolbar(mut commands: Commands) {
                     ..default()
                 })
                 .with_children(|bar| {
-                    for button in row {
+                    for &button in row {
                         bar.spawn((
                             button,
                             Node {
@@ -1439,13 +1455,16 @@ fn press(button: ToolButton, actions: &mut Actions) {
         ToolButton::Clear => actions.clear = true,
         ToolButton::Style => actions.cycle_style = true,
         ToolButton::Quality => actions.cycle_quality = true,
+        ToolButton::Wind => actions.switch_wind = true,
+        ToolButton::TurnWind => actions.turn_wind = true,
     }
 }
 
-/// The buttons say what the style and the dial are on, more briefly on a
-/// small screen, and without their keys on a touch screen.
+/// The buttons say what the style, the dial and the wind are on, more briefly
+/// on a small screen, and without their keys on a touch screen.
 fn update_toolbar(
     style: Res<DefaultSmokeStyle>,
+    breeze: Res<Breeze>,
     touch: Res<TouchControls>,
     cameras: Query<(&SmokeQuality, &Camera)>,
     mut labels: Query<(&ToolLabel, &mut Text)>,
@@ -1454,14 +1473,15 @@ fn update_toolbar(
         .single()
         .map_or(("-", false), |(q, camera)| (q.tier_name(), small_screen(camera)));
     for (label, mut text) in &mut labels {
-        let wanted = tool_label(label.0, style.0, tier, small, touch.active);
+        let wanted = tool_label(label.0, style.0, tier, breeze.on, small, touch.active);
         if text.0 != wanted {
             text.0 = wanted;
         }
     }
 }
 
-fn tool_label(button: ToolButton, style: SmokeStyle, tier: &str, small: bool, touch: bool) -> String {
+fn tool_label(button: ToolButton, style: SmokeStyle, tier: &str, wind: bool, small: bool, touch: bool) -> String {
+    let wind = if wind { "on" } else { "off" };
     let (text, key) = match button {
         ToolButton::Smoke if small => ("Smoke".into(), "G"),
         ToolButton::Smoke => ("Smoke grenade".into(), "G"),
@@ -1473,6 +1493,10 @@ fn tool_label(button: ToolButton, style: SmokeStyle, tier: &str, small: bool, to
         ToolButton::Style => (format!("Style: {}", style_name(style)), "F"),
         ToolButton::Quality if small => (capitalised(tier), "1-6"),
         ToolButton::Quality => (format!("Quality: {tier}"), "1-6"),
+        ToolButton::Wind if small => (format!("Wind {wind}"), "V"),
+        ToolButton::Wind => (format!("Wind: {wind}"), "V"),
+        ToolButton::TurnWind if small => ("Turn".into(), "R"),
+        ToolButton::TurnWind => ("Turn wind".into(), "R"),
     };
     if touch { text } else { format!("{text} ({key})") }
 }
@@ -1514,6 +1538,146 @@ fn clear_smokes(
     if std::mem::take(&mut actions.clear) | keys.just_pressed(KeyCode::KeyX) {
         for entity in &things {
             commands.entity(entity).despawn();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The wind: switched on and off, turned, and shown by streaks of air.
+// ---------------------------------------------------------------------------
+
+/// The ways the wind can blow, in the order that R turns it.
+const WINDS: [(Vec3, &str); 4] = [
+    (Vec3::Z, "to the building"),
+    (Vec3::X, "to the corridor"),
+    (Vec3::NEG_Z, "away from the building"),
+    (Vec3::NEG_X, "to the platform"),
+];
+
+/// How fast it blows over open ground, metres a second.
+const WIND_SPEED: f32 = 4.5;
+
+/// The demo's wind.
+#[derive(Resource)]
+struct Breeze {
+    on: bool,
+    /// Which of [`WINDS`] it is.
+    way: usize,
+}
+
+impl Breeze {
+    /// What `SMOKE_DEMO_WIND` asks for: 0 (or nothing) is none, 1 to 4 one of
+    /// [`WINDS`]. `?wind` alone is the first.
+    fn at_start() -> Self {
+        let asked: usize = setting("wind").map_or(0, |s| s.parse().unwrap_or(1));
+        Self {
+            on: asked > 0,
+            way: asked.saturating_sub(1) % WINDS.len(),
+        }
+    }
+}
+
+/// V (or the toolbar): the wind comes up or dies down. R: it turns a quarter.
+/// If there was none it comes up first.
+fn wind_keys(keys: Res<ButtonInput<KeyCode>>, mut actions: ResMut<Actions>, mut breeze: ResMut<Breeze>) {
+    if std::mem::take(&mut actions.switch_wind) | keys.just_pressed(KeyCode::KeyV) {
+        breeze.on = !breeze.on;
+    }
+    if std::mem::take(&mut actions.turn_wind) | keys.just_pressed(KeyCode::KeyR) {
+        if breeze.on {
+            breeze.way = (breeze.way + 1) % WINDS.len();
+        }
+        breeze.on = true;
+    }
+}
+
+/// A streak of air starts in every square of ground this wide (metres), this
+/// many squares each way from the camera.
+const STREAK_SQUARE: f32 = 2.5;
+const STREAK_SQUARES: i32 = 9;
+/// How long one goes with the air, and how long it is (seconds), and the steps
+/// it goes in.
+const STREAK_LIFE: f32 = 3.0;
+const STREAK_LENGTH: f32 = 0.5;
+const STREAK_STEP: f32 = 1.0 / 16.0;
+
+/// Streaks that go with the air, so that the wind shows. Each sets off
+/// somewhere in its square, and again somewhere else in it once it's over.
+/// Where they are follows from the drawn tick, as with the smoke.
+fn draw_wind(
+    breeze: Res<Breeze>,
+    level: Res<SmokeLevel>,
+    world: Res<SmokeWorld>,
+    clock: Res<SmokeClock>,
+    camera: Query<&GlobalTransform, With<FlyCam>>,
+    vision: SmokeVision,
+    mut gizmos: Gizmos,
+) {
+    let Ok(eye) = camera.single().map(GlobalTransform::translation) else {
+        return;
+    };
+    if !breeze.on {
+        return;
+    }
+    let wind = WINDS[breeze.way].0 * WIND_SPEED;
+    let ticks = clock.drawn() as f64 + f64::from(clock.draw_fraction);
+    let lives = ticks / f64::from(world.config().tick_rate * STREAK_LIFE);
+    let share = |n: u32| (n >> 8) as f32 / (1 << 24) as f32;
+    let here = (eye.xz() / STREAK_SQUARE).floor().as_ivec2();
+    let squares = -STREAK_SQUARES..=STREAK_SQUARES;
+    let mut line: Vec<(Vec3, f32)> = Vec::new();
+    for square in squares
+        .clone()
+        .flat_map(|z| squares.clone().map(move |x| here + IVec2::new(x, z)))
+    {
+        // Each square has a beat of its own, and each life a place of its own.
+        let own = hash_u32(square.x as u32 ^ hash_u32(square.y as u32));
+        let lives = lives + f64::from(share(own));
+        let a = hash_u32(own ^ lives as u32);
+        let (b, c) = (hash_u32(a), hash_u32(a ^ 0x5bd1_e995));
+        let corner = square.as_vec2() * STREAK_SQUARE;
+        let mut at = Vec3::new(
+            corner.x + STREAK_SQUARE * share(a),
+            0.15 + 3.0 * share(b) * share(b),
+            corner.y + STREAK_SQUARE * share(c),
+        );
+        // Follow the air to where the streak's head is, and keep the points
+        // from its tail on, each with how far along the streak it is.
+        let age = lives.fract() as f32 * STREAK_LIFE;
+        let tail = (age - STREAK_LENGTH).max(0.0);
+        line.clear();
+        let mut then = 0.0;
+        while then < age && !level.0.is_blocked(at, 0.0) {
+            let (from, next) = (at, then + STREAK_STEP);
+            at += level.0.air(at, wind) * STREAK_STEP;
+            let mut add = |t: f32| {
+                let p = from.lerp(at, (t - then) / STREAK_STEP);
+                line.push((p, 1.0 - (age - t) / STREAK_LENGTH));
+            };
+            if next > tail {
+                add(then.max(tail));
+                if next >= age {
+                    add(age);
+                }
+            }
+            then = next;
+        }
+        let (Some(&(end, _)), Some(&(head, _))) = (line.first(), line.last()) else {
+            continue;
+        };
+        // It comes and goes, close by and far off as well, and in still air
+        // it's too short to be one. Smoke hides it.
+        let far = head.distance(eye);
+        let seen = (age / 0.5).min((STREAK_LIFE - age) / 0.5).min(1.0)
+            * (1.0 - far / (STREAK_SQUARE * STREAK_SQUARES as f32)).clamp(0.0, 1.0)
+            * (far - 1.0).clamp(0.0, 1.0)
+            * (end.distance(head) / 0.5).min(1.0)
+            * vision.transmittance(eye, head);
+        if seen > 0.02 {
+            gizmos.linestrip_gradient(line.iter().map(|&(p, along)| {
+                let middle = 4.0 * along * (1.0 - along);
+                (p, Color::srgba(0.92, 0.96, 1.0, 0.6 * seen * middle))
+            }));
         }
     }
 }
@@ -1674,6 +1838,7 @@ fn update_hud(
         &Camera,
     )>,
     vision: SmokeVision,
+    breeze: Res<Breeze>,
     time: Res<Time<Real>>,
     mut timer: Local<f32>,
 ) {
@@ -1730,6 +1895,10 @@ fn update_hud(
         other => style_name(other),
     };
     let count = smokes.iter().filter(|s| s.cloud().is_some()).count();
+    let wind = match breeze.on {
+        true => format!("wind {WIND_SPEED} m/s {}", WINDS[breeze.way].1),
+        false => "no wind".into(),
+    };
     text.0 = if small_screen(camera) {
         // Short lines, to fit beside the buttons on a phone held either way.
         format!(
@@ -1738,7 +1907,7 @@ fn update_hud(
         )
     } else {
         format!(
-            "FPS {fps:.0}   smokes {count}   style {style}   {dial}   MSAA {}   TAA {}\nGPU{gpu}\nRed box visibility (CPU query): {:.0}%",
+            "FPS {fps:.0}   smokes {count}   style {style}   {dial}   MSAA {}   TAA {}\nGPU{gpu}\nRed box visibility (CPU query): {:.0}%   {wind}",
             msaa.samples(),
             if taa { "on" } else { "off" },
             seen * 100.0,

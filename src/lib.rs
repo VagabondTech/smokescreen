@@ -162,7 +162,7 @@ pub use smokescreen::View as SmokeView;
 pub use smokescreen::{
     BoxObstacles, CloudId, CloudSource, CloudSpec, Config, ConfigError, FacetRule, FacetSettings, FlatGround,
     HoleSettings, Impact, Level, ObstacleBox, Polyhedron, ShapeMix, Smokes, Tuning, Units, UpAxis, VolumeSteps,
-    VoxelBytesError, VoxelObstacles,
+    VoxelBytesError, VoxelObstacles, Wind,
 };
 pub use spread::Fuse;
 
@@ -212,12 +212,26 @@ pub struct LlmsTxtDoctests;
 pub struct SmokePlugin {
     /// The simulation's configuration: units, ticks per second and the rules.
     pub config: Config,
+    /// Work out how wind goes round the meshes marked [`SmokeObstacle`], for
+    /// [`Level::air`] to answer with. Off by default, as nothing in this crate
+    /// needs it yet: it's for a game's own dust, leaves and flags.
+    ///
+    /// On, the first level takes longer, still in the background. On an Apple
+    /// M4 that's 40 to 65 ms more for 60 × 9 × 60 m, and 0.4 to 1 s more for
+    /// 120 × 18 × 120 m. For 256 × 32 × 256 m it's 4 to 11 s, and 0.7 GB while
+    /// it works. Once a marked mesh moves, smoke doesn't wait for the wind: it
+    /// blows as it did until the new one is ready. For a [`SmokeLevel`] of your
+    /// own, call [`VoxelObstacles::with_wind`] yourself.
+    pub wind_round_obstacles: bool,
 }
 
 impl SmokePlugin {
     /// The plugin with your [`Config`]: units, ticks per second and rules.
     pub fn new(config: Config) -> Self {
-        Self { config }
+        Self {
+            config,
+            wind_round_obstacles: false,
+        }
     }
 }
 
@@ -271,6 +285,7 @@ impl Plugin for SmokePlugin {
             grid_dims: internal.grid_dims,
             voxel_size: internal.voxel_size,
             world_voxel_size: self.config.tuning.voxel_size,
+            wind_round_obstacles: self.wind_round_obstacles,
             facet_limits: internal.facets.limits,
             units: self.config.units,
             tick_rate: self.config.tick_rate,
@@ -420,6 +435,8 @@ pub(crate) struct SmokeConfig {
     /// [`SmokeObstacle`] voxelises with it, so its voxels are the very ones
     /// the fills ask about.
     pub world_voxel_size: f32,
+    /// [`SmokePlugin::wind_round_obstacles`].
+    pub wind_round_obstacles: bool,
     pub facet_limits: smokescreen::FacetLimits,
     /// The units of the Bevy world (and of everything passed to the core).
     pub units: Units,
@@ -580,7 +597,8 @@ pub struct SmokeSettings {
     /// blocks. Off by default; see [`NoiseWithinRule`].
     pub noise_within_rule: NoiseWithinRule,
     /// Drift of the noise, in world units per second. A little upward drift
-    /// reads as rising smoke.
+    /// reads as rising smoke. Only a look: where the air goes in a level is
+    /// what [`Level::air`] says.
     pub wind: Vec3,
     /// Crystal puffs cast shadows onto the level (and each other).
     pub crystal_shadows: bool,
@@ -3209,6 +3227,72 @@ mod tests {
         }
         assert!(app.world().contains_resource::<SmokeLevel>(), "no level was built");
         assert!(app.world().resource::<SetupWarnings>().none());
+    }
+
+    /// The level of marked meshes knows how wind goes round them if the plugin
+    /// was told to work that out, and only then, also once one has moved.
+    #[test]
+    fn wind_goes_round_marked_meshes_if_asked() {
+        use bevy::{asset::AssetPlugin, mesh::MeshPlugin};
+
+        let wait_for = |app: &mut App, what: &str, there: &dyn Fn(&SmokeLevel) -> bool| {
+            for _ in 0..500 {
+                app.update();
+                if app.world().get_resource::<SmokeLevel>().is_some_and(there) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            panic!("no {what}");
+        };
+        for wind_round_obstacles in [false, true] {
+            let mut app = App::new();
+            app.add_plugins((
+                MinimalPlugins,
+                TransformPlugin,
+                AssetPlugin::default(),
+                MeshPlugin,
+                SmokePlugin {
+                    wind_round_obstacles,
+                    ..default()
+                },
+            ));
+            app.finish();
+            app.cleanup();
+            let mut meshes = app.world_mut().resource_mut::<Assets<Mesh>>();
+            let floor = meshes.add(Plane3d::default().mesh().size(24.0, 24.0));
+            let wall = meshes.add(Cuboid::new(0.6, 3.0, 8.0));
+            app.world_mut().spawn((Mesh3d(floor), SmokeObstacle));
+            let wall = (Mesh3d(wall), Transform::from_xyz(0.0, 1.5, 0.0), SmokeObstacle);
+            let wall = app.world_mut().spawn(wall).id();
+            wait_for(&mut app, "level", &|_| true);
+            let level = &app.world().resource::<SmokeLevel>().0;
+            let wind = Vec3::new(4.0, 0.0, 0.0);
+            let behind = level.air(Vec3::new(0.7, 1.0, 0.0), wind);
+            if wind_round_obstacles {
+                assert!(behind.length() < 2.0, "{behind} right behind the wall");
+                let beside = level.air(Vec3::new(0.0, 1.0, 5.0), wind);
+                assert!(beside.x > 4.2, "{beside} beside it");
+            } else {
+                assert_eq!(behind, wind);
+            }
+            // The wall moves, and smoke meets it where it is now. So does the
+            // wind, a little later.
+            app.world_mut()
+                .entity_mut(wall)
+                .insert(Transform::from_xyz(6.0, 1.5, 0.0));
+            wait_for(&mut app, "moved wall", &|level| {
+                level.0.is_blocked(Vec3::new(6.0, 1.0, 0.0), 0.1)
+            });
+            let speed = |level: &SmokeLevel, x: f32| level.0.air(Vec3::new(x, 1.0, 0.0), wind).length();
+            if wind_round_obstacles {
+                wait_for(&mut app, "wind round it", &|level| {
+                    speed(level, 6.7) < 2.0 && speed(level, 0.7) > 2.0
+                });
+            } else {
+                assert_eq!(speed(app.world().resource::<SmokeLevel>(), 6.7), 4.0);
+            }
+        }
     }
 
     /// Without `TransformPlugin`, smokes placed by their entity are warned

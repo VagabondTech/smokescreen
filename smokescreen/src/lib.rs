@@ -26,6 +26,9 @@
 //!   segment, every cloud added up; [`Smokes::blocks_sight`] is whether that
 //!   reaches [`Tuning::sight_threshold`]. Queries allocate nothing and skip
 //!   clouds the segment doesn't come near.
+//! - **Wind.** [`Level::air`] says which way the air goes at a point, and a
+//!   voxelised level can work out how wind goes round it
+//!   ([`VoxelObstacles::with_wind`]). Smoke doesn't go with it yet.
 //! - **Units.** Positions, lengths and results are in the caller's units with
 //!   the caller's up axis ([`Units`]). Internally everything is metres, Y up,
 //!   which is also the frame renderers draw in.
@@ -120,6 +123,7 @@ mod reach;
 mod timeline;
 mod units;
 mod volume;
+mod wind;
 mod world;
 
 pub use facets::{FacetLimits, FacetRule, FacetSettings, Polyhedron, ShapeMix};
@@ -129,6 +133,7 @@ pub use level::{BoxObstacles, FlatGround, Level, ObstacleBox, VoxelBytesError, V
 pub use timeline::Timeline;
 pub use units::{Units, UpAxis};
 pub use volume::VolumeSteps;
+pub use wind::Wind;
 pub use world::{
     CloudId, CloudInfo, CloudSource, CloudSpec, Config, ConfigError, MAX_GRID_VOXELS, Smokes, Style, Tuning, View,
     fill_cloud,

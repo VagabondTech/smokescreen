@@ -7,8 +7,9 @@
 //! stop, and with crisp ones. And hash levels voxelised from meshes and from
 //! thin boxes, with clouds filled in them, and clouds and smoke walls popped
 //! right against walls and a little under the ground, and which clouds
-//! explosions right against walls reach. The hashes must be the same on every
-//! platform the game ships on: run this in CI on each.
+//! explosions right against walls reach. And how wind goes through levels.
+//! The hashes must be the same on every platform the game ships on: run this
+//! in CI on each.
 
 mod common;
 
@@ -476,6 +477,59 @@ fn pops_under_the_ground_are_the_same_everywhere() {
     println!("determinism hash of pops under the ground: {:#018x}", hash.0);
     if EXPECTED_SUNK != 0 {
         assert_eq!(hash.0, EXPECTED_SUNK, "the clouds differ from the recorded platform");
+    }
+}
+
+/// Recorded on aarch64-apple-darwin, like `EXPECTED`.
+const EXPECTED_WIND: u64 = 0xd570_3d2a_e1b6_7e9f;
+
+/// How wind goes through the test level, in metres, in Z-up inches and made of
+/// meshes: in the middle of each cell it's kept for, which gives back what's
+/// kept, and at points between them.
+#[test]
+fn wind_is_the_same_everywhere() {
+    let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
+    let mut rng = common::Rng(0x0b1e_5e00_0000_0007);
+    let (lo, hi) = (Vec3::new(-15.0, -0.6, -16.2), Vec3::new(20.4, 7.8, 21.0));
+    let metres = Units::METRES_Y_UP;
+    for (units, source) in [
+        (metres, Some(common::level_in(metres))),
+        (common::z_up_inches(), Some(common::level_in(common::z_up_inches()))),
+        (metres, None),
+    ] {
+        let size = Config::new(units, 128.0).tuning.voxel_size;
+        let (a, b) = (units.from_internal(lo), units.from_internal(hi));
+        let voxels = match source {
+            Some(level) => VoxelObstacles::from_level(a.min(b), a.max(b), size, &level),
+            None => VoxelObstacles::from_triangles(&meshes(), size, 1.2, UpAxis::Y),
+        };
+        // Before it's worked out, it's the same everywhere.
+        let wind = units.from_internal(Vec3::new(3.0, 0.0, -2.0));
+        assert_eq!(voxels.air(Vec3::ZERO, wind), wind);
+        let level = voxels.with_wind(units);
+        let mut slowed = 0;
+        let mut ask = |p: Vec3, wind: Vec3| {
+            let air = level.air(units.from_internal(p), units.from_internal(wind));
+            slowed += (units.to_internal(air).length() < 0.5 * wind.length()) as u32;
+            hash.vec(air);
+        };
+        let cells = ((hi - lo) / 0.6).round().as_ivec3();
+        for i in 0..cells.x * cells.y * cells.z {
+            let cell = glam::IVec3::new(i % cells.x, i / cells.x % cells.y, i / cells.x / cells.y);
+            let middle = lo + (cell.as_vec3() + 0.5) * 0.6;
+            ask(middle, Vec3::X);
+            ask(middle, Vec3::Z);
+        }
+        for _ in 0..5_000 {
+            let wind = rng.point(Vec3::splat(-9.0), Vec3::splat(9.0));
+            ask(rng.point(lo - 3.0, hi + 3.0), wind);
+        }
+        // Behind walls, indoors and in the ground.
+        assert!(slowed > 5_000, "the level slowed only {slowed}");
+    }
+    println!("wind determinism hash: {:#018x}", hash.0);
+    if EXPECTED_WIND != 0 {
+        assert_eq!(hash.0, EXPECTED_WIND, "the wind differs from the recorded platform");
     }
 }
 
