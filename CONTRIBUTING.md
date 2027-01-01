@@ -71,12 +71,12 @@ bit for bit. In `smokescreen`:
 break this, so keep clippy clean.
 
 `smokescreen/tests/determinism.rs` hashes 10,000 query results, a level
-voxelised from meshes with clouds in it, and how wind goes through a level.
-A change that shouldn't change results (a speed-up, a refactor) must leave
-the hashes alone. A change that changes results on purpose must record the
-new hash, check it on x86-64 and on aarch64 (CI does both; `CLAUDE.md` shows
-how to run aarch64 locally under QEMU), and say so in `CHANGELOG.md`: it
-breaks lockstep with older versions.
+voxelised from meshes with clouds in it, how wind goes through a level, and
+clouds that grow with it. A change that shouldn't change results (a speed-up,
+a refactor) must leave the hashes alone. A change that changes results on
+purpose must record the new hash, check it on x86-64 and on aarch64 (CI does
+both; `CLAUDE.md` shows how to run aarch64 locally under QEMU), and say so in
+`CHANGELOG.md`: it breaks lockstep with older versions.
 
 Two more rules the tests enforce:
 
