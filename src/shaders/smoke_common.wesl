@@ -120,6 +120,10 @@ const FLAG_DEBUG_TRANSMITTANCE: u32 = 8u;
 // What was marched is as the screen shows it already (a fire, on an LDR
 // camera): the composite leaves its brightness alone.
 const FLAG_AS_SHOWN: u32 = 16u;
+// The camera draws smoke and fire only onto the samples behind where they
+// begin (`SmokeCamera::exact_edges`): each pass that marches or traces them
+// writes down where that is.
+const FLAG_EXACT_EDGES: u32 = 32u;
 
 // What a fire's march adds to how much of the scene shows, where the scene
 // stopped the ray before it had seen all of the fire: that pixel hangs on how
@@ -173,6 +177,97 @@ fn ray_aabb(ro: vec3<f32>, inv_rd: vec3<f32>, bmin: vec3<f32>, bmax: vec3<f32>) 
     let lo = min(t0, t1);
     let hi = max(t0, t1);
     return vec2<f32>(max(max(lo.x, lo.y), lo.z), min(min(hi.x, hi.y), hi.z));
+}
+
+// The depths of all of a pixel's samples (Bevy's run backwards: the farthest
+// is the smallest, and 0 the sky). With fewer than eight, some are in here
+// more than once.
+struct DepthSamples {
+    a: vec4<f32>,
+    b: vec4<f32>,
+}
+
+// The reads are written out because in a loop each waits for the one before:
+// with volumetric smoke close up at 4K on an Apple M4, that cost 0.3 ms a
+// frame more than reading one sample, and this 0.07.
+@if(MULTISAMPLED)
+fn depth_samples(depth: texture_depth_multisampled_2d, px: vec2<i32>) -> DepthSamples {
+    let last = i32(textureNumSamples(depth)) - 1;
+    var samples: DepthSamples;
+    samples.a = vec4<f32>(
+        textureLoad(depth, px, 0),
+        textureLoad(depth, px, 1),
+        textureLoad(depth, px, min(2, last)),
+        textureLoad(depth, px, min(3, last)),
+    );
+    samples.b = samples.a;
+    if (last > 3) {
+        samples.b = vec4<f32>(
+            textureLoad(depth, px, 4),
+            textureLoad(depth, px, 5),
+            textureLoad(depth, px, 6),
+            textureLoad(depth, px, 7),
+        );
+    }
+    return samples;
+}
+@else
+fn depth_samples(depth: texture_depth_2d, px: vec2<i32>) -> DepthSamples {
+    let raw = vec4<f32>(textureLoad(depth, px, 0));
+    return DepthSamples(raw, raw);
+}
+
+// The depth of the farthest of them. With MSAA a pixel on the edge of
+// something holds some of what's behind it too, in samples of their own, but
+// a pixel gets one colour of smoke. So every pass that draws smoke or fire
+// goes as far as the farthest sample. Going by any other, like the first, left
+// a line of what's behind the smoke along the edges of things in front of it.
+// The march and the composite must go by the same one, or smoke bleeds over
+// those things.
+fn farthest(samples: DepthSamples) -> f32 {
+    let least = min(samples.a, samples.b);
+    return min(min(least.x, least.y), min(least.z, least.w));
+}
+
+// The farthest depth seen in a pixel.
+@if(MULTISAMPLED)
+fn farthest_depth(depth: texture_depth_multisampled_2d, px: vec2<i32>) -> f32 {
+    return farthest(depth_samples(depth, px));
+}
+@else
+fn farthest_depth(depth: texture_depth_2d, px: vec2<i32>) -> f32 {
+    return farthest(depth_samples(depth, px));
+}
+
+// Which of them lie at `raw` or beyond: a sample mask. The bits of samples
+// there aren't are ignored.
+fn samples_beyond(samples: DepthSamples, raw: f32) -> u32 {
+    let none = vec4<u32>(0u);
+    let bits = select(none, vec4<u32>(1u, 2u, 4u, 8u), samples.a <= vec4<f32>(raw))
+        | select(none, vec4<u32>(16u, 32u, 64u, 128u), samples.b <= vec4<f32>(raw));
+    return bits.x | bits.y | bits.z | bits.w;
+}
+
+// A pixel that shows nothing but sky: all of it lies behind everything.
+const SKY: DepthSamples = DepthSamples(vec4<f32>(0.0), vec4<f32>(0.0));
+
+// What a pass that lays smoke or fire over the scene draws: see `drawn`.
+struct Drawn {
+    @location(0) colour: vec4<f32>,
+    @if(EXACT_EDGES && SAMPLE_MASK) @builtin(sample_mask) onto: u32,
+    @if(EXACT_EDGES && !SAMPLE_MASK) @builtin(frag_depth) limit: f32,
+}
+
+// A premultiplied colour and its coverage. With EXACT_EDGES it goes only onto
+// those of the pixel's `samples` that lie as far off as `limit` or farther, and
+// without onto all of them. With SAMPLE_MASK the shader picks them itself,
+// otherwise the depth test does (`ExactEdges` in render.rs).
+fn drawn(colour: vec4<f32>, samples: DepthSamples, limit: f32) -> Drawn {
+    var out: Drawn;
+    out.colour = colour;
+    @if(EXACT_EDGES && SAMPLE_MASK) out.onto = samples_beyond(samples, limit);
+    @if(EXACT_EDGES && !SAMPLE_MASK) out.limit = min(limit, 1.0);
+    return out;
 }
 
 // Jimenez's interleaved gradient noise, optionally animated per frame.

@@ -17,6 +17,7 @@
 // its last near approach instead), octahedral normal (2×snorm16), sun and sky
 // visibility (2×unorm8) and slot (16 bits).
 
+import package::shaders::smoke_common::farthest_depth;
 import package::shaders::smoke_facets::{
     view, globals, depth_texture, trace_all, pixel_ray, scene_distance, surface_normal, lighting,
     oct_encode, pack_lighting
@@ -48,7 +49,7 @@ fn coarse(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var y = 0u; y < divisor; y++) {
         for (var x = 0u; x < divisor; x++) {
             let px = min(block + vec2<u32>(x, y), size - vec2<u32>(1u));
-            raw_min = min(raw_min, textureLoad(depth_texture, vec2<i32>(px) + origin, 0));
+            raw_min = min(raw_min, farthest_depth(depth_texture, vec2<i32>(px) + origin));
         }
     }
 

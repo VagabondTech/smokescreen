@@ -264,14 +264,48 @@ cargo run --example presets                 # every preset and look; also basic,
 - The smoke composite runs in Bevy's `Core3d` schedule between
   `main_opaque_pass_3d` (and the transmissive pass) and
   `main_transparent_pass_3d`. With MSAA, the overlay passes draw into
-  `ViewTarget::get_color_attachment()` (the multisampled texture) when the
-  camera's `Transparent3d` phase has items, so Bevy's transparent pass
-  continues from it. Otherwise they draw into the resolved image
-  (`get_unsampled_color_attachment()`), which skips loading, storing and
-  resolving the multisampled target: about 0.2 ms a frame at 1080p on an
-  Apple M4. So each overlay pipeline exists for both sample counts
-  (`OverlayPipelines`). Bevy's render internals change every release:
-  expect this file to need work on each Bevy upgrade.
+  `ViewTarget::get_color_attachment()` (the multisampled texture) with exact
+  edges (below), and when the camera's `Transparent3d` phase has items, so
+  Bevy's transparent pass continues from it. Otherwise they draw into the
+  resolved image (`get_unsampled_color_attachment()`), which skips loading,
+  storing and resolving the multisampled target: about 0.2 ms a frame at
+  1080p on an Apple M4. So without exact edges each overlay pipeline exists
+  for both sample counts (`OverlayPipelines`). The multisampled texture can't
+  be dropped once it's resolved: Bevy's wireframes and other plugins' passes
+  load it. Bevy's render internals change every release: expect this file to
+  need work on each Bevy upgrade.
+- With MSAA, everything that draws smoke or fire goes by the farthest of a
+  pixel's depth samples (`farthest_depth` in `smoke_common.wesl`), the march
+  and the composite by the same one. By the first, as they did, what's behind
+  a smoke showed in a line along the edges of things in front of it
+  (`smoke_and_fire_go_by_all_of_a_pixels_depth_samples` catches a pass that
+  does). Shockwaves go by the first on purpose: by the farthest they'd bend
+  such edges away. Keep the reads written out: in a loop over the samples each
+  waited for the last, four times the cost on the M4. Having the march mark
+  the texels whose samples lie apart, so that the composite reads one sample
+  of the others, cost more than it saved.
+- Laid over whole pixels, smoke hides thin things in front of it: a mesh fence
+  was gone. So with `SmokeCamera::exact_edges` the overlays draw only onto the
+  samples behind where the smoke begins, by one depth for each pixel (`drawn`
+  in `smoke_common.wesl`, `begins` in `smoke_composite.wesl`). Judge a change
+  to it by things in front of, inside, touching and between smokes, at the
+  cheapest dial step too. Two numbers hold it up. The beginning must be early
+  (`NOT_YET`, in both marches), or things inside a smoke get an outline. And
+  all samples on the same surface as the farthest one get the smoke (`SAME`),
+  or it breaks up where it thins out over the ground. An opaque ray of a
+  smoke brings its beginning along in the smoke texture's alpha, as less than
+  0 (`store` in `smoke_march.wesl`): what reads that alpha must clamp it.
+- The overlays have two ways to keep off the other samples (`ExactEdges` in
+  `render.rs`), and both must draw the same picture, byte for byte: a sample
+  mask on Metal, and elsewhere the depth test. The mask is cheaper on the M4,
+  but for Vulkan wgpu 30 writes it in a form the standard forbids
+  (gfx-rs/wgpu#7311): validation layers report it, and drivers may do anything
+  with it. wgpu's no-op backend and Metal say nothing about that, so a change
+  to these shaders needs its SPIR-V checked (`spirv-val`) or a run on Vulkan.
+  On a Mac, Chrome's software Vulkan driver does: build with wgpu's
+  `vulkan-portability` feature, and set `WGPU_BACKEND=vulkan`,
+  `DYLD_LIBRARY_PATH` to the `Libraries` folder in Chrome's framework and
+  `VK_DRIVER_FILES` to the `vk_swiftshader_icd.json` in it.
 - `prepare_smoke_views` asks for every overlay pipeline on a camera's first
   frame, smoke or no smoke, and a new one must be asked for there too.
   Nothing stands in for an overlay that isn't compiled, as the general

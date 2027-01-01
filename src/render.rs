@@ -28,7 +28,10 @@ use bevy::{
     asset::{embedded_asset, load_embedded_asset},
     camera::Camera3d,
     core_pipeline::{
-        core_3d::{Transparent3d, main_opaque_pass_3d, main_transparent_pass_3d, prepare_core_3d_depth_textures},
+        core_3d::{
+            CORE_3D_DEPTH_FORMAT, Transparent3d, main_opaque_pass_3d, main_transparent_pass_3d,
+            prepare_core_3d_depth_textures,
+        },
         schedule::{Core3d, Core3dSystems, camera_driver},
     },
     pbr::main_transmissive_pass_3d,
@@ -50,6 +53,7 @@ use bevy::{
             *,
         },
         renderer::{RenderAdapter, RenderContext, RenderDevice, RenderGraph, RenderQueue, ViewQuery},
+        settings::Backends,
         sync_world::MainEntity,
         texture::{CachedTexture, TextureCache},
         view::{ExtractedView, Msaa, ViewDepthStencilTexture, ViewTarget},
@@ -114,11 +118,12 @@ pub(crate) fn pack_puff(p: &LivePuff) -> GpuPuff {
 
 /// `SmokeSlot::holes.z` value marking a faceted smoke.
 const STYLE_FACETED: u32 = 1;
-/// `SmokeView::facet.w` flags (the last one for the volumetric composite).
+/// `SmokeView::facet.w` flags (the last two for volumetric smoke too).
 const FLAG_TRACED_SHADOWS: u32 = 1;
 const FLAG_TRACED_OCCLUSION: u32 = 2;
 const FLAG_DEBUG_SILHOUETTE: u32 = 4;
 const FLAG_DEBUG_TRANSMITTANCE: u32 = 8;
+const FLAG_EXACT_EDGES: u32 = 32;
 
 // ---------------------------------------------------------------------------
 // Data handed from the main world.
@@ -444,8 +449,10 @@ struct SmokeGpu {
     facet_cells: Buffer,
     facet_indices: Buffer,
     /// Bound for the march's measured depth on frames a camera doesn't
-    /// measure (the march then writes nothing to it).
+    /// measure (the march then writes nothing to it), and for where smoke and
+    /// fires begin on a camera without exact edges.
     depth_unused: TextureView,
+    edges_unused: TextureView,
     generation: u32,
 }
 
@@ -595,12 +602,16 @@ impl SpecializedComputePipeline for MarchSpecializer {
 /// composite, the full-resolution faceted trace, and the faceted composite.
 #[derive(Resource, Clone)]
 struct OverlaySpecializer {
-    composite_layouts: [BindGroupLayoutDescriptor; 2],
+    /// Without MSAA, with it, and with exact edges.
+    composite_layouts: [BindGroupLayoutDescriptor; 3],
     trace_layouts: [BindGroupLayoutDescriptor; 2],
-    facet_composite_layout: BindGroupLayoutDescriptor,
+    /// Without exact edges, and with them.
+    facet_composite_layouts: [BindGroupLayoutDescriptor; 2],
     composite_shader: Handle<Shader>,
     trace_shader: Handle<Shader>,
     facet_composite_shader: Handle<Shader>,
+    /// How to draw exact edges on this device, if it can.
+    exact_edges: Option<ExactEdges>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -610,19 +621,112 @@ enum OverlayKind {
     FacetComposite,
 }
 
+/// How an overlay keeps off those of a pixel's samples that lie in front of
+/// where the smoke begins (`SmokeCamera::exact_edges`). Both ways draw the same
+/// picture.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum ExactEdges {
+    /// Its shader says which samples it goes onto.
+    Mask,
+    /// Its shader says how far off a sample must be for that, and the depth
+    /// test does the rest.
+    DepthTest,
+}
+
+impl ExactEdges {
+    /// The way for a device.
+    ///
+    /// The depth test works wherever a shader may read the depth texture it's
+    /// done against, as all but OpenGL allow. But the multisampled depth must
+    /// be loaded and stored for it, so on an Apple M4 a mask is cheaper, by
+    /// 0.2 ms a frame at 1080p and 0.8 ms at 4K. Elsewhere that isn't measured,
+    /// and a mask isn't safe: for Vulkan, wgpu writes it in a form its standard
+    /// forbids (<https://github.com/gfx-rs/wgpu/issues/7311>).
+    fn on(backend: Backends, flags: DownlevelFlags) -> Option<Self> {
+        if backend == Backends::METAL {
+            Some(Self::Mask)
+        } else {
+            flags
+                .contains(DownlevelFlags::READ_ONLY_DEPTH_STENCIL)
+                .then_some(Self::DepthTest)
+        }
+    }
+}
+
 /// An overlay pipeline for each target it can draw into: the camera's
 /// colour target (the multisampled texture with MSAA), then the resolved
-/// image. Without MSAA the two are the same pipeline.
+/// image. Without MSAA the two are the same pipeline, and with exact edges,
+/// which the resolved image has no samples for.
 type OverlayPipelines = [CachedRenderPipelineId; 2];
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct OverlayKey {
     kind: OverlayKind,
     msaa: bool,
+    /// Draws only onto the samples behind where the smoke begins, this way.
+    exact: Option<ExactEdges>,
     /// MSAA samples of the colour target: the camera's (the multisampled
     /// texture, which the transparent pass then continues), or 1 for the
     /// resolved image when nothing transparent follows.
     samples: u32,
+    hdr: bool,
+    format: TextureFormat,
+}
+
+impl OverlaySpecializer {
+    fn composite_layout(&self, msaa: bool, exact: bool) -> &BindGroupLayoutDescriptor {
+        &self.composite_layouts[msaa as usize + exact as usize]
+    }
+
+    /// What a camera's overlays are made for.
+    fn camera(
+        &self,
+        view: &ExtractedView,
+        camera: &ExtractedCamera,
+        settings: &SmokeCamera,
+        msaa: &Msaa,
+    ) -> OverlayCamera {
+        let samples = msaa.samples();
+        OverlayCamera {
+            samples,
+            exact: self.exact_edges.filter(|_| settings.exact_edges && samples > 1),
+            hdr: camera.hdr,
+            format: view.target_format,
+        }
+    }
+
+    /// One camera's pipelines for an overlay, for both of its targets.
+    fn pipelines(
+        &self,
+        specialized: &mut SpecializedRenderPipelines<Self>,
+        cache: &PipelineCache,
+        kind: OverlayKind,
+        camera: &OverlayCamera,
+    ) -> OverlayPipelines {
+        let OverlayCamera {
+            samples,
+            exact,
+            hdr,
+            format,
+        } = *camera;
+        [samples, if exact.is_some() { samples } else { 1 }].map(|target| {
+            let key = OverlayKey {
+                kind,
+                msaa: samples > 1,
+                exact,
+                samples: target,
+                hdr,
+                format,
+            };
+            specialized.specialize(cache, self, key)
+        })
+    }
+}
+
+/// See [`OverlaySpecializer::camera`].
+struct OverlayCamera {
+    samples: u32,
+    exact: Option<ExactEdges>,
     hdr: bool,
     format: TextureFormat,
 }
@@ -635,13 +739,19 @@ impl SpecializedRenderPipeline for OverlaySpecializer {
         if key.msaa {
             defs.push("MULTISAMPLED".into());
         }
+        if key.exact.is_some() {
+            defs.push("EXACT_EDGES".into());
+        }
+        if key.exact == Some(ExactEdges::Mask) {
+            defs.push("SAMPLE_MASK".into());
+        }
         if !key.hdr {
             defs.push("LDR_TARGET".into());
         }
         let (label, layout, shader) = match key.kind {
             OverlayKind::Composite => (
                 "smoke_composite_pipeline",
-                &self.composite_layouts[key.msaa as usize],
+                self.composite_layout(key.msaa, key.exact.is_some()),
                 &self.composite_shader,
             ),
             OverlayKind::FacetTrace => (
@@ -651,7 +761,7 @@ impl SpecializedRenderPipeline for OverlaySpecializer {
             ),
             OverlayKind::FacetComposite => (
                 "smoke_facet_composite_pipeline",
-                &self.facet_composite_layout,
+                &self.facet_composite_layouts[key.exact.is_some() as usize],
                 &self.facet_composite_shader,
             ),
         };
@@ -693,6 +803,15 @@ impl SpecializedRenderPipeline for OverlaySpecializer {
                 mask: !0,
                 alpha_to_coverage_enabled: false,
             },
+            depth_stencil: (key.exact == Some(ExactEdges::DepthTest)).then(|| DepthStencilState {
+                format: CORE_3D_DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                // Bevy's depth runs backwards: as far off as the shader says,
+                // or farther.
+                depth_compare: Some(CompareFunction::GreaterEqual),
+                stencil: default(),
+                bias: default(),
+            }),
             ..default()
         }
     }
@@ -701,6 +820,9 @@ impl SpecializedRenderPipeline for OverlaySpecializer {
 /// Volumetric passes of one camera.
 struct VolumetricView {
     texture: CachedTexture,
+    /// With exact edges, how far each ray was marched, and where its smoke
+    /// begins.
+    edges: Option<CachedTexture>,
     /// One march per group of smokes whose screen rectangles come close
     /// (`march_groups`): a single-smoke march for a smoke on its own.
     marches: Vec<MarchDispatch>,
@@ -749,6 +871,8 @@ enum FacetPasses {
     Reduced {
         coarse_texture: CachedTexture,
         layer: CachedTexture,
+        /// With exact edges, how far off the surface is that `layer` shows.
+        surface: Option<CachedTexture>,
         coarse: CachedComputePipelineId,
         classify: CachedComputePipelineId,
         retrace: CachedComputePipelineId,
@@ -774,6 +898,9 @@ impl FacetPasses {
 struct ViewSmoke {
     uniform_offset: u32,
     msaa: bool,
+    /// Whether the overlays draw only onto the samples behind where the smoke
+    /// begins (`SmokeCamera::exact_edges`), and how.
+    exact: Option<ExactEdges>,
     volumetric: Option<VolumetricView>,
     facets: Option<FacetView>,
 }
@@ -917,7 +1044,7 @@ pub(crate) fn finish(app: &mut App) {
 
 /// The most storage textures and storage buffers one of the smoke's
 /// shaders binds (the march, and the faceted passes).
-const STORAGE_TEXTURES: u32 = 2;
+const STORAGE_TEXTURES: u32 = 3;
 const STORAGE_BUFFERS: u32 = 4;
 
 /// Whether a device can run the smoke's compute shaders: WebGL2 can't, nor
@@ -1047,16 +1174,18 @@ fn init_smoke_gpu(
     );
     let facet_cells = storage("smoke_facet_cells", slots * limits.max_cells as u64 * 8);
     let facet_indices = storage("smoke_facet_indices", slots * limits.max_indices as u64 * 4);
-    let depth_unused = device.create_texture(&TextureDescriptor {
-        label: Some("smoke_depth_unused"),
-        size: Extent3d::default(),
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: TextureDimension::D2,
-        format: TextureFormat::R32Float,
-        usage: TextureUsages::STORAGE_BINDING,
-        view_formats: &[],
-    });
+    let unused = |label: &'static str, format: TextureFormat| {
+        device.create_texture(&TextureDescriptor {
+            label: Some(label),
+            size: Extent3d::default(),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format,
+            usage: TextureUsages::STORAGE_BINDING,
+            view_formats: &[],
+        })
+    };
     *generation += 1;
     commands.insert_resource(SmokeGpu {
         source_view: view(&source),
@@ -1072,7 +1201,8 @@ fn init_smoke_gpu(
         facet_puffs,
         facet_cells,
         facet_indices,
-        depth_unused: view(&depth_unused),
+        depth_unused: view(&unused("smoke_depth_unused", TextureFormat::R32Float)),
+        edges_unused: view(&unused("smoke_edges_unused", TextureFormat::Rg32Float)),
         generation: *generation,
     });
 }
@@ -1145,31 +1275,28 @@ fn init_smoke_pipelines(
                     texture_storage_2d(TextureFormat::Rgba16Float, StorageTextureAccess::WriteOnly),
                     texture_3d(TextureSampleType::Float { filterable: true }),
                     texture_storage_2d(TextureFormat::R32Float, StorageTextureAccess::WriteOnly),
+                    texture_storage_2d(TextureFormat::Rg32Float, StorageTextureAccess::WriteOnly),
                 ),
             ),
         )
     };
-    let composite_layout = |msaa: bool| {
-        BindGroupLayoutDescriptor::new(
-            if msaa {
-                "smoke_composite_layout_msaa"
-            } else {
-                "smoke_composite_layout"
-            },
-            &BindGroupLayoutEntries::sequential(
-                ShaderStages::FRAGMENT,
-                (
-                    uniform_buffer::<GpuView>(true),
-                    depth(msaa),
-                    texture_2d(TextureSampleType::Float { filterable: false }),
-                ),
-            ),
+    let composite_layout = |label: &'static str, msaa: bool, exact: bool| {
+        let texture = || texture_2d(TextureSampleType::Float { filterable: false });
+        let mut entries = BindGroupLayoutEntries::sequential(
+            ShaderStages::FRAGMENT,
+            (uniform_buffer::<GpuView>(true), depth(msaa), texture()),
         )
+        .to_vec();
+        if exact {
+            entries.push(texture().build(3, ShaderStages::FRAGMENT));
+        }
+        BindGroupLayoutDescriptor::new(label, &entries)
     };
     // Faceted passes: bindings 0..=8 are shared (see `smoke_facets.wesl`).
     // The coarse pass adds 9: the coarse texture (first near approach, hit
     // distance, normal, lighting). Classify and retrace read it and add 10:
-    // the smoke layer, and 11: the retrace queue.
+    // the smoke layer, 11: the retrace queue, and 12: how far off the layer's
+    // surface is.
     #[derive(Clone, Copy, PartialEq)]
     enum FacetPass {
         Trace,
@@ -1221,20 +1348,38 @@ fn init_smoke_pipelines(
                         storage_buffer_read_only_sized(false, None)
                     },
                 );
+                push(
+                    12,
+                    texture_storage_2d(TextureFormat::R32Float, StorageTextureAccess::WriteOnly),
+                );
             }
         }
         BindGroupLayoutDescriptor::new(label, &entries)
     };
-    let facet_composite_layout = BindGroupLayoutDescriptor::new(
-        "smoke_facet_composite_layout",
-        &BindGroupLayoutEntries::sequential(
-            ShaderStages::FRAGMENT,
-            (
-                uniform_buffer::<GpuView>(true),
-                texture_2d(TextureSampleType::Float { filterable: false }),
+    let facet_composite_layouts = [
+        BindGroupLayoutDescriptor::new(
+            "smoke_facet_composite_layout",
+            &BindGroupLayoutEntries::sequential(
+                ShaderStages::FRAGMENT,
+                (
+                    uniform_buffer::<GpuView>(true),
+                    texture_2d(TextureSampleType::Float { filterable: false }),
+                ),
             ),
         ),
-    );
+        BindGroupLayoutDescriptor::new(
+            "smoke_facet_composite_layout_exact",
+            &BindGroupLayoutEntries::sequential(
+                ShaderStages::FRAGMENT,
+                (
+                    uniform_buffer::<GpuView>(true),
+                    texture_2d(TextureSampleType::Float { filterable: false }),
+                    depth(true),
+                    texture_2d(TextureSampleType::Float { filterable: false }),
+                ),
+            ),
+        ),
+    ];
 
     let bake_shader: Handle<Shader> = load_embedded_asset!(asset_server.as_ref(), "shaders/smoke_bake.wesl");
     let march_shader: Handle<Shader> = load_embedded_asset!(asset_server.as_ref(), "shaders/smoke_march.wesl");
@@ -1370,15 +1515,23 @@ fn init_smoke_pipelines(
         depth_reduce,
     });
     commands.insert_resource(OverlaySpecializer {
-        composite_layouts: [composite_layout(false), composite_layout(true)],
+        composite_layouts: [
+            composite_layout("smoke_composite_layout", false, false),
+            composite_layout("smoke_composite_layout_msaa", true, false),
+            composite_layout("smoke_composite_layout_exact", true, true),
+        ],
         trace_layouts: [
             facet_layout("smoke_facet_trace_layout", false, FacetPass::Trace),
             facet_layout("smoke_facet_trace_layout_msaa", true, FacetPass::Trace),
         ],
-        facet_composite_layout,
+        facet_composite_layouts,
         composite_shader,
         trace_shader,
         facet_composite_shader,
+        exact_edges: ExactEdges::on(
+            adapter.get_info().backend.into(),
+            adapter.get_downlevel_capabilities().flags,
+        ),
     });
 }
 
@@ -1800,27 +1953,14 @@ fn prepare_smoke_views(
             };
             let kernels = [MarchKernel::Single, MarchKernel::Overlap8]
                 .map(|k| [false, true].map(|lights| kernel(&mut march_specialized, k, lights)));
-            // Each overlay for both of its targets (`OverlayPipelines`).
+            let overlays = specializer.camera(view, camera, settings, msaa);
+            let exact = overlays.exact.is_some();
             let [composite, facet_trace, facet_composite] = [
                 OverlayKind::Composite,
                 OverlayKind::FacetTrace,
                 OverlayKind::FacetComposite,
             ]
-            .map(|kind| {
-                [msaa.samples(), 1].map(|samples| {
-                    specialized.specialize(
-                        &pipeline_cache,
-                        specializer,
-                        OverlayKey {
-                            kind,
-                            msaa: msaa_on,
-                            samples,
-                            hdr: camera.hdr,
-                            format: view.target_format,
-                        },
-                    )
-                })
-            });
+            .map(|kind| specializer.pipelines(&mut specialized, &pipeline_cache, kind, &overlays));
             if frame.slots.is_empty() {
                 return None;
             }
@@ -1963,6 +2103,15 @@ fn prepare_smoke_views(
                     smoke_size,
                     TextureFormat::Rgba16Float,
                 ),
+                edges: exact.then(|| {
+                    cached_texture(
+                        &mut texture_cache,
+                        &device,
+                        "smoke_edges",
+                        smoke_size,
+                        TextureFormat::Rg32Float,
+                    )
+                }),
                 marches,
                 composite,
                 scissors,
@@ -2062,6 +2211,15 @@ fn prepare_smoke_views(
                             size,
                             TextureFormat::Rgba16Float,
                         ),
+                        surface: exact.then(|| {
+                            cached_texture(
+                                &mut texture_cache,
+                                &device,
+                                "smoke_facet_surface",
+                                size,
+                                TextureFormat::R32Float,
+                            )
+                        }),
                         coarse: pipelines.facet_coarse[m],
                         classify: pipelines.facet_classify[m],
                         retrace: pipelines.facet_retrace[m],
@@ -2088,6 +2246,9 @@ fn prepare_smoke_views(
             }
             if frame.settings.debug_transmittance {
                 flags |= FLAG_DEBUG_TRANSMITTANCE;
+            }
+            if exact {
+                flags |= FLAG_EXACT_EDGES;
             }
             let view_uniforms = GpuView {
                 world_from_clip: internal_from_world * world_from_view * view.clip_from_view.inverse(),
@@ -2134,6 +2295,7 @@ fn prepare_smoke_views(
             Some(ViewSmoke {
                 uniform_offset,
                 msaa: msaa_on,
+                exact: overlays.exact,
                 volumetric,
                 facets,
             })
@@ -2245,9 +2407,10 @@ fn bake_smoke(
 /// A render pass that blends onto the main texture: the multisampled one
 /// (resolved at the end) when MSAA is on, so the transparent pass that
 /// follows continues from it, or the resolved image (`resolved`) when nothing
-/// transparent follows.
+/// transparent follows. Where exact edges take a depth test, it's done against
+/// the scene's `depth`, read only, so that the shader may read it too.
 macro_rules! overlay_pass {
-    ($ctx:expr, $target:expr, $resolved:expr, $label:expr) => {
+    ($ctx:expr, $target:expr, $resolved:expr, $exact:expr, $depth:expr, $label:expr) => {
         $ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
             label: Some($label),
             color_attachments: &[Some(if $resolved {
@@ -2255,12 +2418,41 @@ macro_rules! overlay_pass {
             } else {
                 $target.get_color_attachment()
             })],
-            depth_stencil_attachment: None,
+            depth_stencil_attachment: ($exact == Some(ExactEdges::DepthTest)).then(|| {
+                RenderPassDepthStencilAttachment {
+                    view: $depth,
+                    depth_ops: None,
+                    stencil_ops: None,
+                }
+            }),
             timestamp_writes: None,
             occlusion_query_set: None,
             multiview_mask: None,
         })
     };
+}
+
+/// What the volumetric composite reads: the camera's uniform, the scene's
+/// depth, what was marched, and with exact edges where it begins. Fires are
+/// laid over the scene by it too.
+fn composite_bind_group(
+    label: &'static str,
+    device: &RenderDevice,
+    cache: &PipelineCache,
+    specializer: &OverlaySpecializer,
+    msaa: bool,
+    (view, depth, marched): (BindingResource, &TextureView, &TextureView),
+    edges: Option<&CachedTexture>,
+) -> BindGroup {
+    let layout = cache.get_bind_group_layout(specializer.composite_layout(msaa, edges.is_some()));
+    match edges {
+        Some(edges) => device.create_bind_group(
+            label,
+            &layout,
+            &BindGroupEntries::sequential((view, depth, marched, &edges.default_view)),
+        ),
+        None => device.create_bind_group(label, &layout, &BindGroupEntries::sequential((view, depth, marched))),
+    }
 }
 
 mod blast;
@@ -2302,9 +2494,11 @@ fn smoke_pass(
     // multisampled target again. That skips loading, storing and resolving it
     // (about 0.2 ms a frame at 1080p on an Apple M4, whatever the smoke's
     // size). Otherwise, and until the resolved pipelines have compiled, they
-    // draw into the multisampled target as the transparent pass needs.
+    // draw into the multisampled target as the transparent pass needs. So they
+    // do with exact edges: the resolved image has no samples to tell apart.
     let resolved_ready = |p: &OverlayPipelines| pipeline_cache.get_render_pipeline(p[1]).is_some();
     let resolved = smoke.msaa
+        && smoke.exact.is_none()
         && transparent_phases
             .get(&extracted_view.retained_view_entity)
             .is_none_or(|phase| phase.items.is_empty())
@@ -2338,7 +2532,8 @@ fn smoke_pass(
                     );
                     let span = diagnostics.time_span(ctx.command_encoder(), "smoke_facet_trace");
                     {
-                        let mut pass = overlay_pass!(ctx, target, resolved, "smoke_facet_trace");
+                        let mut pass =
+                            overlay_pass!(ctx, target, resolved, smoke.exact, depth_view, "smoke_facet_trace");
                         pass.set_scissor_rect(s.x, s.y, s.z.max(1), s.w.max(1));
                         pass.set_pipeline(trace_pipeline);
                         pass.set_bind_group(0, &group, &offsets);
@@ -2350,6 +2545,7 @@ fn smoke_pass(
             FacetPasses::Reduced {
                 coarse_texture,
                 layer,
+                surface,
                 coarse,
                 classify,
                 retrace,
@@ -2388,10 +2584,12 @@ fn smoke_pass(
                             &[(9, coarse_texture.default_view.into_binding())],
                         ),
                     );
+                    let surface = surface.as_ref().map(|texture| &texture.default_view);
                     let refine = [
                         (9, coarse_texture.default_view.into_binding()),
                         (10, layer.default_view.into_binding()),
                         (11, work_buffer.as_entire_binding()),
+                        (12, surface.unwrap_or(&gpu.depth_unused).into_binding()),
                     ];
                     let classify_group = device.create_bind_group(
                         "smoke_facet_classify",
@@ -2403,10 +2601,19 @@ fn smoke_pass(
                         &pipeline_cache.get_bind_group_layout(&pipelines.facet_retrace_layouts[msaa]),
                         &with_extra(BindGroupEntries::sequential(facet_entries()).to_vec(), &refine),
                     );
+                    let mut composite_entries =
+                        BindGroupEntries::sequential((view_binding.clone(), &layer.default_view)).to_vec();
+                    if let Some(surface) = surface {
+                        composite_entries = with_extra(
+                            composite_entries,
+                            &[(2, depth_view.into_binding()), (3, surface.into_binding())],
+                        );
+                    }
                     let composite_group = device.create_bind_group(
                         "smoke_facet_composite",
-                        &pipeline_cache.get_bind_group_layout(&specializer.facet_composite_layout),
-                        &BindGroupEntries::sequential((view_binding.clone(), &layer.default_view)),
+                        &pipeline_cache
+                            .get_bind_group_layout(&specializer.facet_composite_layouts[surface.is_some() as usize]),
+                        &composite_entries,
                     );
 
                     let span = diagnostics.time_span(ctx.command_encoder(), "smoke_facet_coarse");
@@ -2449,7 +2656,8 @@ fn smoke_pass(
 
                     let span = diagnostics.time_span(ctx.command_encoder(), "smoke_facet_composite");
                     {
-                        let mut pass = overlay_pass!(ctx, target, resolved, "smoke_facet_composite");
+                        let mut pass =
+                            overlay_pass!(ctx, target, resolved, smoke.exact, depth_view, "smoke_facet_composite");
                         pass.set_scissor_rect(s.x, s.y, s.z.max(1), s.w.max(1));
                         pass.set_pipeline(composite_pipeline);
                         pass.set_bind_group(0, &composite_group, &offsets);
@@ -2484,12 +2692,17 @@ fn smoke_pass(
                 &vol.texture.default_view,
                 &gpu.open_view,
                 vol.depth.as_ref().map_or(&gpu.depth_unused, |d| &d.texture),
+                vol.edges.as_ref().map_or(&gpu.edges_unused, |t| &t.default_view),
             )),
         );
-        let composite_group = device.create_bind_group(
+        let composite_group = composite_bind_group(
             "smoke_composite",
-            &pipeline_cache.get_bind_group_layout(&specializer.composite_layouts[msaa]),
-            &BindGroupEntries::sequential((view_binding.clone(), depth_view, &vol.texture.default_view)),
+            &device,
+            &pipeline_cache,
+            &specializer,
+            smoke.msaa,
+            (view_binding.clone(), depth_view, &vol.texture.default_view),
+            vol.edges.as_ref(),
         );
 
         let span = diagnostics.time_span(ctx.command_encoder(), "smoke_march");
@@ -2550,7 +2763,7 @@ fn smoke_pass(
 
         let span = diagnostics.time_span(ctx.command_encoder(), "smoke_composite");
         {
-            let mut pass = overlay_pass!(ctx, target, resolved, "smoke_composite");
+            let mut pass = overlay_pass!(ctx, target, resolved, smoke.exact, depth_view, "smoke_composite");
             pass.set_pipeline(composite_pipeline);
             pass.set_bind_group(0, &composite_group, &offsets);
             for s in &vol.scissors {
@@ -2730,6 +2943,17 @@ mod tests {
         panic!("not made: {unmade:#?}");
     }
 
+    /// Turns the camera's exact edges off, or on and has them drawn this way.
+    fn set_exact_edges(app: &mut App, camera: Entity, way: Option<ExactEdges>) {
+        // The first frame sets up what makes the pipelines.
+        app.update();
+        app.world_mut().get_mut::<SmokeCamera>(camera).unwrap().exact_edges = way.is_some();
+        if way.is_some() {
+            let render = app.sub_app_mut(RenderApp).world_mut();
+            render.resource_mut::<OverlaySpecializer>().exact_edges = way;
+        }
+    }
+
     /// The first smoke a camera sees finds its pipelines made. One made only
     /// then would hold up that frame, or leave the smoke undrawn for a while.
     #[test]
@@ -2752,12 +2976,19 @@ mod tests {
                     .is_some_and(|f| matches!(f.passes, FacetPasses::Reduced { .. }))
             }),
         ];
-        for (msaa, hdr) in [(Msaa::Sample4, true), (Msaa::Off, false)] {
+        for (msaa, hdr, exact) in [
+            (Msaa::Sample4, true, Some(ExactEdges::DepthTest)),
+            (Msaa::Sample4, true, Some(ExactEdges::Mask)),
+            (Msaa::Sample4, true, None),
+            (Msaa::Off, false, Some(ExactEdges::DepthTest)),
+        ] {
             let (mut app, camera) = noop_app(msaa, hdr);
+            set_exact_edges(&mut app, camera, exact);
+            let exact_edges = exact.is_some();
             let before = smoke_pipelines(&mut app).len();
             for (style, dial, in_view) in looks {
                 let world = app.world_mut();
-                world.entity_mut(camera).insert(dial);
+                world.entity_mut(camera).insert(SmokeCamera { exact_edges, ..dial });
                 let smoke = world
                     .spawn((crate::Smoke::grenade().with_style(style), Transform::default()))
                     .id();
@@ -2766,7 +2997,7 @@ mod tests {
                     let world = app.sub_app_mut(RenderApp).world_mut();
                     world.query::<&ViewSmoke>().iter(world).any(in_view)
                 });
-                let case = format!("{style:?} at quality {}, {msaa:?}", dial.quality);
+                let case = format!("{style:?} at quality {}, {msaa:?}, exact: {exact:?}", dial.quality);
                 assert!(seen, "{case}: never in view");
                 let late = smoke_pipelines(&mut app).split_off(before);
                 assert!(late.is_empty(), "{case}: made only once in view: {late:?}");
@@ -2777,6 +3008,88 @@ mod tests {
                 app.world_mut().despawn(smoke);
             }
         }
+    }
+
+    /// With exact edges, smoke and fire go only onto the samples behind where
+    /// they begin. Only the multisampled target has samples, so every overlay
+    /// is made for it alone, and with the setting off for the resolved image
+    /// too. The setting can change while smoke and fire are in view. And so for
+    /// both ways of drawing them.
+    #[test]
+    fn exact_edges_take_the_multisampled_target() {
+        use crate::Fireball;
+        use smokescreen::Style;
+
+        /// The colour samples of the overlays' pipelines, in their order.
+        fn overlays(app: &mut App) -> Vec<u32> {
+            let mut samples: Vec<u32> = smoke_pipelines(app)
+                .into_iter()
+                .filter(|(label, _)| {
+                    ["smoke_composite_", "smoke_facet_trace_", "smoke_facet_composite_"]
+                        .iter()
+                        .any(|overlay| label.starts_with(overlay))
+                })
+                .map(|(_, samples)| samples)
+                .collect();
+            samples.sort_unstable();
+            samples
+        }
+
+        // Without MSAA there are no samples to choose from.
+        let (mut app, _) = noop_app(Msaa::Off, true);
+        assert_eq!(overlays(&mut app), [1, 1, 1]);
+
+        let (mut app, camera) = noop_app(Msaa::Sample4, true);
+        // The no-op backend has the depth test, like all but Metal.
+        assert_eq!(overlays(&mut app), [4, 4, 4]);
+        set_exact_edges(&mut app, camera, Some(ExactEdges::Mask));
+        assert_eq!(overlays(&mut app), [4, 4, 4, 4, 4, 4]);
+        set_exact_edges(&mut app, camera, None);
+        assert_eq!(overlays(&mut app), [1, 1, 1, 4, 4, 4, 4, 4, 4, 4, 4, 4]);
+
+        let world = app.world_mut();
+        for (x, style) in [(-2.0, Style::Volumetric), (2.0, Style::Faceted)] {
+            let smoke = crate::Smoke::grenade().with_style(style);
+            world.spawn((smoke, Transform::from_xyz(x, 0.0, 0.0)));
+        }
+        world.spawn((Fireball::bomb(), Transform::from_xyz(0.0, 0.1, 0.0)));
+        until_found(&mut app, 1, 0);
+        for exact in [
+            None,
+            Some(ExactEdges::DepthTest),
+            None,
+            Some(ExactEdges::Mask),
+            Some(ExactEdges::DepthTest),
+        ] {
+            set_exact_edges(&mut app, camera, exact);
+            // What wgpu refuses in one frame comes up in the next.
+            for _ in 0..3 {
+                app.update();
+            }
+            let world = app.sub_app_mut(RenderApp).world_mut();
+            let (smoke, fires) = world.query::<(&ViewSmoke, &fire::ViewFires)>().single(world).unwrap();
+            assert_eq!(smoke.exact, exact);
+            let volumetric = smoke.volumetric.as_ref().expect("volumetric smoke in view");
+            let Some(FacetPasses::Reduced { surface, .. }) = smoke.facets.as_ref().map(|f| &f.passes) else {
+                panic!("faceted smoke in view, at less than full resolution");
+            };
+            let begins = [volumetric.edges.is_some(), surface.is_some(), fires.edges()];
+            assert_eq!(begins, [exact.is_some(); 3]);
+        }
+        assert_eq!(overlays(&mut app).len(), 12, "some made late");
+    }
+
+    /// Only Metal has the mask: on Vulkan wgpu's isn't valid, and elsewhere the
+    /// depth test is as good. OpenGL has neither, and wgpu would panic.
+    #[test]
+    fn exact_edges_are_drawn_in_a_way_the_device_can() {
+        let all = DownlevelFlags::all();
+        assert_eq!(ExactEdges::on(Backends::METAL, all), Some(ExactEdges::Mask));
+        for backend in [Backends::VULKAN, Backends::DX12, Backends::BROWSER_WEBGPU] {
+            assert_eq!(ExactEdges::on(backend, all), Some(ExactEdges::DepthTest), "{backend:?}");
+        }
+        let gl = all - DownlevelFlags::READ_ONLY_DEPTH_STENCIL;
+        assert_eq!(ExactEdges::on(Backends::GL, gl), None);
     }
 
     /// What draws fires and shockwaves, but for the smoke's own composite.
@@ -2827,7 +3140,9 @@ mod tests {
     fn a_blast_in_view_is_marched_until_it_is_over() {
         use crate::{Fireball, Fuse, Shockwave};
         for (msaa, hdr) in [(Msaa::Sample4, true), (Msaa::Off, false)] {
-            let (mut app, _) = noop_app(msaa, hdr);
+            let (mut app, camera) = noop_app(msaa, hdr);
+            // The other way is `exact_edges_take_the_multisampled_target`'s.
+            app.world_mut().get_mut::<SmokeCamera>(camera).unwrap().exact_edges = false;
             let before = smoke_pipelines(&mut app);
             for ours in BLAST_PIPELINES {
                 // For the camera's MSAA only: every game waits for them,
@@ -3046,6 +3361,39 @@ mod tests {
         assert!(!reaches(&light(-2.0, 1.95), min, max));
     }
 
+    /// With MSAA, a pass that went by one of a pixel's depth samples would
+    /// leave a line of what's behind the smoke along the edges of things in
+    /// front of it, and one that covered all of them would hide those edges,
+    /// and thin things altogether. Shockwaves do go by one: they bend the
+    /// picture, and by the farthest sample would bend those edges away.
+    #[test]
+    fn smoke_and_fire_go_by_all_of_a_pixels_depth_samples() {
+        let (mut reads, mut overlays) = (0, 0);
+        for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src/shaders")).unwrap() {
+            let path = file.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy();
+            if name.starts_with("shock_") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                !source.contains("textureLoad(depth_texture"),
+                "{name} should read the depth with `farthest_depth` or `depth_samples`"
+            );
+            for read in ["farthest_depth(depth_texture, ", "depth_samples(depth_texture, "] {
+                reads += source.matches(read).count();
+            }
+            if source.contains("@fragment") {
+                assert!(source.contains("-> Drawn {"), "{name} should draw with `drawn`");
+                overlays += 1;
+            }
+        }
+        // The march, the composite, the faceted look's four passes, and the
+        // fires' march and what evens it out.
+        assert!(reads >= 8, "only {reads} reads of the depth found");
+        assert_eq!(overlays, 3, "the composite, and the faceted look's two");
+    }
+
     #[test]
     fn limits_match_the_shaders() {
         let common = include_str!("shaders/smoke_common.wesl");
@@ -3054,6 +3402,12 @@ mod tests {
             format!("const MAX_HOLES: u32 = {MAX_HOLES}u;"),
             format!("const MAX_LIGHTS: u32 = {MAX_LIGHTS}u;"),
             format!("bake_slots: array<vec4<u32>, {}>,", MAX_SLOTS / 4),
+            format!("const FLAG_TRACED_SHADOWS: u32 = {FLAG_TRACED_SHADOWS}u;"),
+            format!("const FLAG_TRACED_OCCLUSION: u32 = {FLAG_TRACED_OCCLUSION}u;"),
+            format!("const FLAG_DEBUG_SILHOUETTE: u32 = {FLAG_DEBUG_SILHOUETTE}u;"),
+            format!("const FLAG_DEBUG_TRANSMITTANCE: u32 = {FLAG_DEBUG_TRANSMITTANCE}u;"),
+            format!("const FLAG_AS_SHOWN: u32 = {}u;", fire::FLAG_AS_SHOWN),
+            format!("const FLAG_EXACT_EDGES: u32 = {FLAG_EXACT_EDGES}u;"),
         ] {
             assert!(common.contains(&line), "smoke_common.wesl should say `{line}`");
         }

@@ -175,7 +175,8 @@ The README's tables come from `cargo bench -p smokescreen`. The weak spots:
   about 0.6 ms of the best step's 1.43 close up, and the march's floor at
   a quarter about 0.2. The composite's pass over the multisampled target
   (about 0.2 ms at any distance) is gone while nothing transparent is on
-  screen. With something transparent, the composite could join Bevy's
+  screen, if exact edges are off (`SmokeCamera::exact_edges`): they need its
+  samples. With something transparent, the composite could join Bevy's
   transparent pass instead of a pass of its own, if its upsample moved to
   a compute pass. The depth measurement comes
   back from the GPU a few frames late; a CPU estimate from the rule would

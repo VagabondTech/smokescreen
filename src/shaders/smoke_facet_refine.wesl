@@ -9,14 +9,17 @@
 // the cheap ones that would share their SIMD groups. Both write premultiplied
 // smoke into `layer`, which is composited over the scene afterwards.
 
-import package::shaders::smoke_common::FLAG_DEBUG_SILHOUETTE;
+import package::shaders::smoke_common::{FLAG_DEBUG_SILHOUETTE, FLAG_EXACT_EDGES, farthest_depth};
 import package::shaders::smoke_facets::{
-    view, globals, depth_texture, trace_all, pixel_ray, scene_distance, inside_slot, whiteout,
+    view, globals, depth_texture, trace_all, pixel_ray, raw_depth_at, scene_distance, inside_slot, whiteout,
     Lighting, surface_normal, sun_visibility, ambient_visibility, radiance, oct_decode
 };
 
 @group(0) @binding(9) var coarse_in: texture_2d<u32>;
 @group(0) @binding(10) var layer: texture_storage_2d<rgba16float, write>;
+// With exact edges, how far off the surface is that a pixel of `layer` shows,
+// as the depth buffer holds it. Written only where there is one.
+@group(0) @binding(12) var surface_out: texture_storage_2d<r32float, write>;
 
 // Step budget of a retraced pixel. Queued pixels are the hard ones (rays
 // grazing a silhouette on their way to a surface behind it) and few, so they
@@ -217,8 +220,16 @@ fn store(px: vec2<u32>, v: vec4<f32>) {
     textureStore(layer, vec2<i32>(px), v);
 }
 
+// The smoke's surface, `t` along the pixel's ray.
+fn store_surface(px: vec2<u32>, v: vec4<f32>, t: f32) {
+    store(px, v);
+    if ((view.facet.w & FLAG_EXACT_EDGES) != 0u) {
+        textureStore(surface_out, vec2<i32>(px), vec4<f32>(raw_depth_at(vec2<f32>(px) + 0.5, t)));
+    }
+}
+
 fn pixel_scene_distance(px: vec2<u32>, local: vec2<f32>, rd: vec3<f32>) -> f32 {
-    let raw = textureLoad(depth_texture, vec2<i32>(px) + vec2<i32>(view.viewport.xy), 0);
+    let raw = farthest_depth(depth_texture, vec2<i32>(px) + vec2<i32>(view.viewport.xy));
     return scene_distance(local, rd, raw);
 }
 
@@ -230,7 +241,7 @@ fn classify_pixel(px: vec2<u32>) -> bool {
 
     let inside = inside_slot(ray.ro);
     if (inside >= 0) {
-        store(px, vec4<f32>(finish(whiteout(u32(inside))), 1.0));
+        store_surface(px, vec4<f32>(finish(whiteout(u32(inside))), 1.0), 0.0);
         return false;
     }
 
@@ -275,7 +286,7 @@ fn classify_pixel(px: vec2<u32>) -> bool {
             let g = gather_lighting(slot, t, n);
             if (g.sun_ok && g.ambient_ok) {
                 let p = ray.ro + ray.rd * t;
-                store(px, vec4<f32>(finish(radiance(slot, p, n, g.light)), 1.0));
+                store_surface(px, vec4<f32>(finish(radiance(slot, p, n, g.light)), 1.0), t);
                 return false;
             }
         }
@@ -312,7 +323,7 @@ fn retrace_pixel(px: vec2<u32>) {
     }
     if (hit.trace.hit) {
         let t = hit.trace.t;
-        store(px, vec4<f32>(finish(surface_color(hit.slot, ray.ro + ray.rd * t, ray.rd, t)), 1.0));
+        store_surface(px, vec4<f32>(finish(surface_color(hit.slot, ray.ro + ray.rd * t, ray.rd, t)), 1.0), t);
         return;
     }
     // Anti-aliasing: a miss that passed within half a pixel of the surface.
@@ -320,6 +331,6 @@ fn retrace_pixel(px: vec2<u32>) {
     if (coverage > 0.0) {
         let t = hit.trace.near_t;
         let color = finish(surface_color(hit.near_slot, ray.ro + ray.rd * t, ray.rd, t));
-        store(px, vec4<f32>(color * coverage, coverage));
+        store_surface(px, vec4<f32>(color * coverage, coverage), t);
     }
 }

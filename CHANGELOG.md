@@ -161,6 +161,27 @@ versions) are marked **results**.
   Bevy's clock many times faster: at normal speed that never jumps so far.
 - Changing `Smoke::density` on a grown smoke changes the light inside it too,
   not only how much it hides.
+- With MSAA, which Bevy turns on by default, thin things in front of a smoke
+  stay whole, and what's behind the smoke no longer shows in a thin, broken
+  line along the edges there. On a pixel that such an edge crosses, volumetric
+  and faceted smoke went by the first of its depth samples, and covered all of
+  the pixel or none of it. With 4 samples, up to 75 % of what's behind the
+  smoke showed in 17 to 34 % of those pixels, and a mesh fence with wires 0.6
+  pixels wide kept 36 % of its contrast, or 23 % at the cheapest dial step.
+  Fires did the same. Now smoke and fires go only onto those of a pixel's
+  samples that lie behind where they begin. Nothing shows, and the fence keeps
+  all its contrast at every step.
+  - It takes a pass over the camera's multisampled texture on every frame with
+    smoke or a fire in view: about 0.3 ms at 1080p on an Apple M4, and 0.9 ms
+    at 4K. With both in view it's two. While something transparent is in view,
+    that pass was there before.
+  - `SmokeCamera::exact_edges` is new, and on by default. Set it to `false` to
+    save that pass. Then up to a pixel of smoke covers the edges of whatever
+    stands in front of it, and what's thinner disappears, more of it than
+    before.
+  - Things thinner than about a pixel still disappear inside a smoke, or
+    between two, where the smoke behind them is dense.
+  - Nothing changes without MSAA, and no results change.
 - Fires and shockwaves show if they go off a little under the ground. Only the
   surface of a terrain is solid to them, or of a floor or a crate made of a
   mesh (`SmokeObstacle`, `VoxelObstacles::from_triangles`). The voxels right

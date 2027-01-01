@@ -573,6 +573,14 @@ fn pixel_ray(local: vec2<f32>) -> Ray {
     return r;
 }
 
+// What the depth buffer holds of something `t` along the ray through `local`.
+fn raw_depth_at(local: vec2<f32>, t: f32) -> f32 {
+    let uv = local / view.target_size.xy;
+    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    let near_point = view.world_from_clip * vec4<f32>(ndc, 1.0, 1.0);
+    return distance(near_point.xyz / near_point.w, view.camera_position.xyz) / max(t, 1e-3);
+}
+
 // Distance along the ray through `local` to a depth-buffer value.
 fn scene_distance(local: vec2<f32>, rd: vec3<f32>, raw_depth: f32) -> f32 {
     if (raw_depth <= 0.0) {

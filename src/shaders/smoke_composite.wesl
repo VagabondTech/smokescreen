@@ -2,7 +2,8 @@
 // the scene by the fixed-function blender: scene * transmittance + light.
 //
 // Each smoke texel was marched against the depth of one representative
-// full-resolution texel. For every full-resolution pixel we take the 2x2
+// full-resolution texel (with MSAA, that of its farthest sample, as are all
+// depths here). For every full-resolution pixel we take the 2x2
 // smoke texels around it and weight them by bilinear position and by how
 // close their representative depth is to this pixel's depth, so smoke doesn't
 // bleed across the silhouettes of objects in front of it. Where the four
@@ -10,8 +11,17 @@
 // longer march steps leave them noisier), any blend of them does too, so they
 // are blended by position alone and the depth buffer is left unread. At full
 // resolution a pixel's own texel is all it needs.
+//
+// With MSAA, that alone would lay up to a pixel of smoke over the edges of
+// things in front of it, and over thin things altogether. So with
+// EXACT_EDGES the smoke goes only onto those of a pixel's samples that lie
+// behind where it begins (`begins`), which the march writes down for each of
+// its rays. That takes the multisampled target.
 
-import package::shaders::smoke_common::{SmokeView, FLAG_AS_SHOWN, FLAG_DEBUG_TRANSMITTANCE};
+import package::shaders::smoke_common::{
+    SmokeView, DepthSamples, Drawn, FLAG_AS_SHOWN, FLAG_DEBUG_TRANSMITTANCE, SKY, depth_samples, drawn, farthest,
+    farthest_depth
+};
 
 // How far apart, in every channel, the four texels around a pixel may be for
 // it to skip the depth weights: no weights could then move the pixel by more.
@@ -34,7 +44,18 @@ const AGREE_STEP: f32 = 0.11;
 @group(0) @binding(1) var depth_texture: texture_depth_multisampled_2d;
 @else
 @group(0) @binding(1) var depth_texture: texture_depth_2d;
+// The smoke's light, and the share of the scene that shows through it. With
+// EXACT_EDGES, if none does, that's where the smoke begins, as less than 0
+// (`store` in `smoke_march.wesl`). For a fire it stays 0.
 @group(0) @binding(2) var smoke_texture: texture_2d<f32>;
+// Per smoke texel, as the depth buffer holds them: x: how far off the scene is
+// that its ray was marched up to, y: where its smoke begins, or 0 without any.
+@if(EXACT_EDGES)
+@group(0) @binding(3) var edges_texture: texture_2d<f32>;
+
+// Depths closer to each other than this are the same thing's: a surface seen
+// at a slant, mostly.
+const SAME: f32 = 1.03;
 
 struct FullscreenOutput {
     @builtin(position) position: vec4<f32>,
@@ -55,7 +76,7 @@ fn linear_depth(raw: f32) -> f32 {
 }
 
 @fragment
-fn fragment(in: FullscreenOutput) -> @location(0) vec4<f32> {
+fn fragment(in: FullscreenOutput) -> Drawn {
     let target_px = vec2<i32>(floor(in.position.xy));
     let local = vec2<f32>(target_px) - view.viewport.xy;
     let divisor = view.march.w;
@@ -67,15 +88,26 @@ fn fragment(in: FullscreenOutput) -> @location(0) vec4<f32> {
     let base = vec2<i32>(floor(u));
     let f = u - vec2<f32>(base);
 
+    // With EXACT_EDGES, the pixel's samples, and how far off one must be for
+    // the smoke to go onto it.
+    var samples = SKY;
+    var limit = 0.0;
+
     // At full resolution every pixel has a smoke texel of its own, marched
     // against its own depth: the bilinear weights of its neighbours are all
-    // but zero, so take it alone and leave the depth buffer unread.
+    // but zero, so take it alone.
     if (divisor == 1.0) {
-        let smoke = textureLoad(smoke_texture, clamp(base, vec2<i32>(0), low_max), 0);
+        let own = clamp(base, vec2<i32>(0), low_max);
+        var smoke = textureLoad(smoke_texture, own, 0);
         if (smoke.a > 0.999) {
             discard;
         }
-        return finish(smoke);
+        @if(EXACT_EDGES) {
+            samples = depth_samples(depth_texture, target_px);
+            limit = begins(samples, textureLoad(edges_texture, own, 0).xy);
+            smoke.a = max(smoke.a, 0.0);
+        }
+        return drawn(finish(smoke), samples, limit);
     }
 
     // Fetch the 2x2 smoke texels first: most pixels in the scissor rect see
@@ -83,33 +115,66 @@ fn fragment(in: FullscreenOutput) -> @location(0) vec4<f32> {
     var texels: array<vec4<f32>, 4>;
     var coords: array<vec2<i32>, 4>;
     var clear = true;
+    // With EXACT_EDGES, whether all four are opaque, and then where the nearest
+    // smoke begins.
+    var opaque = true;
+    var front = 0.0;
     for (var k = 0; k < 4; k++) {
         let c = clamp(base + vec2<i32>(k & 1, k >> 1), vec2<i32>(0), low_max);
         coords[k] = c;
         texels[k] = textureLoad(smoke_texture, c, 0);
         clear = clear && texels[k].a > 0.999;
+        @if(EXACT_EDGES) {
+            opaque = opaque && texels[k].a < 0.0;
+            front = max(front, -texels[k].a);
+            texels[k].a = max(texels[k].a, 0.0);
+        }
     }
     if (clear) {
         discard;
     }
-    // Four texels that agree: blend them by position, without the depth.
+    // Where the four texels agree, they can be blended by position.
     let lo = min(min(texels[0], texels[1]), min(texels[2], texels[3]));
     let hi = max(max(texels[0], texels[1]), max(texels[2], texels[3]));
-    let agree = AGREE * max(1.0, view.march.y / AGREE_STEP);
-    if (all(hi - lo <= vec4<f32>(agree))) {
-        let smoke = mix(mix(texels[0], texels[1], f.x), mix(texels[2], texels[3], f.x), f.y);
-        if (smoke.a > 0.999) {
+    let agree = all(hi - lo <= vec4<f32>(AGREE * max(1.0, view.march.y / AGREE_STEP)));
+    let blend = mix(mix(texels[0], texels[1], f.x), mix(texels[2], texels[3], f.x), f.y);
+    // If they're all opaque too, they bring along all it takes. Close up at 4K
+    // on an Apple M4, leaving `edges_texture` unread there saved 0.6 of the
+    // 1.5 ms a frame that EXACT_EDGES cost.
+    @if(EXACT_EDGES) {
+        if (agree && opaque) {
+            return drawn(finish(blend), depth_samples(depth_texture, target_px), front);
+        }
+    }
+    @if(EXACT_EDGES) var edges: array<vec2<f32>, 4>;
+    @if(EXACT_EDGES) {
+        samples = depth_samples(depth_texture, target_px);
+        // The nearest of the four, of either.
+        var nearest = vec2<f32>(0.0);
+        for (var k = 0; k < 4; k++) {
+            edges[k] = textureLoad(edges_texture, coords[k], 0).xy;
+            nearest = max(nearest, edges[k]);
+        }
+        limit = begins(samples, nearest);
+        if (farthest(samples) > limit) {
             discard;
         }
-        return finish(smoke);
+    }
+    if (agree) {
+        if (blend.a > 0.999) {
+            discard;
+        }
+        return drawn(finish(blend), samples, limit);
     }
 
-    let z = linear_depth(textureLoad(depth_texture, target_px, 0));
+    @if(EXACT_EDGES) let z = linear_depth(farthest(samples));
+    @else let z = linear_depth(farthest_depth(depth_texture, target_px));
     var sum = vec4<f32>(0.0);
     var weight_sum = 0.0;
     for (var k = 0; k < 4; k++) {
-        let representative = viewport_origin + min(vec2<i32>(floor(vec2<f32>(coords[k]) * divisor)), full_max);
-        let zs = linear_depth(textureLoad(depth_texture, representative, 0));
+        @if(EXACT_EDGES) let zs = linear_depth(edges[k].x);
+        @else let representative = viewport_origin + min(vec2<i32>(floor(vec2<f32>(coords[k]) * divisor)), full_max);
+        @if(!EXACT_EDGES) let zs = linear_depth(farthest_depth(depth_texture, representative));
         let wx = select(1.0 - f.x, f.x, (k & 1) == 1);
         let wy = select(1.0 - f.y, f.y, (k >> 1) == 1);
         let relative = abs(zs - z) / max(z, 1e-3);
@@ -123,7 +188,23 @@ fn fragment(in: FullscreenOutput) -> @location(0) vec4<f32> {
     if (smoke.a > 0.999) {
         discard;
     }
-    return finish(smoke);
+    return drawn(finish(smoke), samples, limit);
+}
+
+// How far off a pixel's samples must be for its smoke to go onto them: behind
+// where the smoke begins, by the `nearest` of the texels round it (x and y as
+// in `edges_texture`).
+//
+// The colour is the smoke up to the pixel's farthest sample, so that one gets
+// it too, and with it all of the same surface: where smoke thins out over the
+// ground, only the colour knows how. Unless all of the rays went past what's
+// there, as they can past a thin pole: then the colour is that of the smoke
+// behind it.
+@if(EXACT_EDGES)
+fn begins(samples: DepthSamples, nearest: vec2<f32>) -> f32 {
+    let far = farthest(samples);
+    let met = far <= nearest.x * SAME;
+    return max(nearest.y, select(0.0, far * SAME, met));
 }
 
 // The premultiplied colour and coverage the blender applies.
