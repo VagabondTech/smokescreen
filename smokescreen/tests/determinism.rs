@@ -7,7 +7,8 @@
 //! stop, and with crisp ones. And hash levels voxelised from meshes and from
 //! thin boxes, with clouds filled in them, and clouds and smoke walls popped
 //! right against walls and a little under the ground, and which clouds
-//! explosions right against walls reach. And how wind goes through levels.
+//! explosions right against walls reach. And how wind goes through levels, and
+//! clouds that grow with it.
 //! The hashes must be the same on every platform the game ships on: run this
 //! in CI on each.
 
@@ -530,6 +531,100 @@ fn wind_is_the_same_everywhere() {
     println!("wind determinism hash: {:#018x}", hash.0);
     if EXPECTED_WIND != 0 {
         assert_eq!(hash.0, EXPECTED_WIND, "the wind differs from the recorded platform");
+    }
+}
+
+/// Recorded on aarch64-apple-darwin, like `EXPECTED`.
+const EXPECTED_GROWTH: u64 = 0xbcf4_2825_992d_4cc9;
+
+/// Clouds that grow with the wind in the test level, in metres and in Z-up
+/// inches, while the wind turns, picks up and drops, with bullets, and with
+/// explosions that go through walls and ones that don't.
+#[test]
+fn clouds_that_grow_with_the_wind_are_the_same_everywhere() {
+    let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
+    let growths = [
+        WindGrowth::default(),
+        WindGrowth {
+            share: 0.2,
+            ahead: 0.0,
+            stays: 2.0,
+        },
+        WindGrowth {
+            share: 0.25,
+            ahead: 5.0,
+            stays: 6.0,
+        },
+    ];
+    let mut blocked = 0;
+    for units in [Units::METRES_Y_UP, common::z_up_inches()] {
+        let mut config = Config::new(units, 128.0);
+        config.tuning.holes.as_mut().unwrap().explosion_through_walls = units.up == UpAxis::Y;
+        let (a, b) = (Vec3::new(-24.0, -0.6, -18.0), Vec3::new(24.0, 7.8, 21.0));
+        let (a, b) = (units.from_internal(a), units.from_internal(b));
+        let size = config.tuning.voxel_size;
+        let level = VoxelObstacles::from_level(a.min(b), a.max(b), size, &common::level_in(units)).with_wind(units);
+        let mut smokes = Smokes::new(config, level);
+        for (wind, tick) in [
+            (Vec3::new(3.0, 0.0, 4.0), 0),
+            (Vec3::new(6.0, 0.0, 1.0), 422),
+            (Vec3::new(5.0, 0.3, 4.0), 460),
+            (Vec3::new(-2.0, 0.0, 5.0), 1164),
+            (Vec3::ZERO, 1900),
+        ] {
+            smokes.wind(units.from_internal(wind), tick);
+        }
+        for (i, (origin, seed)) in common::pops().into_iter().enumerate() {
+            let spec = CloudSpec::new(units.from_internal(origin), 37 * i as u64, seed, Style::Volumetric);
+            // One of them stays as it is.
+            smokes.pop(CloudSpec {
+                wind_growth: (i != 5).then_some(growths[i % 3]),
+                ..spec
+            });
+        }
+        // And a smoke wall and a box.
+        let half_extents = units.from_internal(Vec3::new(3.0, 1.5, 2.0)).abs();
+        let end = units.from_internal(Vec3::new(4.0, 0.05, -9.0));
+        for (source, origin) in [
+            (CloudSource::Line { end }, Vec3::new(-5.0, 0.05, -5.0)),
+            (CloudSource::Box { half_extents }, Vec3::new(-14.0, 1.5, 2.0)),
+        ] {
+            let spec = CloudSpec::new(units.from_internal(origin), 300, 77, Style::Volumetric);
+            smokes.pop(CloudSpec {
+                source,
+                wind_growth: Some(growths[0]),
+                ..spec
+            });
+        }
+        let mut rng = common::Rng(0x0006_0a7d_0000_0003);
+        let (lo, hi) = (Vec3::new(-22.0, 0.1, -16.0), Vec3::new(22.0, 4.0, 18.0));
+        for tick in (20..2500).step_by(31) {
+            let mut point = || units.from_internal(rng.point(lo, hi));
+            if tick % 7 == 0 {
+                smokes.bullet(point(), point(), tick);
+            }
+            if tick % 5 == 0 {
+                smokes.explosion(point(), None, tick);
+            }
+            smokes.advance(tick);
+            let view = smokes.view(tick);
+            for _ in 0..60 {
+                let (a, b) = (point(), point());
+                let blocks = view.blocks_sight(a, b);
+                blocked += blocks as u32;
+                hash.word(view.occlusion(a, b).to_bits());
+                hash.word(blocks as u32);
+            }
+        }
+    }
+    println!(
+        "determinism hash of clouds that grow with the wind: {:#018x}, {blocked} blocked",
+        hash.0
+    );
+    // Enough of the lines go through smoke for the hash to mean something.
+    assert!(blocked > 3_000, "only {blocked} lines were blocked");
+    if EXPECTED_GROWTH != 0 {
+        assert_eq!(hash.0, EXPECTED_GROWTH, "the clouds differ from the recorded platform");
     }
 }
 

@@ -54,7 +54,8 @@ pub struct Grid {
     /// (see `FILLED_MAX`), or [`EMPTY_VOXEL`].
     pub distance: Vec<u8>,
     /// Per voxel: signed distance to the fill plus its halo, encoded with
-    /// `encode_region`; 255 ("far outside") when no halo was requested.
+    /// `encode_region`; 255 ("far outside") when no halo was requested, or
+    /// empty for the same everywhere.
     /// Faceted puffs are clipped to it so they never poke through walls.
     pub region: Vec<u8>,
     /// Per voxel: [`occupancy`] values. Known for every voxel next to a
@@ -385,15 +386,10 @@ impl Grid {
     /// density, it is the open fraction to divide by (see
     /// [`Self::sample_distance`]).
     pub fn open_texels(&self) -> Vec<u8> {
-        (0..self.len())
-            .map(|i| {
-                if self.occupancy.get(i) == Some(&occupancy::SOLID) {
-                    0
-                } else {
-                    255
-                }
-            })
-            .collect()
+        let open = |&o: &u8| if o == occupancy::SOLID { 0 } else { 255 };
+        let mut out: Vec<u8> = self.occupancy.iter().map(open).collect();
+        out.resize(self.len(), 255);
+        out
     }
 
     /// Signed distance (metres) to the fill plus its halo, trilinearly
@@ -452,10 +448,18 @@ impl Grid {
     /// visibility, sky visibility, region. Without lighting both visibility
     /// channels are 255 (fully lit).
     pub fn rgba_texels(&self, lighting: Option<&[[u8; 2]]>) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.len() * 4);
-        for i in 0..self.len() {
-            let [sun, sky] = lighting.map_or([255, 255], |l| l[i]);
-            out.extend_from_slice(&[self.distance[i], sun, sky, self.region[i]]);
+        let region = match &self.region[..] {
+            [] => vec![255; self.len()],
+            region => region.to_vec(),
+        };
+        let lighting = lighting.map_or_else(|| vec![[255; 2]; self.len()], <[_]>::to_vec);
+        // One plain loop over whole channels, which the compiler does many
+        // voxels at a time in: a cloud that grows with the wind is sent to the
+        // GPU every tick.
+        let mut out = vec![0; self.len() * 4];
+        let texels = out.as_chunks_mut::<4>().0.iter_mut();
+        for (((texel, &d), &[sun, sky]), &region) in texels.zip(&self.distance).zip(&lighting).zip(&region) {
+            *texel = [d, sun, sky, region];
         }
         out
     }

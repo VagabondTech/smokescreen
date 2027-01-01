@@ -67,16 +67,16 @@ both).
    off unless a game asks for it, and has a switch of its own in the demo.
    - Wind is in. `VoxelObstacles::with_wind` works out how it goes round a
      level, and `Level::air` says so. V switches it in the demo.
-   - Smoke that grows with it: it reaches further downwind, leaves smoke
-     behind, and goes in at doors. Each smoke says for itself whether it does,
-     and today's stays the default. It works outside the repository, with
-     tests. It hides more, 1.7 times as much over its life in a wind of
-     4.5 m/s, so it has to be played before its settings are fixed.
-     `CloudSpec` gains a field, which makes that version 0.3.
+   - Smoke that grows with it is in. It reaches further downwind, leaves smoke
+     behind, and goes in at doors. Each smoke says for itself whether it does
+     (`Smoke::with_wind_growth`), and N switches it in the demo. It hides more,
+     1.7 times as much over its life in a wind of 4.5 m/s: playing it has to
+     tell whether `WindGrowth`'s defaults are right. `CloudSpec` has a new
+     field, so the next version is 0.3.
    - Drawing it for less: each growing cloud is sent to the GPU and baked anew
-     every tick. Eight took 2.6 to 3.9 ms a frame on an Apple M4, where eight
-     of today's take 0.4 to 0.9. The GPU could go over from one fill to the
-     next by itself.
+     every tick. Eight add 5.4 ms to a 1080p frame on an Apple M4, where eight
+     that stay add 2.0, and 2.4 ms even out of view. The GPU could go over from
+     one fill to the next by itself.
    - Fog: low banks that go round buildings and in at doors, as a plugin of
      its own, with smokes and fires standing in it rather than out of it.
 2. **Real GPUs.** Done on an Apple M4 (Metal): the showcase, the README's

@@ -323,6 +323,18 @@ impl HoleKind {
         }
     }
 
+    /// How far the smoke has come back in from the edge, `age` seconds after
+    /// the event (metres). A bullet's tunnel closes too soon to count.
+    pub(crate) fn come_back(&self, age: f32, s: &HoleSettings) -> f32 {
+        match *self {
+            HoleKind::Bullet { .. } => 0.0,
+            HoleKind::Explosion { radius, crisp, .. } => {
+                let p = smoothstep(s.explosion_hold, s.explosion_refill, age);
+                p * p * radius * if crisp { 0.8 } else { 0.6 }
+            }
+        }
+    }
+
     /// Bounds of the hole at its largest.
     pub(crate) fn bounds(&self, s: &HoleSettings) -> (Vec3, Vec3) {
         match *self {

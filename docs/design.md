@@ -47,7 +47,7 @@ They have to cover everywhere smoke can go: outside them is open air, without ev
 
 On one core of an Apple M4, at 0.3 m, `from_triangles` takes 0.07 s for hills 100 m square and 13 m high with 300,000 triangles, and 0.4 s for ones 256 m square with 1.1 million. Reading either back from bytes (2.3 and 14 MB) takes less than a millisecond. `from_level` over a `BoxObstacles` asks every box about every voxel, which is fine for a small level but not for a big one: in a region 8 m high, 176 boxes on 100 m take 0.4 s, and 1,471 on 256 m take 20 s, where the same boxes as triangles take 0.3 s. A browser gives Bevy no worker threads, so there the main thread does it in one go.
 
-**Wind, if the game asks for it.** `VoxelObstacles::with_wind`, or `SmokePlugin::wind_round_obstacles` for marked meshes, works out which way the air goes everywhere in the level, and `Level::air` answers with it (`smokescreen/src/wind.rs`). Nothing in the two crates asks yet.
+**Wind, if the game asks for it.** `VoxelObstacles::with_wind`, or `SmokePlugin::wind_round_obstacles` for marked meshes, works out which way the air goes everywhere in the level, and `Level::air` answers with it (`smokescreen/src/wind.rs`). Smoke that grows with the wind asks (section 1), and so can a game, for dust and leaves of its own.
 
 ![Streaks of air in the demo](wind.jpg)
 
@@ -119,13 +119,53 @@ The fill is a state machine that can stop after any small step and pick up where
 
 Faceted and crystal clouds add a halo, two distance transforms, puff seeding and binning to the same state machine. The halo is the space past the fill that puffs may bulge into: free space within the overhang plus 0.2 m of it (0.65 m, about two voxels), by the same steps as the spread but plain Euclidean lengths. It grows from the filled voxels with an open face, through a queue rather than a heap: a filled voxel whose six face neighbours are all filled reaches nothing sooner than they do. The region (the fill and its halo) is stored as a signed distance, two chamfer transforms: the distance in, over the halo's box and the voxels as far around it as the encoding reaches (`REGION_RANGE`), and the distance out, over the halo's box and one voxel around it, which holds every region voxel's nearest outside voxel. Crystal puffs are sized at seeding so that, at their biggest and in any orientation, they stay inside the space the fill may occupy: they are never clipped when drawn, so they must never poke through a wall.
 
+### Smoke that grows with the wind
+
+Off unless a smoke asks for it (`CloudSpec::wind_growth`, volumetric clouds only). The code is in `smokescreen/src/downwind.rs`.
+
+![The same smoke at four times after it popped, in three rows: in the first it stays where it is, in the other two it grows to the left with the wind, past a pillar, and clears from the doorway](growing.jpg)
+
+*One smoke in a wind of 4.5 m/s. In the first row it stays, in the last it grows as by default, and in the middle with `share` 0.1, `ahead` 4 and `stays` 10.*
+
+**The smoke itself is never moved.** 24 points of the grenade's fill are. Each goes with the air at its own place (`Level::air`), at 15 % of its speed, along walls rather than into them, and keeps its distance from the others. Once a second the cloud is filled again, from where the points are and from everywhere they have been lately: where they were 14 seconds ago hardly any smoke is left. A step downwind costs less than one to the side, so the cloud reaches ahead of the points by as far as the smoke goes in 8 seconds. Those three numbers are `WindGrowth`'s. Each of these is a fill like any other, so it goes round corners and in at doors, never through a wall, and padding, bricks and sample cells work as they do for a grenade's.
+
+**A smoke wall or a box** has more points, or it would fall apart. A wall has more along its line before the other 23: 5 to 8 for one of 6 m, 9 to 16 for one of 12 m. With a grenade's 24, one of 11 m or more had gaps after two seconds. In a box smoke starts ever later towards the sides, and 24 points lost those: it got a metre shorter at either end as it started to grow. So it has up to 63, out to its sides, and each also has some of the smoke between it and the next ones. Now one of 8 × 3 × 8 m hides 3.9 to 4.4 m either side of its middle while it grows, where one that stays hides 4.3.
+
+**In between** the cloud goes over from one fill to the next, tick by tick (`Between`). In each voxel the distance goes from the one fill's to the other's. A front that has got a voxel further is then part of the way there, where fading the one cloud out and the other in would show both.
+
+**A cloud at a tick needs the grenade's fill and the two around that tick,** and none of those before. Where the points have been follows from the grenade's fill, the level and the winds since. So a late joiner, a replay that jumps and a server that rewinds all find the same cloud. Hearing of one ten seconds late takes 5.5 ms on an Apple M4, and 0.5 ms for a cloud that stays.
+
+**The next fill is worked on a little every tick,** points and all, and comes out the same however that's split. For that it has to know its wind in time: fill n goes by the winds up to the tick of fill n − 2. So a change of the wind shows in the cloud one to two seconds later. For its first second a cloud only blooms, and a grenade takes no more work when it pops than any other. In the test level a tick asks the level at most 2,500 questions for a grenade's cloud that grows, and 1,300 for one that stays.
+
+**In calm air** the points stay where they are. Then the cloud is its grenade's fill, at no more cost, and so is one in a closed room. Only its light can fall a little differently at the edge of a wall's shadow: rays are cast from every second voxel, and its grid starts at another one.
+
+**A blast** clears the smoke that was there when it went off, and leaves no hole in what only gets there later. The wind closes its hole from the windward side: the lee edge stays where the blast left it.
+
+**When the level changes** the cloud goes by the new one from its next fill on. It goes in at a door that has opened, and no further through one that has shut. What's already past it stays until it clears.
+
+**It hides more than a smoke that stays,** which is the point of it and the thing to watch. This is how long the stretch is that one hides in the open, 1.5 m up and seen from the side, in metres times seconds over its life, against one that stays (the average of 12 seeds):
+
+| `WindGrowth` | 2 m/s | 4.5 m/s | 8 m/s |
+|---|---|---|---|
+| the default (`share` 0.15, `ahead` 8, `stays` 14) | 1.3 × | 1.7 × | 1.9 × |
+| `share` 0.1, `ahead` 4, `stays` 10 | 1.1 × | 1.3 × | 1.6 × |
+| `share` 0.1, `ahead` 2, `stays` 8 | 1.05 × | 1.2 × | 1.45 × |
+
+At its longest, after 12 seconds in 4.5 m/s, the default hides 12.3 m where one that stays hides 6.2 m. The place it was thrown at is clear again after 13 seconds instead of 17.
+
+**What it costs** is mostly the drawing: see section 2, and "Cost and memory".
+
 ## 2. Lighting and upload (volumetric and faceted, once per grenade)
 
 Once a fill is done, `bevy_smokescreen` works out per voxel whether the level hides the sun (one ray) and the sky (six rays). It casts them from every second voxel along each axis, and from those with none of these beside them: in a gap a voxel wide, every second voxel can lie in the walls. The others take the average of the light around them. That is what makes indoor smoke darker. It takes about 1 ms on an Apple M4 (3 ms for a faceted cloud, whose puffs reach further), on the async compute pool, and the cloud is drawn fully lit until the result arrives, usually a frame later. It is worked out once per cloud, so a smoke that stands while the sun moves keeps the level's shade from when it popped; its own shading follows the sun (section 3).
 
+A cloud that grows with the wind has this done for each of its fills, before that fill shows (1.5 to 2.3 ms each, once a second). At a tick the light in a voxel lies between the two fills', as its distance does, and where only one of them reaches it's that one's (`Between::light`). So a cloud that gets in at a door is dark in there from the start.
+
 No light may come through a wall. A solid voxel has none of its own, and what it could take from the voxels around it is a mix of both sides' in a wall a voxel thick. Up to 0.2.2 every sample by a wall read that mix, which drew a bright strip along the shaded side and a dark one along the sunlit side. Now volumetric smoke takes its light from the open voxels only, as it does its density: the bake (section 3) clears the solid ones, and the march divides by the share of open ones. That is exact for walls at least a voxel thick. Where a thinner wall's face lies past the middle of its voxel, samples in front of it read the voxels behind it, for light as for density, so some still comes through: 0.26 of the sun on average by a wall of 10 cm (it was 0.42), and 0.06 by one of 20 cm (0.34). Faceted puffs are lit without the open mask, from points that can lie up to a voxel deep in a wall. For them each solid voxel has the light of the open ones beside it, and one deeper in the wall that of the solid ones before it. At the face of a wall two voxels thick that is right, and at one a voxel thick 0.13 of the sun comes through on average (it was 0.34).
 
 The grid is 48×24×48 RGBA8 (distance, sun visibility, sky visibility, wall clip), 221 KB, plus an R8 open mask (55 KB). They go into one slot of 3D texture atlases with up to 32 slots. Each slot keeps an empty border, so trilinear filtering never bleeds into the neighbouring slot.
+
+A cloud that grows with the wind needs more room, 64×24×64, and is another shape every tick, so its 490 KB are sent anew every tick too. All slots are the same size. Once there's a wind, or else as the first such cloud pops, the atlases are made anew with larger ones, and the smokes there are move along. That takes one long frame, some 15 ms on an Apple M4, which is why `SmokeWind`'s docs ask for the first one while the level loads. They stay that size. A smaller grid lies in the corner of its slot and its last voxels are repeated over the rest, so a sample from past its edge reads what it always did. In the larger atlases coordinates round differently, which moved fewer than 0.1 % of the pixels in the demo's captures, nearly all by a single level of 255. Without a wind nothing changed at all.
 
 ## 3. Bake (GPU compute, only for slots that changed)
 
@@ -365,6 +405,8 @@ Volumetric smoke has no hard silhouette, so for it the demo's `agreement` run at
 
 With `Capped` those reach 2.3 % and 0.21 % (the far view 0.8 s into the bloom, the front view grown), with `Filled` 6.3 % and 1.7 % (the far view halfway through the fade). Between machines the picture is the same, as nothing drawn follows a machine's own clock: the demo's `SMOKE_DEMO_CLIENT_CLOCK`, which starts its app's clock ahead of the ticks, changes no pixel. While the noise still moved on each app's clock, two clients 20 minutes apart differed by more than a tenth on 11 % of a grown cloud's pixels close up at the best step, and by more than 0.3 on 4 %.
 
+Smoke that grows with the wind does as well while it's grown: 8.3 and 12.6 seconds after the pop, in two winds, at most 0.18 % of a view's smoke pixels let more than 0.3 more of the scene through than at the best step. Halfway through the fade the far smoke is down to some hundred pixels. In one of three winds 3.1 % of them pass the bound there, 19 of 610, and in the other two at most 0.9 %. A second earlier it's at most 0.3 % in all three.
+
 ### The picture against the rule
 
 `tools/agreement.py` compares the picture with the core, pixel by pixel, from four places (`SMOKE_DEMO_SCRIPT=agreement`, with `SMOKE_DEMO_STYLE=faceted` or `crystal`): for the segment from the eye to the scene behind each pixel, it asks the core for `occlusion` and `blocks_sight` at the default 0.8 m. Results on 960×540 frames on an Apple M4, in the demo's current level (the low wall now stands in front of the smoke), not counting the one-pixel band along silhouettes and depth edges:
@@ -385,6 +427,8 @@ The software rasteriser gave the same zeros in the old level.
 Both pictures match the core's surface exactly (the two "touch" columns): with `sight_threshold = 0`, what players see is what blocks. With the 0.8 m threshold the picture never shows through anything the rule blocks, but it draws thin edges and corners (less than 0.8 m of cloud) as solid smoke that the rule, and so a server or a bot, sees through. See `ROADMAP.md`.
 
 Volumetric smoke is soft, so for it the demo draws how much of the scene shows through each pixel (`SmokeSettings::debug_transmittance`, with tonemapping off), and the tool compares that with the rule along the same segments. Without the noise (`SMOKE_DEMO_NOISE=0`) the picture is the coarse density the rule integrates. It is opaque wherever the rule blocks, and the amount of cloud it implies, −ln(transmittance) / extinction, agrees with the rule's to within 1 % halfway through the fade for segments through more than 0.05 m of cloud, and to within about 10 % on a grown cloud. The rest is the march's skip through empty space: where the filtered density is under 0.002 it moves on at least a voxel, which can step over the start of a cloud's edge. With the skip turned off the two agree to within 0.5 %. (Past −ln(0.05) / extinction, 0.43 m by default, the march draws the smoke opaque, so the picture says no more; with `noise_within_rule`, past −ln(0.01) / extinction, 0.66 m. Lines through more than that but less than the rule's 0.8 m are drawn opaque while the rule sees through them: with the noise on, at most 0.4 % of the smoke's pixels in a view (close up, grown), and none halfway through the fade.)
+
+Smoke that grows with the wind is drawn as it counts too. Without the noise, in four winds and at four ages, none of the 6.1 million pixels where the rule blocked showed anything. With it, 4 to 10 % of a grown one's let more than 1 % of the scene through, by wind and age, where it's 8 to 9 % for one that stays. Halfway through the fade it's more, 40 to 81 % of the little it still blocks, against 37 %.
 
 The noise only ever thins the smoke, so by default the picture shows through some of what the rule blocks: the fewest pixels of a grown cloud, the most once the fade adds to the erosion. Players all see the same thinning, so between them that is fair; a server or bots that use the rule see less than players there. `SmokeSettings::noise_within_rule` stops it in one of two ways. The rule blocks from 0.8 m of cloud, and each uses the gap between that and where its picture turns opaque:
 
@@ -442,7 +486,9 @@ On an Apple M4 at 1920×1080 the volumetric style costs 0.05–0.20 ms for a dis
 
 You can read the same diagnostics in your own game; `bevy_smokescreen::quality::{VOLUMETRIC_PASSES, FACET_PASSES, BLAST_PASSES}` list the names.
 
-**Memory:** about 24 MB for the atlases and noise with the default 32 slots (lower `Tuning::max_clouds` for less), plus about 10 MB of faceted puff buffers. Per camera, add:
+**Smoke that grows with the wind** is sent to the GPU and baked anew every tick, and there's more of it to draw. At the default step, at 1920×1080 on an Apple M4, one adds 1.2 ms to a frame where one that stays adds 0.7, and eight add 5.4 where eight add 2.0. Eight that nobody looks at still add 2.4 ms, which is what sending and baking them takes. Letting the GPU go over from one fill to the next by itself would do away with most of that (`ROADMAP.md`). In the core each takes 20 µs a tick on average for its next fill, 105 at most, and 18 µs to put the cloud together from its two fills.
+
+**Memory:** about 24 MB for the atlases and noise with the default 32 slots, and about 42 MB once there's a wind for smoke to grow with (lower `Tuning::max_clouds` for less), plus about 10 MB of faceted puff buffers. Per camera, add:
 - volumetric: one RGBA16F buffer at smoke resolution (7 MB at 1080p and ⅔ resolution);
 - faceted, at reduced resolution: a full-resolution RGBA16F layer (16 MB at 1080p), the coarse samples (8 MB at 2×2), and a retrace queue of 4 bytes per pixel shared by all cameras (8 MB);
 - each fire in view: one RGBA16F buffer at its march's resolution, and another of its size where the grain is evened out (at 1080p, 1 MB each at a quarter of the resolution, 4 MB at half);

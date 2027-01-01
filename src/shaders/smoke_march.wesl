@@ -229,7 +229,7 @@ fn detail_density(base: f32, p: vec3<f32>, slot: SmokeSlot) -> f32 {
     let time = globals.noise.w;
     let freq = globals.noise.x;
     let seed = vec3<f32>(slot.params.w, slot.params.w * 0.37, slot.params.w * 0.71);
-    let q = (p - globals.wind.xyz * time) * freq + seed;
+    let q = (p - slot.drift.xyz) * freq + seed;
     let n = textureSampleLevel(noise_texture, linear_repeat, q, 0.0);
 
     // Billows: the thinner the coarse density, the deeper the noise cuts.

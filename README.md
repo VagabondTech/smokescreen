@@ -31,6 +31,7 @@ Smoke that fills rooms, pours through doorways, stops at walls and blocks sight.
 ## What you get
 
 - Clouds that flood rooms, follow corridors, pour through doorways and off ledges, and stop at walls, dense right up to them.
+- Smoke that grows with the wind, if you ask for it: further and further downwind, round corners and in at doors ([Smoke and wind](#smoke-and-wind)).
 - Presets: smoke grenades, smoke walls, poison gas, fog banks and steam vents, or your own mix of volume, lifetime, colour and look.
 - Bullets carve tunnels that close again; explosions clear a sphere that refills from the edges.
 - Explosions to go with them: fire that bursts out of doors and windows, and shockwaves that bend what you see through them ([Fire and shockwaves](#fire-and-shockwaves)).
@@ -167,7 +168,50 @@ fn spawn_smokes(mut commands: Commands) {
 | `Smoke::fog_bank(half_extents)` | Fills a box, feathered at the edges, for as long as the entity lives |
 | `Smoke::steam_vent()` | White, thin, spreads slowly over 8 s, clears after 15 s |
 
-All of them take the builders `with_style`, `with_volume`, `with_lifetime`, `with_grow_time`, `with_start` (a fuse before it grows), `with_fade_time`, `with_seed`, `with_source` (`SmokeSource::Point`, `Line` or `Box`), `with_pop_tick`, `with_tint`, `with_density` and `with_despawn_when_done`. Style, volume, the four times, seed, source and pop tick are part of the rules: they change what blocks, so in a multiplayer game every machine must use the same. Tint and density are looks. A source's offset and box are in world axes: turning the entity doesn't turn them.
+All of them take the builders `with_style`, `with_volume`, `with_lifetime`, `with_grow_time`, `with_start` (a fuse before it grows), `with_fade_time`, `with_seed`, `with_source` (`SmokeSource::Point`, `Line` or `Box`), `with_pop_tick`, `with_wind_growth` (below), `with_tint`, `with_density` and `with_despawn_when_done`. Style, volume, the four times, seed, source, pop tick and growth with the wind are part of the rules: they change what blocks, so in a multiplayer game every machine must use the same. Tint and density are looks. A source's offset and box are in world axes: turning the entity doesn't turn them.
+
+## Smoke and wind
+
+![The same smoke at four times after it popped, in three rows: in the first it stays where it is, in the other two it grows to the left with the wind, past a pillar, and clears from the doorway](https://raw.githubusercontent.com/VagabondTech/smokescreen/main/docs/growing.jpg)
+
+*One smoke in a wind of 4.5 m/s, which blows to the left. In the first row it stays where it popped, as every smoke does by default. In the last it grows with `WindGrowth::default()`, and in the middle with settings that have it hide less (below). The white streaks are the demo's, to show the air.*
+
+A smoke stays where it popped, unless you ask for more. `with_wind_growth` has a volumetric one grow with the wind. It reaches further and further downwind, round corners and in at doors but never through a wall, and it clears from the windward side.
+
+```rust,no_run
+use bevy::prelude::*;
+use bevy_smokescreen::prelude::*;
+
+fn main() {
+    App::new()
+        .add_plugins((
+            DefaultPlugins,
+            SmokePlugin {
+                // The wind goes round the meshes marked `SmokeObstacle`.
+                wind_round_obstacles: true,
+                ..default()
+            },
+        ))
+        .add_systems(Startup, start)
+        .run();
+}
+
+fn start(mut commands: Commands, mut winds: MessageWriter<SmokeWind>) {
+    // Over open ground, in metres a second. Write another whenever it changes.
+    winds.write(SmokeWind {
+        wind: Vec3::new(4.5, 0.0, 0.0),
+        ..default()
+    });
+    commands.spawn(Smoke::grenade().with_wind_growth(WindGrowth::default()));
+}
+```
+
+- **It hides more.** Seen from the side in the open, 1.3 times as much over its life in a wind of 2 m/s, 1.7 times as much in 4.5 m/s, and 1.9 times as much in 8 m/s. In calm air it's the smoke it always was. `WindGrowth` has three settings to turn it down with: at `share: 0.1, ahead: 4.0, stays: 10.0` those are 1.1, 1.3 and 1.6 times.
+- **It costs more.** On an Apple M4, eight in view add 5.4 ms to a 1080p frame, where eight that stay add 2.0 ([Performance](#performance)). Drawing them for less comes next ([ROADMAP.md](https://github.com/VagabondTech/smokescreen/blob/main/ROADMAP.md)).
+- **It's a rule,** as a smoke's volume is. Every machine in a match must give a smoke the same `WindGrowth`, and hear of the same winds with their ticks.
+- **It takes its time.** A change of the wind shows in the smoke one to two seconds later. So does a door: the smoke goes in at one that has opened, and no further through one that has shut.
+
+Without `wind_round_obstacles`, or `VoxelObstacles::with_wind` for a level of your own, the wind blows indoors as it does outside. The same wind is there for your own dust, leaves and flags: `Level::air(point, wind)` says which way the air goes at a point.
 
 ## Fire and shockwaves
 
@@ -261,7 +305,7 @@ For sounds, effects and UI, the plugin triggers `SmokePopped` on a smoke's entit
 
 ## Multiplayer and servers
 
-**How clients stay in sync:** the server sends events, not smoke. It announces each pop (its `CloudSpec`, a couple of dozen bytes), each bullet and each explosion with its tick, and every machine works out the same clouds from them, bit for bit, so there is no smoke state to replicate. Every machine needs the same level and the same `Tuning`. A player who joins late is sent the clouds still alive and the impacts so far. The details are under *Networking* below.
+**How clients stay in sync:** the server sends events, not smoke. It announces each pop (its `CloudSpec`, a few dozen bytes), each bullet and each explosion with its tick, and every machine works out the same clouds from them, bit for bit, so there is no smoke state to replicate. If any smoke grows with the wind, each change of the wind is such an event too. Every machine needs the same level and the same `Tuning`. A player who joins late is sent the clouds still alive, the impacts so far and the winds. The details are under *Networking* below.
 
 The simulation is its own crate, `smokescreen` (`smokescreen = "0.2"`, Rust 1.88 or newer), with no Bevy in it. A dedicated server links just that:
 
@@ -306,13 +350,13 @@ fn main() {
 
 Gameplay systems ask `SmokeVision` as in a game. `SmokeObstacle` works on a server too, given Bevy's `AssetPlugin` and `MeshPlugin` and the level's meshes, but shipping the voxels is lighter and gives every machine the same level.
 
-- **Your ticks.** A cloud at tick *t* is a pure function of its `CloudSpec` (origin, pop tick, seed, style, source, volume, timeline), the level, the `Tuning` and *t*; holes are events with ticks. Events can arrive late or in any order, late joiners compute the same clouds from the same events, and a `view` of a recent tick answers as it would have then (lag compensation).
+- **Your ticks.** A cloud at tick *t* is a pure function of its `CloudSpec` (origin, pop tick, seed, style, source, volume, timeline, growth with the wind), the level, the `Tuning` and *t*; holes and winds are events with ticks. Events can arrive late or in any order, late joiners compute the same clouds from the same events, and a `view` of a recent tick answers as it would have then (lag compensation).
 - **Your units.** `Units { up, metres_per_unit }`: Y-up metres, Z-up inches, or anything else.
-- **Bit-identical on x86-64 and ARM.** Only exact float arithmetic in a fixed order, `libm` for transcendental functions, no fused multiply-add, no SIMD types, no hash-map iteration; `smokescreen/clippy.toml` enforces it. `smokescreen/tests/determinism.rs` hashes 10,000 query results across all styles, and a level voxelised from meshes with clouds filled in it; the hashes match on x86-64 (debug, release, `-C target-cpu=native`) and aarch64. CI runs them on macOS, Linux and Windows.
+- **Bit-identical on x86-64 and ARM.** Only exact float arithmetic in a fixed order, `libm` for transcendental functions, no fused multiply-add, no SIMD types, no hash-map iteration; `smokescreen/clippy.toml` enforces it. `smokescreen/tests/determinism.rs` hashes 10,000 query results across all styles, a level voxelised from meshes with clouds filled in it, and clouds that grow with the wind; the hashes match on x86-64 (debug, release, `-C target-cpu=native`) and aarch64. CI runs them on macOS, Linux and Windows.
 - **A per-tick CPU budget.** A cloud's fill runs a little each tick (`Config::fill_budget`, about 0.2 ms); it speeds up only if the cloud is about to start growing. The finished cloud is the same however the work is split.
-- **Networking.** Send the `CloudSpec` of each pop (a couple of dozen bytes) and each bullet and explosion with its tick; every machine computes the same clouds, as long as they share the `Tuning` and the same level answers. A late joiner needs the spec of each cloud still alive and `Smokes::impacts()`: every bullet and explosion the world keeps, exactly as it was given (`Smokes::impact` adds each one back). With the `serde` feature of either crate (off by default), `CloudSpec`, `Impact`, `SmokeBullet` and `SmokeExplosion` implement `Serialize` and `Deserialize` (bevy_replicon and lightyear want them). Binary formats such as postcard and bincode carry every number exactly, and so does `serde_json` for every finite `f32` (all of them checked). For mesh-based levels, voxelise once and ship the voxels (`VoxelObstacles::to_bytes`). A level voxelised at the tuning's voxel size (`VoxelObstacles::from_level`) gives exactly the clouds its source level would, faster: cloud grids lie on the same world lattice. `fill_cloud` runs a whole fill outside the world (on a worker thread, say) for `Smokes::insert`, but a `CloudShape` has no wire format: between machines, send the `CloudSpec`.
+- **Networking.** Send the `CloudSpec` of each pop (a few dozen bytes) and each bullet and explosion with its tick; every machine computes the same clouds, as long as they share the `Tuning` and the same level answers. A late joiner needs the spec of each cloud still alive and `Smokes::impacts()`: every bullet and explosion the world keeps, exactly as it was given (`Smokes::impact` adds each one back). If any smoke grows with the wind, send each `SmokeWind` with its tick too, and a late joiner those that `Smokes::winds()` lists (`Smokes::wind` adds each one back). With the `serde` feature of either crate (off by default), `CloudSpec`, `Impact`, `SmokeBullet`, `SmokeExplosion` and `SmokeWind` implement `Serialize` and `Deserialize` (bevy_replicon and lightyear want them). Binary formats such as postcard and bincode carry every number exactly, and so does `serde_json` for every finite `f32` (all of them checked). For mesh-based levels, voxelise once and ship the voxels (`VoxelObstacles::to_bytes`). A level voxelised at the tuning's voxel size (`VoxelObstacles::from_level`) gives exactly the clouds its source level would, faster: cloud grids lie on the same world lattice. `fill_cloud` runs a whole fill outside the world (on a worker thread, say) for `Smokes::insert`, but a `CloudShape` has no wire format: between machines, send the `CloudSpec`.
 
-In Bevy, `SmokeWorld` is the `Smokes` the plugin runs, and `SmokeClock` sets the tick (by default from Bevy's virtual time; set `auto: false` to drive it from your netcode, with `draw_tick` for an interpolation delay and `draw_fraction` for how far the frame is past that tick). Write it in `First`, before the plugin prepares `SmokeVision`'s views in `PreUpdate`, or call `world.prepare_vision(&clock)` after writing it (a tick per fixed step, say); the plugin warns if `SmokeVision` is asked after the clock has moved on. A `Smoke` pops on that tick. For a cloud the server announced, spawn `Smoke::from_spec(spec)` with the `CloudSpec` it sent: you get the server's cloud to the bit however late you hear of it, with your own look (`with_tint`), and the entity despawns when the cloud is gone. Where every machine spawns the same `Smoke` from the same event instead (lockstep, rollback), `with_pop_tick(tick)` gives it the event's tick, and a `SmokeBullet` or `SmokeExplosion` takes its event's `tick` the same way. Volumetric smoke's noise moves on those ticks too, not on each machine's clock, so players who draw the same tick see the same billows. `SmokePlugin::new(config)` takes the same `Config`, so a Bevy client in Z-up inches works too:
+In Bevy, `SmokeWorld` is the `Smokes` the plugin runs, and `SmokeClock` sets the tick (by default from Bevy's virtual time; set `auto: false` to drive it from your netcode, with `draw_tick` for an interpolation delay and `draw_fraction` for how far the frame is past that tick). Write it in `First`, before the plugin prepares `SmokeVision`'s views in `PreUpdate`, or call `world.prepare_vision(&clock)` after writing it (a tick per fixed step, say); the plugin warns if `SmokeVision` is asked after the clock has moved on. A `Smoke` pops on that tick. For a cloud the server announced, spawn `Smoke::from_spec(spec)` with the `CloudSpec` it sent: you get the server's cloud to the bit however late you hear of it, with your own look (`with_tint`), and the entity despawns when the cloud is gone. Where every machine spawns the same `Smoke` from the same event instead (lockstep, rollback), `with_pop_tick(tick)` gives it the event's tick, and a `SmokeBullet`, `SmokeExplosion` or `SmokeWind` takes its event's `tick` the same way. Volumetric smoke's noise moves on those ticks too, not on each machine's clock, so players who draw the same tick see the same billows. `SmokePlugin::new(config)` takes the same `Config`, so a Bevy client in Z-up inches works too:
 
 ![Units](https://raw.githubusercontent.com/VagabondTech/smokescreen/main/docs/units.jpg)
 
@@ -357,6 +401,15 @@ Halfway through the fade the clouds are thin, so many lines never reach the thre
 
 These come from the demo's tier sweep (`SMOKE_DEMO_SCRIPT=tiers`): frame time with the smoke minus the same view without, every frame waiting for the GPU, the median of five alternated runs (ten, in two batches, for volumetric smoke). Close up, every volumetric step marches at a quarter of the resolution, as the rays there see smoke no farther than a quarter allows (`SmokeCamera::measured_depth`), so the dial saves little: 0.62–0.66 ms at the three cheapest steps. Exact edges (`SmokeCamera::exact_edges`) keep thin things whole in front of a smoke with MSAA. For them the smoke draws into the multisampled target instead of straight into the resolved image, which is what they cost: at 4K that's 0.9 ms. While something transparent is on screen it has to anyway, for Bevy's transparent pass to continue from. With exact edges off, that adds about 0.2 ms a frame to the figures above, and with them on, hardly anything more. (Metal's GPU timestamp queries lose the device, so the sweep times whole frames on macOS; with GPU timestamps, on Vulkan or DX12, it and the demo's HUD report each pass's GPU time.) The dial is per camera (`SmokeCamera::quality`, or `SmokeCamera::budget(ms)` to fit a GPU time budget); [docs/design.md](https://github.com/VagabondTech/smokescreen/blob/main/docs/design.md#the-performance-dial) has every step. Crystal smoke is ordinary geometry, with no dial. Volumetric smokes that overlap on screen are marched together: two grenades side by side take 1.08 ms close up at the best step and 0.70 ms at mid-range (`SMOKE_DEMO_SWEEP_SMOKES=2`).
 
+**Smoke that grows with the wind** costs more to draw, as there's more of it, and as it's sent to the GPU and baked anew every tick. What it adds to a 1920×1080 frame on the same M4, at the default step of the dial, in 4.5 m/s, seen from 24 m away:
+
+| | One that stays | One that grows | Eight that stay | Eight that grow |
+|---|---|---|---|---|
+| In view | 0.7 ms | 1.2 ms | 2.0 ms | 5.4 ms |
+| Out of view | none | 0.3 ms | none | 2.4 ms |
+
+On the CPU each takes 0.04 ms a tick, 0.13 at most, and every second 2 ms on a worker thread for the light in it. A player who joins ten seconds after it popped catches up on it in 5.5 ms, where one that stays takes 0.5.
+
 Point lights near volumetric smoke cost extra, as every sample within a light's range adds its light: close up at the best step, one muzzle flash inside a grown cloud costs about 12 % more (0.83 against 0.74 ms), and eight cost 1.8 times as much (1.33 ms). Faceted smoke, lit once per pixel, costs about the same with eight lights as with none.
 
 **Fire and shockwaves on the GPU**: what a blast adds to a 1920×1080 frame with MSAA on the same M4, held still at its dearest moment on open ground, at the best and the cheapest step of the dial. The first row is a grown volumetric smoke in the same place:
@@ -385,6 +438,7 @@ A smoke with a clearing in it is baked anew every tick until it has closed. Whil
 | Field | Default | Effect |
 |---|---|---|
 | `grid_dims`, `voxel_size` | 48 × 24 × 48, 0.3 m | Fill grid per cloud (dimensions rounded up to multiples of 4) |
+| `wind_grid_dims` | 64 × 24 × 64 | The same for smoke that grows with the wind, which needs more room |
 | `volume` | 90 m³ | The fill stops once this much is filled |
 | `up_cost`, `down_cost` | 1.4, 0.9 | Spreading upwards costs more, downwards less: a dome that pours off ledges |
 | `lumpiness`, `lump_size` | 0.3, 1.6 m | Noise on spreading costs, for a lumpy outline |
@@ -403,12 +457,12 @@ A smoke with a clearing in it is baked anew every tick until it has closed. Whil
 | Field | Default | Effect |
 |---|---|---|
 | `units`, `tick_rate` | set in `Config::new` (Bevy: Y-up metres, 128 ticks per second) | Your units, up axis and ticks |
-| `fill_budget` | 20,000 | Work units per tick for fills, about 10 ns each. Performance only |
-| `level_query_units` | 4 | Units charged per `Level` query (`is_blocked`, `is_inside`); raise it if yours are slow |
+| `fill_budget` | 20,000 | Work units per tick for fills, about 10 ns each. Performance only. Smoke that grows with the wind comes on top of it |
+| `level_query_units` | 4 | Units charged per `Level` query (`is_blocked`, `is_inside`, `air`); raise it if yours are slow |
 | `history_ticks` | one second | How long ended clouds and holes are kept, for views of past ticks |
 | `cached_ticks` | 4 | Ticks whose snapshots are kept |
 
-`Config::validate` checks for values that would only make nonsense: every number finite; the tick rate, the unit's length, the voxel size and the volume above 0; `floor_fraction` from 0 to 1; and a grid of at most 2^24 voxels. `Smokes::new` and `SmokePlugin` panic with its message, so call it first to handle a configuration read from a file.
+`Config::validate` checks for values that would only make nonsense: every number finite; the tick rate, the unit's length, the voxel size and the volume above 0; `floor_fraction` from 0 to 1; and grids of at most 2^24 voxels. `Smokes::new` and `SmokePlugin` panic with its message, so call it first to handle a configuration read from a file.
 
 ### The look (`SmokeSettings`, change any time)
 
@@ -424,7 +478,7 @@ Nothing here changes what blocks, so it can differ from player to player (a grap
 | `anisotropy` | 0.25 | Glow when looking towards the sun through thin smoke |
 | `noise_frequency`, `erosion`, `detail_erosion` | 0.22, 0.6, 0.35 | Billow size and how ragged volumetric edges are |
 | `noise_within_rule` | off | Keeps the volumetric noise from showing through what the rule blocks, for games whose server, bots or abilities use the rule: `Capped` looks smoother inside and costs less, `Filled` keeps the billows and costs more |
-| `wind` | slight upward drift | Drift of the volumetric noise: a look, and not the wind of `Level::air` |
+| `wind` | slight upward drift | Drift of the volumetric noise: a look, and not the wind smoke grows with (`SmokeWind`) |
 | `crystal_shadows` | on | Crystal puffs cast shadows |
 | `debug_silhouette` | off | Draws crystal and faceted smoke flat magenta, to check silhouettes |
 | `debug_transmittance` | off | Draws volumetric smoke as how much of the scene shows through it, to check it against the rule |
@@ -437,7 +491,7 @@ Nothing here changes what blocks, so it can differ from player to player (a grap
 | `minimal` | The next step: a grenade, bullets, explosions, a bot's line of sight |
 | `presets` | Every preset and look, in a yard made of `SmokeObstacle` meshes |
 | `blasts` | Explosions: a grenade in the open, a bomb in a house and burning fuel, with their shockwaves |
-| `demo` | A playable test range, also [in your browser](https://vagabondtech.github.io/smokescreen/) with touch controls on a phone ([how it's built](https://github.com/VagabondTech/smokescreen/blob/main/web/README.md)): throw smoke grenades, HE grenades and bombs (G, H, E), shoot, switch looks (F; the browser build leaves out the experimental faceted look), turn the dial (1–6), budget mode (B), see how wind goes round the walls (V, R); GPU timings in the HUD; scripted captures, and the clips in this README |
+| `demo` | A playable test range, also [in your browser](https://vagabondtech.github.io/smokescreen/) with touch controls on a phone ([how it's built](https://github.com/VagabondTech/smokescreen/blob/main/web/README.md)): throw smoke grenades, HE grenades and bombs (G, H, E), shoot, switch looks (F; the browser build leaves out the experimental faceted look), turn the dial (1–6), budget mode (B), switch the wind (V), turn it (R) and have smoke grow with it or not (N); GPU timings in the HUD; scripted captures, and the clips in this README |
 | `viewmodel` | A first-person weapon that stays visible inside smoke (a second camera) |
 | `units` | The same scene in Y-up metres and Z-up inches |
 | `smokescreen/examples/server` | A headless server loop in Z-up inches with 250 bots |
@@ -453,7 +507,7 @@ From a clone of the repository, run one with `cargo run --release --example pres
 - Orthographic cameras aren't supported: volumetric and faceted smoke aren't drawn through them (the log says so), nor are fires and shockwaves; crystal smoke is.
 - A shockwave bends the finished picture, a smoke in front of it included.
 - A fire or a shockwave that goes off right under a ceiling can come out above it: under one thinner than half a voxel (15 cm by default), under the roof of a cellar that's less than a voxel thick, the soil on it included, and under a floor made of a single sheet. In a room under a terrain it can also start inside the wall it goes off beside, or past it. From two voxels (60 cm) away it always stays in its room.
-- Clouds don't drift with wind, and doors closing on a smoke don't re-shape it. A level can tell which way wind goes round it (`Level::air`, with `SmokePlugin::wind_round_obstacles` or `VoxelObstacles::with_wind`), for your own dust and leaves; smoke that grows with it is [next](https://github.com/VagabondTech/smokescreen/blob/main/ROADMAP.md).
+- A smoke keeps the shape it first filled: a door that closes on it doesn't re-shape it. Only one that grows with the wind takes notice, a second or two later ([Smoke and wind](#smoke-and-wind)), and only volumetric smoke can grow with the wind.
 - Smoke fills right up to walls and floors at least a voxel thick (0.3 m by default), wherever they sit on the voxel grid. Against thinner walls it stops at the middle of the first voxel they reach into, so up to about half a voxel can stay clear in front of them, and as much can show past them; picture and rule agree. Level meshes (`SmokeObstacle`) need triangles facing outwards for this, as Bevy's shapes do; against a mesh facing inwards, or a wall made of a single vertical sheet, smoke stops up to half a voxel short. A single sheet facing up (a `Plane3d`, say) counts as ground, solid underneath, so up to a voxel of smoke can show beneath a raised floor made of one, and smoke popped right under it starts on top: use a box for floors with open air below.
 - Smoke can start on the far side of what it pops right against, or inside it if that is a mesh: by walls thinner than half a voxel (15 cm by default), in gaps narrower than a voxel (between a crate and a wall, say), under ceilings and walls that lean over it, right under the roof of a cellar if that is less than a voxel thick, the soil on it included, and in rooms under a terrain that are less than four voxels (1.2 m) wide.
 - With `explosion_through_walls: false`, an explosion can still clear the smoke on the far side of a wall in the first two of those places, and at the front wall of such a narrow room. From the middle of a mesh that's part of the level it gets out if that's up to 90 cm wide, such as a barrel; in one 1.2 m wide and high or more, such as a car, it clears nothing.
@@ -469,8 +523,8 @@ From a clone of the repository, run one with `cargo run --release --example pres
 ## Versions
 
 - **Results.** Releases within 0.2 avoid changing what the simulation computes where they can: a change shows in the determinism test's hashes, and the changelog says so. To be safe, run the same version on every machine in a match. For results, that's the version of `smokescreen`: each `bevy_smokescreen` depends on exactly one, so a server built on `smokescreen` alone should pin the one its clients have (`cargo tree -i smokescreen` shows it).
-- **The API.** Later 0.2 releases may add to it without breaking code written the way these docs write it. Enums marked `#[non_exhaustive]` (`SmokeStyle`, `SmokeSource`, `NoiseWithinRule` and others) may gain variants, so match them with a `_` arm. Structs whose fields are all public may gain fields, so build them from a constructor (`SmokePlugin::new`, `Config::new`, `SmokeCamera::HIGH`) or with `..default()` (`SmokeSettings`, `SmokeClock`, `SmokeBullet`, `SmokeExplosion`). A `Smoke` is built with its presets and builders. `CloudSpec` and `Impact` gain fields only in a new 0.x: every machine must send them, so a new one should stop code that sends them field by field from compiling. `SmokePopped` and `SmokeEnded` may gain fields: read the ones you need.
-- **Serialised and reflected forms** follow the types: a 0.2 release may add a variant or a field where the type may. Send serialised specs and impacts between machines running the same version, as for results; for `SmokeBullet` and `SmokeExplosion`, that's the version of `bevy_smokescreen`. A scene file saved by an earlier 0.2 release still loads: a field it lacks takes its default.
+- **The API.** Later 0.2 releases may add to it without breaking code written the way these docs write it. Enums marked `#[non_exhaustive]` (`SmokeStyle`, `SmokeSource`, `NoiseWithinRule` and others) may gain variants, so match them with a `_` arm. Structs whose fields are all public may gain fields, so build them from a constructor (`SmokePlugin::new`, `Config::new`, `SmokeCamera::HIGH`) or with `..default()` (`SmokeSettings`, `SmokeClock`, `SmokeBullet`, `SmokeExplosion`, `SmokeWind`, `WindGrowth`). A `Smoke` is built with its presets and builders. `CloudSpec` and `Impact` gain fields only in a new 0.x: every machine must send them, so a new one should stop code that sends them field by field from compiling. `SmokePopped` and `SmokeEnded` may gain fields: read the ones you need.
+- **Serialised and reflected forms** follow the types: a 0.2 release may add a variant or a field where the type may. Send serialised specs and impacts between machines running the same version, as for results; for `SmokeBullet`, `SmokeExplosion` and `SmokeWind`, that's the version of `bevy_smokescreen`. A scene file saved by an earlier 0.2 release still loads: a field it lacks takes its default.
 - **Hidden items.** What docs.rs leaves out is for the plugin and the tests, and may change in any release; that is why `bevy_smokescreen` depends on exactly one version of `smokescreen`.
 - **Bevy.** `bevy_smokescreen` 0.2 is for Bevy 0.20 only (the table in [Quick start](#quick-start)).
 

@@ -31,9 +31,31 @@ pub struct LightRays {
 /// from those that have none of these beside them, in a gap a voxel wide, say.
 /// A 3×3×3 average fills the voxels in between, which also softens shadow
 /// edges inside the cloud.
+///
+/// 255 for the voxels nothing reads.
 pub fn visibility<L: Level + ?Sized>(grid: &Grid, level: &L, units: &Units, rays: &LightRays) -> Vec<[u8; 2]> {
+    seen(grid, level, units, rays, 255, 0)
+}
+
+/// [`visibility`] of one fill of a cloud that grows with the wind, to be put
+/// together with the next one's ([`crate::Between::light`]): 0 for the voxels
+/// nothing reads, and at least 1 for all others.
+pub fn visibility_marked<L: Level + ?Sized>(grid: &Grid, level: &L, units: &Units, rays: &LightRays) -> Vec<[u8; 2]> {
+    seen(grid, level, units, rays, 0, 1)
+}
+
+/// With `unread` for the voxels nothing reads, and at least `least` for the
+/// others.
+fn seen<L: Level + ?Sized>(
+    grid: &Grid,
+    level: &L,
+    units: &Units,
+    rays: &LightRays,
+    unread: u8,
+    least: u8,
+) -> Vec<[u8; 2]> {
     let count = grid.len();
-    let mut out = vec![[255u8; 2]; count];
+    let mut out = vec![[unread; 2]; count];
     if grid.is_empty() {
         return out;
     }
@@ -66,7 +88,10 @@ pub fn visibility<L: Level + ?Sized>(grid: &Grid, level: &L, units: &Units, rays
     // The voxels whose light is read. For a sample in the smoke: those that
     // hold some, and those beside them. Faceted puffs fill the region instead,
     // and are lit from up to a voxel outside it.
-    let in_region = |i: usize| decode_region(BYTE_TO_UNIT[grid.region[i] as usize]) < 0.0;
+    let in_region = |i: usize| {
+        let region = grid.region.get(i).copied().unwrap_or(255);
+        decode_region(BYTE_TO_UNIT[region as usize]) < 0.0
+    };
     let region: Vec<usize> = (0..count).filter(|&i| in_region(i)).collect();
     let read = if region.is_empty() {
         around((0..count).filter(|&i| filled(i)).collect())
@@ -94,7 +119,7 @@ pub fn visibility<L: Level + ?Sized>(grid: &Grid, level: &L, units: &Units, rays
             }
         };
         let light = (0..count).map(|i| sampled[i].then(|| light(i))).collect();
-        smooth(&mut out, 0, light, read.clone(), grid);
+        smooth(&mut out, (0, least), light, read.clone(), grid);
     }
     if rays.sky_length > 0.0 {
         let dirs = sky_directions();
@@ -105,7 +130,7 @@ pub fn visibility<L: Level + ?Sized>(grid: &Grid, level: &L, units: &Units, rays
             (open * 255 / dirs.len()) as u8
         };
         let light = (0..count).map(|i| sampled[i].then(|| light(i))).collect();
-        smooth(&mut out, 1, light, read, grid);
+        smooth(&mut out, (1, least), light, read, grid);
     }
     out
 }
@@ -133,8 +158,9 @@ fn neighbours(i: usize, dims: IVec3) -> impl Iterator<Item = usize> {
 }
 
 /// Write a 3×3×3 average of `light`, which the voxels that cast rays have,
-/// into one channel of the voxels in `to`. Those just outside the cloud are
-/// among them, so trilinear filtering at the boundary doesn't darken the edge.
+/// into one channel of the voxels in `to`, but at least `least`. Those just
+/// outside the cloud are among them, so trilinear filtering at the boundary
+/// doesn't darken the edge.
 ///
 /// Voxels with no ray that near (along a wall, and in it) then take the
 /// average of what their neighbours got, a round at a time until all have
@@ -143,7 +169,13 @@ fn neighbours(i: usize, dims: IVec3) -> impl Iterator<Item = usize> {
 /// which a wall clips, only where there are no others: a solid voxel then has
 /// the light of the side whose samples read it the most. What is left then
 /// lies deeper in a wall, and does take the light of the solid ones before it.
-fn smooth(out: &mut [[u8; 2]], channel: usize, mut light: Vec<Option<u8>>, mut to: Vec<usize>, grid: &Grid) {
+fn smooth(
+    out: &mut [[u8; 2]],
+    (channel, least): (usize, u8),
+    mut light: Vec<Option<u8>>,
+    mut to: Vec<usize>,
+    grid: &Grid,
+) {
     let dims = grid.dims.as_ivec3();
     let average = |light: &[Option<u8>], i: usize, kinds: usize| {
         // The sum and number of the open voxels, of the padded ones, and of the
@@ -173,7 +205,7 @@ fn smooth(out: &mut [[u8; 2]], channel: usize, mut light: Vec<Option<u8>>, mut t
             }
             for (i, average) in found {
                 light[i] = Some(average as u8);
-                out[i][channel] = average as u8;
+                out[i][channel] = (average as u8).max(least);
             }
             to.retain(|&i| light[i].is_none());
         }

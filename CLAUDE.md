@@ -31,6 +31,7 @@ The three looks (`Style` in the core, `SmokeStyle` in Bevy):
 ```sh
 cargo test -p smokescreen --release         # core tests, ~10 s
 cargo test -p smokescreen --release --features serde  # with the serde feature's tests (tests/serde.rs)
+cargo test -p smokescreen --test random -- --ignored  # 1,000 random scenes, about a minute
 cargo test -p bevy_smokescreen              # builds every example, runs the README's and llms.txt's examples as doc tests
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --workspace --all-targets --features serde -- -D warnings  # both crates' serde feature
@@ -98,8 +99,9 @@ cargo run --example presets                 # every preset and look; also basic,
    walls there (`EXPECTED_LINES`), explosions there that walls stop
    (`EXPECTED_BLASTS`), and clouds and smoke walls popped a little under a
    terrain (`EXPECTED_SUNK`); and how wind goes through the test level
-   (`EXPECTED_WIND`).
-   All eleven must match on every platform. If you change results on purpose,
+   (`EXPECTED_WIND`), and clouds that grow with it there, in metres and in
+   Z-up inches (`EXPECTED_GROWTH`).
+   All twelve must match on every platform. If you change results on purpose,
    re-record them and check them on x86-64 *and* aarch64 (CI runs macOS ARM,
    Linux and Windows).
    Locally, aarch64 under emulation:
@@ -117,7 +119,11 @@ cargo run --example presets                 # every preset and look; also basic,
    overrunning one. `split_fills_are_identical` and
    `any_budget_gives_the_same_cloud` check the result is the same whatever
    the budget, and `any_budget_finds_the_same_way_out_of_a_wall` also that no
-   tick asks the level more than its budget and one small step allow.
+   tick asks the level more than its budget and one small step allow. A cloud
+   that grows with the wind is filled again every second, and the same goes for
+   those fills: `everyone_finds_the_same_cloud` in `tests/wind_growth.rs` has
+   them worked out in time, with next to no time, by a late joiner, and by
+   someone who hears of the wind late.
 4. **Queries allocate nothing** (`queries_do_not_allocate`). Use stack
    buffers (`holes::HoleBuffer`, `chords::Intervals`), and set a large one
    up only once it's needed: the one for holes alone took 8 % of a check
@@ -135,7 +141,9 @@ cargo run --example presets                 # every preset and look; also basic,
    demo's views reach 0.65 %, the far smoke mid-fade at the cheapest step.
    With a blast's clearing in it, `SMOKE_DEMO_SWEEP_BLAST`, that smoke is
    down to some hundred pixels, and passes 1 % at a few moments, 1.35 % at
-   most: judge a change by several of them).
+   most: judge a change by several of them. So does smoke that grows with the
+   wind, `SMOKE_DEMO_GROWTH=1`: at age 16.5 it's 3.1 % in wind 3, 19 of 610
+   pixels, and 0.3 % a second earlier).
    Then against the rule: the faceted and crystal pictures never show
    through anything the rule blocks. The volumetric noise does, most while a
    cloud fades or a blast thins it, unless
@@ -183,6 +191,12 @@ cargo run --example presets                 # every preset and look; also basic,
 9. **Every cloud that counts is drawn.** `Tuning::max_clouds` (default 32)
    caps the clouds the rule counts; the renderer has 32 slots. Crystal
    clouds need no slot.
+10. **No smoke grows unless it asks to.** One without `wind_growth` is the
+    same to the bit whatever the wind: the other eleven hashes say so. And the
+    demo's captures without `SMOKE_DEMO_WIND` and `SMOKE_DEMO_GROWTH` came out
+    the same to the byte as before there was any of this. With a wind the
+    atlases are larger, and a level of 255 moves here and there, as coordinates
+    round differently in them.
 
 ## Where things are
 
@@ -197,9 +211,10 @@ cargo run --example presets                 # every preset and look; also basic,
 | `smokescreen/src/holes.rs`, `timeline.rs` | Hole events (`Impact`, as given) and shapes; a cloud's life, the density model and `DensityTable` |
 | `smokescreen/src/reach.rs` | Whether an explosion has a straight line to a cloud (`HoleSettings::explosion_through_walls` off) |
 | `smokescreen/src/level.rs` | `Level` trait, `FlatGround`, `BoxObstacles`, `VoxelObstacles` (from boxes, a closure or triangles, with winding numbers for which side of a mesh is solid; to and from bytes) |
-| `smokescreen/src/wind.rs` | How wind goes through a level (`Wind`), worked out once: what `Level::air` answers with after `VoxelObstacles::with_wind` or with `SmokePlugin::wind_round_obstacles`. No smoke asks yet |
+| `smokescreen/src/wind.rs` | How wind goes through a level (`Wind`), worked out once: what `Level::air` answers with after `VoxelObstacles::with_wind` or with `SmokePlugin::wind_round_obstacles` |
+| `smokescreen/src/downwind.rs` | Clouds that grow with the wind (`WindGrowth`): where their points go, a fill a second from there, and what's between two fills (`Between`). `fill.rs` has the steps that are cheaper downwind (`Drawn`), `world.rs` the winds |
 | `smokescreen/src/light.rs` | Sun and sky visibility per voxel, for renderers |
-| `smokescreen/tests/` | `fill`, `queries` (late joiners too), `styles`, `walls`, `determinism`, `serde` (only with the feature) |
+| `smokescreen/tests/` | `fill`, `queries` (late joiners too), `styles`, `walls`, `wind_growth`, `determinism`, `random`, `serde` (only with the feature) |
 | `src/lib.rs` | Plugin, `Smoke` and presets, `SmokePopped` and `SmokeEnded`, `SmokeVision`, `SmokeClock`, systems |
 | `src/render.rs` | Atlas, uploads, bake, raymarch, faceted passes, composite |
 | `src/fire.rs`, `src/shockwave.rs` | `Fireball` and `Shockwave`, and what a frame's picture needs of each. Looks: nothing of them is in the core or in any rule |
@@ -263,8 +278,37 @@ cargo run --example presets                 # every preset and look; also basic,
   with a boundary once for both its voxels (`Boundaries::holds`): tested against
   the box of each, floors exactly 3 mm above a boundary were in neither, by
   rounding. Steeper ones cross it, so for them the boxes will do.
-- Two things are called wind. `SmokeSettings::wind` is only the drift of the
-  volumetric noise, a look. `Level::air` is where the air goes.
+- Three things are called wind. `SmokeSettings::wind` is only the drift of the
+  volumetric noise, a look. `SmokeWind`, `Smokes::wind` in the core, is the wind
+  over open ground: an event with a tick, and a rule. `Level::air` is where that
+  gets to in the level.
+- Smoke that grows with the wind is never moved, but filled again. Moved, it
+  looked like something solid being pushed. Seven things hold its look up. It
+  spreads from where its points are and have been, never from where they will
+  be, which gave fingers: steps downwind are cheaper instead. Some of it stays
+  longer than the rest (`UNEVEN`), or what's left ends in a stem. Steps get
+  dearer near the sides of its grid (`crowded`), or it ends flat there. Each
+  fill has to fit into the grid of the one before it (`Drawn::within`), or the
+  front jumps in a strong wind (`its_front_comes_on_evenly`). Between two fills
+  it's each voxel's distance that goes over, not its density, or both show. Its
+  billows hardly go along (`BILLOWS_CARRIED`): it grows over them. And a smoke
+  wall has points along its line, a box out to its sides (`points`), or they
+  get gaps and lose their ends (`walls_and_boxes_stay_in_one_piece`). A
+  grenade's points are chosen as they always were: a change for the others
+  needn't touch its clouds.
+- Random scenes find what nobody thinks of (`tests/random.rs`): fills that hold
+  nothing, one after another or past each other's grids, smoke walls longer than
+  their grid, smoke that never ends. The long run found two bugs in its first
+  ten minutes. So run it after any change to the core, in a debug build: in a
+  release build a number that wraps round often goes unnoticed.
+- Fill n of such a cloud goes by the winds up to the tick of fill n − 2, so
+  there's a second to work on it. `Downwind::wind_changed` forgets what was
+  worked out without knowing a wind, and `Smokes::wind` whether explosions
+  reached the cloud: kept, two machines that heard of a wind at different times
+  disagreed about a blast.
+- Each fill is lit once (`SmokeLighting`, by the fill's address), and the light
+  of the cloud in between comes from its two fills' (`Between::light`). Lit
+  again at every tick, a cloud took 2 ms of a worker thread each time.
 - The wind's cells (`Flow::through` in `wind.rs`) start at every other voxel
   of the world, not of the region, or a region that grows by a voxel changes
   the wind beside every wall (`a_larger_region_gives_the_same_wind`). On the
@@ -283,9 +327,12 @@ cargo run --example presets                 # every preset and look; also basic,
   the first level waits for its wind, so that whoever sees a `SmokeLevel` has
   both (`new_voxels_dont_wait_for_their_wind`).
 - The demo's parts that come with the wind each get a switch: a key, a button
-  for phones, and a setting (`SMOKE_DEMO_WIND`). Scripted captures have them
-  off unless the setting asks, so that the README's clips and figures stay
-  comparable.
+  for phones, and a setting (V and `SMOKE_DEMO_WIND` for the wind, N and
+  `SMOKE_DEMO_GROWTH` for smoke that grows with it). Whoever plays it has them
+  on from the start. Scripted captures have them off unless the setting asks, so
+  that the README's clips and figures stay comparable. Where the
+  `agreement` captures measure what shows through a smoke, no streaks of air are
+  drawn: over a smoke they'd count as holes in it.
 - The smoke composite runs in Bevy's `Core3d` schedule between
   `main_opaque_pass_3d` (and the transmissive pass) and
   `main_transparent_pass_3d`. With MSAA, the overlay passes draw into
@@ -357,7 +404,12 @@ cargo run --example presets                 # every preset and look; also basic,
   `GpuGlobals::holes`: 512, the default 16 for each of 32 slots.
 - Atlases per slot: source (distance, sun, sky, region), open mask (R8),
   density and lit (baked on the GPU). The march and the lighting bake bind
-  the open mask.
+  the open mask. All slots' tiles are the same size. They grow once, to hold
+  `Tuning::wind_grid_dims` too, when there's a wind or a cloud that grows
+  (`SmokeFrame::tile`), and never shrink. A smaller grid's last texels are
+  repeated over the rest of its tile (`in_tile`), as a sample from past the grid
+  has to read what it does in a tile of the grid's size. Tiles of 64 for 32
+  slots are 2,048 texels long, all that WebGPU and Metal allow.
 - The volumetric march's samples lie on a sequence fixed by the ray alone
   (`Seq` in `smoke_march.wesl`: `t_k = u0·r^k − 1/g`, the step
   `base_step·(1 + t·growth)` started at the camera), so a ray may start or
@@ -517,8 +569,8 @@ cargo run --example presets                 # every preset and look; also basic,
   `#[non_exhaustive]` enums: `#[reflect_remote(smokescreen::Style)]`
   generates a check that matches every variant, which fails with E0004
   from another crate. An opaque wrapper compiles but can only be shown,
-  not edited. So `Smoke::style` and `CrystalPuff::cloud` are
-  `#[reflect(ignore)]`, and the core has no Bevy (an optional
+  not edited. So `Smoke::style`, `Smoke::wind_growth` and `CrystalPuff::cloud`
+  are `#[reflect(ignore)]`, and the core has no Bevy (an optional
   `bevy_reflect` feature there was the alternative, left out to keep the
   core engine-free). A field added to a reflected struct needs a default
   for reflection (its type registers `Default`, or the field has

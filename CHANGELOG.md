@@ -5,12 +5,40 @@ versions) are marked **results**.
 
 ## Unreleased
 
+- Smoke can grow with the wind. With `Smoke::with_wind_growth` a volumetric
+  smoke reaches further and further downwind, round corners and in at doors but
+  never through a wall, and clears from the windward side. `SmokeWind`, a
+  message, says what the wind is. A smoke that doesn't ask for it stays where it
+  popped, as before and at the same cost.
+  - It takes three things: `with_wind_growth(WindGrowth::default())` on the
+    smoke, a `SmokeWind` when the level starts and whenever the wind changes,
+    and a level that knows where the wind gets to
+    (`SmokePlugin::wind_round_obstacles`, below). The log says so if one is
+    missing.
+  - It hides more: 1.3 times as much over its life in a wind of 2 m/s, 1.7 times
+    in 4.5 m/s and 1.9 times in 8 m/s, seen from the side in the open.
+    `WindGrowth`'s settings turn that down.
+  - It costs more. On an Apple M4, eight in view add 5.4 ms to a 1080p frame,
+    where eight that stay add 2.0. The GPU memory for smoke goes from 24 to
+    42 MB with the first `SmokeWind`, which takes one long frame: write it while
+    the level loads.
+  - It's a rule. Every machine must give a smoke the same `WindGrowth` and hear
+    of the same winds with their ticks. A late joiner gets them from
+    `Smokes::winds`. A door that opens or shuts shows in such a smoke a second
+    or two later, as does a change of the wind.
+  - In the core: `CloudSpec::wind_growth`, `Smokes::wind`, `Smokes::winds` and
+    `Tuning::wind_grid_dims`, the size of such a cloud's grid.
+  - **Breaking:** `CloudSpec` has a field more. Code that spells one out needs
+    `wind_growth: None`, or `CloudSpec::new` and its builders. And a `CloudSpec`
+    sent or stored in a binary format can't be read by an earlier version, nor
+    the other way round.
+  - In the demo smoke grows with the wind from the start. N has it stay or grow,
+    V switches the wind and R turns it.
 - A level can tell how wind goes round it: round buildings, over walls, in at
   one door and out at another. `VoxelObstacles::with_wind` works that out once,
   as the level loads. From then on `Level::air(point, wind)` says which way the
-  air goes at a point, and how fast, for any wind. Smoke doesn't go with the
-  wind yet, which comes next: for now this is for a game's own dust, leaves and
-  flags.
+  air goes at a point, and how fast, for any wind. That's for smoke that grows
+  with the wind, and for a game's own dust, leaves and flags.
   - For a level made of `SmokeObstacle` meshes, set
     `SmokePlugin::wind_round_obstacles`. It's off by default, and then nothing
     takes longer or more memory than before.
@@ -21,8 +49,7 @@ versions) are marked **results**.
     as it did until the new one is ready.
   - Every machine gets the same, bit for bit. A `Level` of your own can answer
     with a `Wind`. One that doesn't says the wind is the same everywhere.
-  - In the demo V switches the wind on and off, and R turns it. Streaks of air
-    show it.
+  - In the demo streaks of air show it.
   - `SmokePlugin` has a field more. Code that spells it out, as in
     `SmokePlugin { config }`, needs `SmokePlugin::new(config)` or `..default()`.
 - **results** A flat face of a mesh (`SmokeObstacle`,
@@ -224,6 +251,9 @@ versions) are marked **results**.
     sheet with open air below. And of the blasts within 10 cm of a bunker's
     front wall 20 cm thick, 22 to 53 % go off outside, up from 16 to 49 %.
   - No results change: fires and shockwaves are looks.
+- A smoke can last as long as you like. With a lifetime of `f32::MAX` it was
+  gone a moment after it popped, and a debug build panicked. `Smoke::fog_bank`,
+  which lasts for four months, was never affected.
 - You can take `SmokeCamera` off a camera while smoke, a fire or a shockwave is
   in view. That used to quit the app: they were still drawn, but from a depth
   texture that could no longer be read, which wgpu refuses. In split screen,

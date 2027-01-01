@@ -50,6 +50,7 @@ pub(crate) struct ObstacleBuild {
     task: Option<Task<VoxelObstacles>>,
     dirty: bool,
     wind: WindBuild,
+    built: bool,
 }
 
 impl ObstacleBuild {
@@ -58,6 +59,11 @@ impl ObstacleBuild {
     /// so they don't spread through walls that are about to.
     pub(crate) fn pending(&self) -> bool {
         self.task.is_some() || self.dirty || self.wind.task.is_some()
+    }
+
+    /// There has been a level made of marked meshes.
+    pub(crate) fn built(&self) -> bool {
+        self.built
     }
 }
 
@@ -149,6 +155,7 @@ pub(crate) fn voxelise_obstacles(
     };
     if let Some(level) = level {
         commands.insert_resource(level);
+        build.built = true;
     }
     if !build.dirty || build.task.is_some() {
         return;

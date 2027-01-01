@@ -32,6 +32,8 @@ struct SmokeSlot {
     // holds nothing
     drawn_min: vec4<f32>,
     drawn_max: vec4<f32>,
+    // xyz: how far the noise has drifted (m)
+    drift: vec4<f32>,
 }
 
 const STYLE_FACETED: u32 = 1u;

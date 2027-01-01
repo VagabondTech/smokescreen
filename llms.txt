@@ -6,11 +6,11 @@ This file maps the API of `bevy_smokescreen` and `smokescreen` 0.2 for coding as
 
 - **Which crate.** A Bevy game depends on `bevy_smokescreen`, which re-exports the core as `bevy_smokescreen::smokescreen`. A headless server, bots or another engine depend on `smokescreen` alone (Rust 1.88 or newer; it depends only on `glam` and `libm`, and `serde` with its `serde` feature). In a workspace with both, `smokescreen = "0.2"` resolves to the version the plugin pins.
 - **Versions.** `bevy_smokescreen` 0.2 is for Bevy 0.20 only, and needs Rust 1.97.1 or newer. Later 0.2 releases may add enum variants (`#[non_exhaustive]`: match with a `_` arm) and struct fields (build structs from a constructor or with `..default()`, as this file does); `CloudSpec` and `Impact` gain fields only in a new 0.x. Releases within 0.2 avoid changing results where they can, but run the same version on every machine in a match, serialised specs and impacts included. For results, that's the version of `smokescreen`: each `bevy_smokescreen` depends on exactly one, so a server on the core alone should pin the one its clients have (`cargo tree -i smokescreen` shows it). New in 0.2.2: `Fireball`, `Shockwave`, `Fuse`, `SmokeExplosion::grenade`, `bomb` and `crisp`, `Smokes::crisp_explosion` and `HoleSettings::explosion_through_walls`.
-- **Features.** `serde` (in both crates, off by default): `Serialize` and `Deserialize` on `CloudSpec`, `Impact`, `SmokeBullet` and `SmokeExplosion`, for networking crates. `webgpu` (the plugin): draw through WebGPU in a browser.
+- **Features.** `serde` (in both crates, off by default): `Serialize` and `Deserialize` on `CloudSpec`, `Impact`, `SmokeBullet`, `SmokeExplosion` and `SmokeWind`, for networking crates. `webgpu` (the plugin): draw through WebGPU in a browser.
 - **Imports.** `use bevy::prelude::*;` and `use bevy_smokescreen::prelude::*;` cover most code. `Config`, `ConfigError`, `Tuning`, `CloudSpec`, `CloudSource`, `CloudId`, `Impact`, `Smokes`, `Level`, `SmokeTimeline`, `HoleSettings` and `VoxelBytesError` are at the plugin's root (`bevy_smokescreen::Config`), not in the prelude. For the core alone: `use smokescreen::*;` and `use smokescreen::glam::Vec3;` (the same `Vec3` as Bevy's).
 - **Units.** Positions, lengths and volumes are in your world's units: Y-up metres unless you choose others (recipe "Your own units"). The look's few lengths (`SmokeSettings::extinction`, per metre, and `noise_frequency`) are in metres whatever the units.
-- **Rules and looks.** What hides what (the rules) must be the same on every machine in a match: the `Tuning` in the plugin's `Config`, the level, and each smoke's style (`DefaultSmokeStyle` or `Smoke::with_style`), volume, lifetime, grow time, start, fade time, seed, source and pop tick. The look may differ from machine to machine: `SmokeSettings`, a smoke's tint and density, each camera's quality dial.
-- **Ticks.** The simulation runs on ticks (`Config::tick_rate`: 128 a second in the plugin by default), counted from Bevy's virtual time unless you drive `SmokeClock` yourself. Bullets, explosions and pops land on the current tick unless they bring their own (`SmokeBullet::tick`, `SmokeExplosion::tick`, `Smoke::with_pop_tick`, `Smoke::from_spec`; recipe "Multiplayer in Bevy").
+- **Rules and looks.** What hides what (the rules) must be the same on every machine in a match: the `Tuning` in the plugin's `Config`, the level, and each smoke's style (`DefaultSmokeStyle` or `Smoke::with_style`), volume, lifetime, grow time, start, fade time, seed, source, pop tick and growth with the wind, and the wind itself (`SmokeWind`). The look may differ from machine to machine: `SmokeSettings`, a smoke's tint and density, each camera's quality dial.
+- **Ticks.** The simulation runs on ticks (`Config::tick_rate`: 128 a second in the plugin by default), counted from Bevy's virtual time unless you drive `SmokeClock` yourself. Bullets, explosions, winds and pops land on the current tick unless they bring their own (`SmokeBullet::tick`, `SmokeExplosion::tick`, `SmokeWind::tick`, `Smoke::with_pop_tick`, `Smoke::from_spec`; recipe "Multiplayer in Bevy").
 - **GPU.** Volumetric and faceted smoke, fire and shockwaves need compute shaders: native (Vulkan, Metal, DX12) or WebGPU. On WebGL2 the game keeps running with crystal smoke only.
 - **Setup mistakes** are logged once each, with the fix ("Warnings the plugin logs" below).
 - **Not API.** Items hidden from the docs on docs.rs may change in any release: `CloudState`, `CloudView`, `View::clouds`, `Smokes::internal_tuning`, `Smokes::pin_view` and `pinned_view`, what a `CloudShape` holds, and the core's `grid`, `light` and `math` modules. Don't use them.
@@ -188,7 +188,7 @@ fn spawn_smokes(mut commands: Commands) {
 }
 ```
 
-Every preset takes the builders `with_style`, `with_volume`, `with_lifetime`, `with_grow_time`, `with_start` (a fuse before it grows), `with_fade_time`, `with_seed`, `with_source` (`SmokeSource::Point`, `Line { offset }` or `Box { half_extents }`), `with_pop_tick`, `with_tint`, `with_density` and `with_despawn_when_done`. Tint and density are looks, and `with_despawn_when_done(false)` keeps the entity once the cloud is gone; the rest are rules. A line's offset and a box are in world axes: turning the entity doesn't turn them.
+Every preset takes the builders `with_style`, `with_volume`, `with_lifetime`, `with_grow_time`, `with_start` (a fuse before it grows), `with_fade_time`, `with_seed`, `with_source` (`SmokeSource::Point`, `Line { offset }` or `Box { half_extents }`), `with_pop_tick`, `with_wind_growth` (recipe "Smoke that grows with the wind"), `with_tint`, `with_density` and `with_despawn_when_done`. Tint and density are looks, and `with_despawn_when_done(false)` keeps the entity once the cloud is gone; the rest are rules. A line's offset and a box are in world axes: turning the entity doesn't turn them.
 
 A source must fit the cloud's fill grid: with the default tuning 14.4 m × 7.2 m × 14.4 m (48 × 24 × 48 voxels of 0.3 m), 1.8 m of it below the source. So a box's half extents can be at most 7.2 m across and 1.8 m up, a line at most 14.4 m along each axis, and a volume at most about 1,490 m³. Bigger ones are cut off at the grid's faces (the log says so): use several smokes, or a larger `Tuning::grid_dims` or `Tuning::voxel_size`.
 
@@ -389,9 +389,60 @@ fn open_ground(mut commands: Commands) {
 
 For multiplayer, voxelise once and ship the voxels (`VoxelObstacles::to_bytes`, `VoxelObstacles::from_bytes`), so every machine has the same level. `from_bytes` returns a `VoxelBytesError` for bytes it can't read (not voxels, a newer format, cut short, or nonsense), never a panic. `VoxelObstacles::from_triangles` voxelises meshes outside Bevy.
 
+### Smoke that grows with the wind
+
+A smoke stays where it popped unless you ask for more. With `with_wind_growth` a volumetric one reaches further and further downwind, round corners and in at doors but never through a wall, and clears from the windward side.
+
+```rust,no_run
+use bevy::prelude::*;
+use bevy_smokescreen::prelude::*;
+
+fn main() {
+    App::new()
+        .add_plugins((
+            DefaultPlugins,
+            // Off by default. The wind goes round the meshes marked `SmokeObstacle`.
+            SmokePlugin {
+                wind_round_obstacles: true,
+                ..default()
+            },
+        ))
+        .add_systems(Startup, start)
+        .add_systems(Update, turn_the_wind)
+        .run();
+}
+
+fn start(mut commands: Commands, mut winds: MessageWriter<SmokeWind>) {
+    // Over open ground, in world units a second. Until the first one the air is still.
+    winds.write(SmokeWind {
+        wind: Vec3::new(4.5, 0.0, 0.0),
+        ..default()
+    });
+    commands.spawn(Smoke::grenade().with_wind_growth(WindGrowth::default()));
+}
+
+fn turn_the_wind(keys: Res<ButtonInput<KeyCode>>, mut winds: MessageWriter<SmokeWind>) {
+    if keys.just_pressed(KeyCode::KeyR) {
+        // It blows like this from now on. `tick: Some(…)` is for a networked game.
+        winds.write(SmokeWind {
+            wind: Vec3::new(0.0, 0.0, -4.5),
+            ..default()
+        });
+    }
+}
+```
+
+- **All three are needed:** growth on the smoke, a `SmokeWind`, and a level that knows where the wind gets to (`wind_round_obstacles`, or `VoxelObstacles::with_wind` for a level of your own). Without the last the wind blows indoors as hard as outside. The log says so if one is missing.
+- **Volumetric only.** Crystal and faceted smoke stays as it first fills. Smoke walls and boxes grow as a whole. A fog bank drifts away for good, as it never ends.
+- **It hides more:** 1.3 times as much over its life in 2 m/s, 1.7 times in 4.5 m/s and 1.9 times in 8 m/s. Turn that down with `WindGrowth { share: 0.1, ahead: 4.0, stays: 10.0, ..default() }`: 1.1, 1.3 and 1.6 times.
+- **It costs more:** eight in view add 5.4 ms to a 1080p frame on an Apple M4, where eight that stay add 2.0. GPU memory goes from about 24 to 42 MB with the first `SmokeWind`. That takes one long frame, so write it while the level loads.
+- **It's a rule:** every machine must give a smoke the same `WindGrowth`, and hear of the same winds with their ticks.
+- A change of the wind shows one to two seconds later. So does a door that opens or shuts.
+- `SmokeSettings::wind` is something else: how the noise in the smoke drifts, a look.
+
 ### Which way the wind goes
 
-Wind goes round buildings, over walls, and in at one door and out at another. The level can say how, for your own leaves, dust and flags. Smoke doesn't go with the wind yet.
+Wind goes round buildings, over walls, and in at one door and out at another. The level can say how, for your own leaves, dust and flags too.
 
 ```rust,no_run
 use bevy::prelude::*;
@@ -647,18 +698,18 @@ fn sync_smoke(
 }
 ```
 
-- Send each pop's `CloudSpec` (origin, pop tick, seed, style, source, volume, timeline: a couple of dozen bytes) and each bullet and explosion with its tick. A server running the plugin finds the spec of a smoke it popped with `world.cloud(id).map(|c| *c.spec())`, the id from `Smoke::cloud()`.
-- With `bevy_smokescreen`'s `serde` feature, `CloudSpec`, `Impact`, `SmokeBullet` and `SmokeExplosion` implement `Serialize` and `Deserialize`, as networking crates' events need (bevy_replicon, lightyear). Binary formats such as postcard and bincode carry every number exactly, and so does `serde_json` for every finite `f32`. Both ends must run the same version.
+- Send each pop's `CloudSpec` (origin, pop tick, seed, style, source, volume, timeline, growth with the wind: a few dozen bytes) and each bullet and explosion with its tick, and each `SmokeWind` if any smoke grows with the wind. A server running the plugin finds the spec of a smoke it popped with `world.cloud(id).map(|c| *c.spec())`, the id from `Smoke::cloud()`.
+- With `bevy_smokescreen`'s `serde` feature, `CloudSpec`, `Impact`, `SmokeBullet`, `SmokeExplosion` and `SmokeWind` implement `Serialize` and `Deserialize`, as networking crates' events need (bevy_replicon, lightyear). Binary formats such as postcard and bincode carry every number exactly, and so does `serde_json` for every finite `f32`. Both ends must run the same version.
 - Every machine needs the same `Tuning` (in `SmokePlugin::new(config)`), the same `DefaultSmokeStyle` (or a style on every smoke) and the same level: voxelise once and ship `VoxelObstacles::to_bytes`.
 - `Smoke::from_spec(spec)` takes everything that decides the cloud from the spec, not from the entity's position or the clock: give it a `Transform` at `spec.origin` if anything else needs its position (a sound, say). Tint and `density` are yours, and `Smoke::cloud()` gives its id for `SmokeVision::density_of`.
 - When every machine spawns the same `Smoke` from the same event instead (lockstep, rollback), give it the event's tick: `Smoke::gas().with_pop_tick(tick)`. Spawn it unparented at the same position: a parent's transform is applied in floating point, so the position, and the seed made from it, may come out in other bits.
-- `SmokeWorld` is the core's `Smokes` the plugin runs (it derefs to it). Clouds popped or inserted on it directly are drawn with the default look (no tint) until they end or `world.remove(id)`. `world.bullet(start, end, tick)`, `world.explosion(center, radius, tick)` and `world.crisp_explosion(center, radius, tick)` do what the ticked messages do, from a system that holds `ResMut<SmokeWorld>`.
+- `SmokeWorld` is the core's `Smokes` the plugin runs (it derefs to it). Clouds popped or inserted on it directly are drawn with the default look (no tint) until they end or `world.remove(id)`. `world.bullet(start, end, tick)`, `world.explosion(center, radius, tick)`, `world.crisp_explosion(center, radius, tick)` and `world.wind(wind, tick)` do what the ticked messages do, from a system that holds `ResMut<SmokeWorld>`.
 - A view of a recent past tick answers as it would have then (lag compensation): `world.view(tick).blocks_sight(a, b)`. Clouds and holes are kept for `Config::history_ticks` (a second by default) after they end, `Smoke` entities' clouds included.
 - A clock moved after `PreUpdate` (as here, or once per fixed step in `FixedUpdate`) needs `world.prepare_vision(&clock)` after it, or `SmokeVision` answers for the tick before and the log says so once.
 
 ### A player who joins mid-match
 
-A late joiner needs the clouds still alive and every bullet and explosion the server's world still keeps. `world.impacts()` gives those back exactly as they were given, in your units: the world works in metres inside, and converting back wouldn't always give the same bits.
+A late joiner needs the clouds still alive, and every bullet, explosion and wind the server's world still keeps. `world.impacts()` and `world.winds()` give those back exactly as they were given, in your units: the world works in metres inside, and converting back wouldn't always give the same bits.
 
 ```rust,no_run
 use bevy::prelude::*;
@@ -669,6 +720,8 @@ use bevy_smokescreen::{CloudSpec, Impact};
 struct CatchUp {
     specs: Vec<CloudSpec>,
     impacts: Vec<Impact>,
+    /// For smoke that grows with the wind: each wind, and the tick it came up at.
+    winds: Vec<(Vec3, u64)>,
 }
 
 /// On the server.
@@ -677,11 +730,15 @@ fn catch_up(world: &SmokeWorld, tick: u64) -> CatchUp {
         // Clouds that ended are kept a little longer (`Config::history_ticks`): leave them out.
         specs: world.clouds().filter(|c| c.end_tick() > tick).map(|c| *c.spec()).collect(),
         impacts: world.impacts().collect(),
+        winds: world.winds().collect(),
     }
 }
 
 /// On the player's machine, once its clock runs on the server's ticks.
 fn join(catch_up: CatchUp, world: &mut SmokeWorld, commands: &mut Commands) {
+    for (wind, tick) in catch_up.winds {
+        world.wind(wind, tick);
+    }
     for spec in catch_up.specs {
         commands.spawn(Smoke::from_spec(spec));
     }
@@ -840,7 +897,7 @@ fn main() {
 - **Transparent objects draw over a `Fireball`**, as they do over smoke. Smokes hide a fire behind or inside them, except through holes (send a `SmokeExplosion` with a blast to clear one). A `Shockwave` bends the finished picture, a smoke in front of it included.
 - **Bevy 0.20 only.** `bevy_smokescreen` 0.1 and 0.2 are both for Bevy 0.20.
 - **At most `Tuning::max_clouds` smokes count at once** (32): past that the oldest stop counting and aren't drawn, a long-lived fog bank first. At most 32 volumetric or faceted smokes are drawn at once; raise `max_clouds` past 32 only for crystal smoke.
-- **The level comes first.** A cloud keeps the shape it filled with: closing a door doesn't re-shape a smoke, and clouds don't drift with wind.
+- **The level comes first.** A cloud keeps the shape it filled with: closing a door doesn't re-shape a smoke. Only one that grows with the wind takes notice, a second or two later.
 - **Floors.** A single sheet facing up (a `Plane3d`) counts as ground, solid all the way down: use a box for a raised floor with air below it. Meshes need triangles facing outwards, as Bevy's shapes have; against inward-facing meshes and single upright sheets, smoke stops up to half a voxel short.
 - **Mesh data must stay in the main world** for `SmokeObstacle` (the default; not `RenderAssetUsages::RENDER_WORLD` alone).
 - **Lights.** Volumetric and faceted smoke take one directional light (`SmokeSun`) and up to 8 point lights, unshadowed; spot lights don't light them. Crystal smoke takes any light. A camera lit by an environment map or its own `AmbientLight` needs `SmokeSettings::ambient_override` set to match.
@@ -857,7 +914,10 @@ Each is logged once per app, with what to do. If a log shows one:
 - "SmokeCamera::budget_ms needs GPU timings": add `RenderDiagnosticsPlugin`, on Vulkan or DX12.
 - "… directional lights have SmokeSun" or "… directional lights and none has SmokeSun": keep `SmokeSun` on exactly one.
 - "A smoke popped with no level" or "A blast went off with no level": mark the level's meshes, floor included, with `SmokeObstacle`, or insert a `SmokeLevel` before smokes pop and blasts are spawned; for open ground on purpose, `SmokeLevel::new(FlatGround::new(height, UpAxis::Y))`.
-- "A smoke's box source …", "A smoke's line source …" or "A smoke asks for a volume of …, more than its fill grid holds": a smaller source or several smokes, or a larger `grid_dims` or `voxel_size`.
+- "A smoke's box source …", "A smoke's line source …" or "A smoke asks for a volume of …, more than its fill grid holds": a smaller source or several smokes, or a larger `grid_dims` (`wind_grid_dims` for smoke that grows with the wind) or `voxel_size`.
+- "A … smoke has a wind_growth, but only volumetric smoke grows with the wind": leave it out, or give the smoke `SmokeStyle::Volumetric`.
+- "A smoke is to grow with the wind, but nothing has said what the wind is": write a `SmokeWind` when the level starts; for calm air on purpose, one with `Vec3::ZERO`.
+- "A smoke grows with the wind, but the wind doesn't know of the meshes marked SmokeObstacle": turn on `SmokePlugin::wind_round_obstacles`.
 - "A smoke popped inside solid level geometry": pop smokes in open air, on or just above the floor. If every smoke does this, check that the level's meshes face outwards.
 - "More smokes are alive than Tuning::max_clouds": fewer at once, or a larger `max_clouds` (past 32, crystal smoke only).
 - "More than 32 volumetric or faceted smokes count at once" or "Tuning::max_clouds is …, but at most 32 …": keep `max_clouds` at 32 or less, or use crystal smoke for the rest.
@@ -875,8 +935,8 @@ Each is logged once per app, with what to do. If a log shows one:
 
 In `bevy_smokescreen::prelude` unless marked "root".
 
-- [SmokePlugin](https://docs.rs/bevy_smokescreen/0.2/bevy_smokescreen/struct.SmokePlugin.html): the plugin. `SmokePlugin::default()` or `SmokePlugin::new(config)`; add it after `DefaultPlugins`. Its field `wind_round_obstacles` (off by default) has the level of `SmokeObstacle` meshes know how wind goes round them.
-- [Smoke](https://docs.rs/bevy_smokescreen/0.2/bevy_smokescreen/struct.Smoke.html): component, a cloud popping where its entity is. Presets `grenade()`, `wall(offset)`, `gas()`, `fog_bank(half_extents)`, `steam_vent()`; `from_spec(spec)`, exactly the cloud a server announced; builders `with_style`, `with_volume`, `with_lifetime`, `with_grow_time`, `with_start`, `with_fade_time`, `with_seed`, `with_source`, `with_pop_tick`, `with_tint`, `with_density`, `with_despawn_when_done`; `cloud()` gives its `CloudId` once popped (for `SmokeVision::density_of`). Reflected, all but `style`.
+- [SmokePlugin](https://docs.rs/bevy_smokescreen/0.2/bevy_smokescreen/struct.SmokePlugin.html): the plugin. `SmokePlugin::default()` or `SmokePlugin::new(config)`; add it after `DefaultPlugins`. Its field `wind_round_obstacles` (off by default) has the level of `SmokeObstacle` meshes know how wind goes round them, for smoke that grows with it.
+- [Smoke](https://docs.rs/bevy_smokescreen/0.2/bevy_smokescreen/struct.Smoke.html): component, a cloud popping where its entity is. Presets `grenade()`, `wall(offset)`, `gas()`, `fog_bank(half_extents)`, `steam_vent()`; `from_spec(spec)`, exactly the cloud a server announced; builders `with_style`, `with_volume`, `with_lifetime`, `with_grow_time`, `with_start`, `with_fade_time`, `with_seed`, `with_source`, `with_pop_tick`, `with_wind_growth`, `with_tint`, `with_density`, `with_despawn_when_done`; `cloud()` gives its `CloudId` once popped (for `SmokeVision::density_of`). Reflected, all but `style` and `wind_growth`.
 - [SmokeSource](https://docs.rs/bevy_smokescreen/0.2/bevy_smokescreen/enum.SmokeSource.html): `Point`, `Line { offset }`, `Box { half_extents }`, in world axes.
 - [SmokeStyle](https://docs.rs/bevy_smokescreen/0.2/bevy_smokescreen/enum.SmokeStyle.html): `Volumetric` (the default), `Crystal`, `Faceted` (experimental). The core's `Style`.
 - [DefaultSmokeStyle](https://docs.rs/bevy_smokescreen/0.2/bevy_smokescreen/struct.DefaultSmokeStyle.html): resource, the style of smokes that don't choose their own, read at each pop: a rule, the same on every machine. `DefaultSmokeStyle(SmokeStyle::Crystal)`.
@@ -886,6 +946,8 @@ In `bevy_smokescreen::prelude` unless marked "root".
 - [SmokeObstacle](https://docs.rs/bevy_smokescreen/0.2/bevy_smokescreen/struct.SmokeObstacle.html): marks level meshes the smoke flows around.
 - [SmokeLevel](https://docs.rs/bevy_smokescreen/0.2/bevy_smokescreen/struct.SmokeLevel.html): resource, the level as any `Level`: `SmokeLevel::new(level)`. `SmokeObstacle` builds it, or insert your own.
 - [SmokeBullet](https://docs.rs/bevy_smokescreen/0.2/bevy_smokescreen/struct.SmokeBullet.html) and [SmokeExplosion](https://docs.rs/bevy_smokescreen/0.2/bevy_smokescreen/struct.SmokeExplosion.html): messages, a tunnel along a shot (`start`, `end`) and a cleared sphere (`center`, `radius`, `crisp`), each on the current tick or its own `tick`. Build them with `..default()`.
+- [SmokeWind](https://docs.rs/bevy_smokescreen/0.2/bevy_smokescreen/struct.SmokeWind.html): message, the wind over open ground (`wind`, in world units a second) from the current tick or its own `tick` on, for smoke that grows with it.
+- [WindGrowth](https://docs.rs/smokescreen/0.2/smokescreen/struct.WindGrowth.html): how a smoke grows with the wind, for `Smoke::with_wind_growth`: `share`, how fast its smoke goes as a share of the air's speed (0.15); `ahead`, how far ahead of that the cloud reaches (as far as the smoke goes in 8 s); `stays`, for how long smoke stays where it has been (14 s). The core's.
 - [Fireball](https://docs.rs/bevy_smokescreen/0.2/bevy_smokescreen/struct.Fireball.html): component, a blast's fire and smoke, a look only. Presets `grenade()`, `bomb()`, `fuel()`; builders `with_volume`, `with_times`, `with_force`, `with_soot`, `with_seed`, `with_fuse`.
 - [Shockwave](https://docs.rs/bevy_smokescreen/0.2/bevy_smokescreen/struct.Shockwave.html): component, the shell of squeezed air ahead of a blast, which bends what's seen through it, a look only. Presets `grenade()`, `bomb()`; builders `with_reach`, `with_strength`, `with_fuse`.
 - [Fuse](https://docs.rs/bevy_smokescreen/0.2/bevy_smokescreen/enum.Fuse.html): when either goes off: `Now` (the default), `At(tick)`, `Waiting`.
@@ -903,15 +965,15 @@ In `bevy_smokescreen::prelude` unless marked "root".
 
 ## API: smokescreen
 
-- [Smokes](https://docs.rs/smokescreen/0.2/smokescreen/struct.Smokes.html): the world of clouds. `new(config, level)` (it panics on a config `Config::validate` refuses), `pop(spec)`, `bullet(start, end, tick)`, `explosion(center, radius, tick)`, `crisp_explosion(center, radius, tick)`, `impact(i)`, `impacts()` (for late joiners), `advance(tick)`, `view(tick)`, and `blocks_sight`, `occlusion`, `density_at`, `density_of` at a tick; `insert(spec, shape)`, `remove(id)`, `clear()`, `set_level(level)`, `clouds()`, `cloud(id)`, `pending_fills()`.
+- [Smokes](https://docs.rs/smokescreen/0.2/smokescreen/struct.Smokes.html): the world of clouds. `new(config, level)` (it panics on a config `Config::validate` refuses), `pop(spec)`, `bullet(start, end, tick)`, `explosion(center, radius, tick)`, `crisp_explosion(center, radius, tick)`, `impact(i)`, `impacts()` (for late joiners), `wind(wind, tick)`, `winds()` (for late joiners too), `advance(tick)`, `view(tick)`, and `blocks_sight`, `occlusion`, `density_at`, `density_of` at a tick; `insert(spec, shape)`, `remove(id)`, `clear()`, `set_level(level)`, `clouds()`, `cloud(id)`, `pending_fills()`.
 - [View](https://docs.rs/smokescreen/0.2/smokescreen/struct.View.html): every cloud at one tick, `Copy + Sync`: `blocks_sight`, `occlusion`, `density_at`, `density_of`, `tick`. Allocates nothing.
-- [Config](https://docs.rs/smokescreen/0.2/smokescreen/struct.Config.html): `Config::new(units, tick_rate)`; `tuning`, `fill_budget`, `level_query_units`, `history_ticks`, `cached_ticks`. `validate()` gives a [ConfigError](https://docs.rs/smokescreen/0.2/smokescreen/struct.ConfigError.html) (`field()`, and a message) for a number that isn't finite; a tick rate, unit length, voxel size or volume not above 0; a `floor_fraction` outside 0 to 1; or a grid of more than `MAX_GRID_VOXELS`.
-- [Tuning](https://docs.rs/smokescreen/0.2/smokescreen/struct.Tuning.html): the rules, the same on every machine. `Tuning::new(&units)`; `grid_dims`, `voxel_size`, `volume`, `up_cost`, `down_cost`, `lumpiness`, `lump_size`, `floor_fraction`, `timeline`, `facets`, `crystals`, `facet_rule`, `volume_steps`, `holes`, `max_holes_per_cloud`, `max_clouds`, `sight_threshold`.
-- [CloudSpec](https://docs.rs/smokescreen/0.2/smokescreen/struct.CloudSpec.html): a pop, all a server has to send. `new(origin, pop_tick, seed, style)`, `with_source(source)`, `with_volume(volume)`, `with_timeline(timeline)`, `seed_from_origin(origin)`; fields `source`, `volume`, `timeline`. In Bevy, spawn one with `Smoke::from_spec`.
+- [Config](https://docs.rs/smokescreen/0.2/smokescreen/struct.Config.html): `Config::new(units, tick_rate)`; `tuning`, `fill_budget`, `level_query_units`, `history_ticks`, `cached_ticks`. `validate()` gives a [ConfigError](https://docs.rs/smokescreen/0.2/smokescreen/struct.ConfigError.html) (`field()`, and a message) for a number that isn't finite; a tick rate, unit length, voxel size or volume not above 0; a `floor_fraction` outside 0 to 1; or a grid (`grid_dims`, `wind_grid_dims`) of more than `MAX_GRID_VOXELS`.
+- [Tuning](https://docs.rs/smokescreen/0.2/smokescreen/struct.Tuning.html): the rules, the same on every machine. `Tuning::new(&units)`; `grid_dims`, `wind_grid_dims` (for clouds that grow with the wind), `voxel_size`, `volume`, `up_cost`, `down_cost`, `lumpiness`, `lump_size`, `floor_fraction`, `timeline`, `facets`, `crystals`, `facet_rule`, `volume_steps`, `holes`, `max_holes_per_cloud`, `max_clouds`, `sight_threshold`.
+- [CloudSpec](https://docs.rs/smokescreen/0.2/smokescreen/struct.CloudSpec.html): a pop, all a server has to send. `new(origin, pop_tick, seed, style)`, `with_source(source)`, `with_volume(volume)`, `with_timeline(timeline)`, `with_wind_growth(growth)`, `seed_from_origin(origin)`; fields `source`, `volume`, `timeline`, `wind_growth`. In Bevy, spawn one with `Smoke::from_spec`.
 - [CloudSource](https://docs.rs/smokescreen/0.2/smokescreen/enum.CloudSource.html): `Point`, `Line { end }`, `Box { half_extents }`.
 - [Impact](https://docs.rs/smokescreen/0.2/smokescreen/enum.Impact.html): a bullet or an explosion with its tick, as given: `Bullet { start, end, tick }`, `Explosion { center, radius, tick }`, `CrispExplosion { center, radius, tick }`, `tick()`. What `Smokes::impacts()` gives back and `Smokes::impact(i)` takes.
 - [Style](https://docs.rs/smokescreen/0.2/smokescreen/enum.Style.html): `Volumetric`, `Faceted` (experimental), `Crystal`.
-- [Level](https://docs.rs/smokescreen/0.2/smokescreen/trait.Level.html): trait for level geometry: `is_blocked(center, half_extent)`, `ray_hit(origin, dir, max_dist)`, and two with defaults: `is_inside(point)`, and `air(point, wind)`, which way the air goes there while `wind` blows over open ground.
+- [Level](https://docs.rs/smokescreen/0.2/smokescreen/trait.Level.html): trait for level geometry: `is_blocked(center, half_extent)`, `ray_hit(origin, dir, max_dist)`, and two with defaults: `is_inside(point)`, and `air(point, wind)`, which way the air goes there while `wind` blows over open ground (clouds that grow with the wind ask).
 - [FlatGround](https://docs.rs/smokescreen/0.2/smokescreen/struct.FlatGround.html), [BoxObstacles](https://docs.rs/smokescreen/0.2/smokescreen/struct.BoxObstacles.html) with [ObstacleBox](https://docs.rs/smokescreen/0.2/smokescreen/struct.ObstacleBox.html), and [VoxelObstacles](https://docs.rs/smokescreen/0.2/smokescreen/struct.VoxelObstacles.html): ready-made levels. `VoxelObstacles::build`, `from_level`, `from_triangles`, `to_bytes`, `from_bytes` (a [VoxelBytesError](https://docs.rs/smokescreen/0.2/smokescreen/enum.VoxelBytesError.html) for bytes it can't read), and `with_wind(units)`, which works out how wind goes round it.
 - [Wind](https://docs.rs/smokescreen/0.2/smokescreen/struct.Wind.html): how wind goes through a level, for a `Level` of your own to answer `air` with: `new(&level, units, min, max, voxel_size)` once, then `at(point, wind)`.
 - [Units](https://docs.rs/smokescreen/0.2/smokescreen/struct.Units.html) and [UpAxis](https://docs.rs/smokescreen/0.2/smokescreen/enum.UpAxis.html): `Units::METRES_Y_UP`, `Units::INCHES_Z_UP`, `Units::new(up, metres_per_unit)`.
