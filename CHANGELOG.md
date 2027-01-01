@@ -204,6 +204,12 @@ versions) are marked **results**.
     sheet with open air below. And of the blasts within 10 cm of a bunker's
     front wall 20 cm thick, 22 to 53 % go off outside, up from 16 to 49 %.
   - No results change: fires and shockwaves are looks.
+- You can take `SmokeCamera` off a camera while smoke, a fire or a shockwave is
+  in view. That used to quit the app: they were still drawn, but from a depth
+  texture that could no longer be read, which wgpu refuses. In split screen,
+  with a `SmokeCamera` on the other half, they stayed in the picture instead.
+  Now the camera stops drawing them on the next frame, and draws them again
+  once it has its `SmokeCamera` back.
 
 ## 0.2.2 (2026-12-26)
 

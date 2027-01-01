@@ -314,6 +314,12 @@ cargo run --example presets                 # every preset and look; also basic,
   (Bevy compiles there on the spot) and left the smoke missing for a while
   elsewhere (it compiles in the background). The unit test
   `the_first_smoke_in_view_finds_its_pipelines_made` catches that.
+- What is prepared for a camera each frame (`ViewSmoke`, `ViewFires`,
+  `ViewWaves`) goes with its `SmokeCamera` (`forget_view` in `render.rs`):
+  list a new one there. The systems that prepare them don't see a camera
+  without `SmokeCamera`, so they can't take them off it. Left on, their passes
+  read a depth texture that isn't made readable any more, and wgpu's refusal
+  quits the app.
 - `gather_point_lights` reads `ViewVisibility`, which Bevy clears in
   `VisibilitySystems::VisibilityPropagate` and sets again in
   `CheckVisibility`: keep it ordered after `CheckVisibility`. Read before

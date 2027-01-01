@@ -819,7 +819,7 @@ impl SmokeExplosion {
 /// drawn by any camera.
 ///
 /// Have it active while your game loads: its first frame compiles what draws
-/// them.
+/// them. After that you can take it off and put it back whenever you like.
 ///
 /// ```no_run
 /// # use bevy_smokescreen::prelude::*;
