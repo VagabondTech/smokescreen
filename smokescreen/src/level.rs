@@ -14,7 +14,11 @@ use std::sync::Arc;
 
 use glam::{IVec3, UVec3, Vec3};
 
-use crate::{reach::voxels, units::UpAxis};
+use crate::{
+    reach::voxels,
+    units::{Units, UpAxis},
+    wind::Wind,
+};
 
 /// Level geometry the smoke respects. Positions and lengths are in the
 /// caller's units and frame.
@@ -57,6 +61,19 @@ pub trait Level {
         self.is_blocked(point, 0.0)
     }
 
+    /// Which way the air goes at `point`, and how fast, while `wind` blows over
+    /// open ground: both in your units a second.
+    ///
+    /// The default says the wind is the same everywhere, indoors and behind
+    /// walls too. A [`VoxelObstacles`] knows how it goes round them once it has
+    /// worked that out ([`VoxelObstacles::with_wind`]), and a level of your own
+    /// can answer with a [`Wind`]. Smoke doesn't go with the wind yet: this is
+    /// for a game's own dust, leaves and flags.
+    fn air(&self, point: Vec3, wind: Vec3) -> Vec3 {
+        let _ = point;
+        wind
+    }
+
     /// Does a ray from `origin` along the unit vector `dir` hit level geometry
     /// within `max_dist`? Only used by [`crate::light`], which renderers use
     /// to shade smoke indoors; the simulation itself never casts rays.
@@ -70,6 +87,9 @@ impl<T: Level + ?Sized> Level for &T {
     fn is_inside(&self, point: Vec3) -> bool {
         (**self).is_inside(point)
     }
+    fn air(&self, point: Vec3, wind: Vec3) -> Vec3 {
+        (**self).air(point, wind)
+    }
     fn ray_hit(&self, origin: Vec3, dir: Vec3, max_dist: f32) -> bool {
         (**self).ray_hit(origin, dir, max_dist)
     }
@@ -82,6 +102,9 @@ impl<T: Level + ?Sized> Level for Box<T> {
     fn is_inside(&self, point: Vec3) -> bool {
         (**self).is_inside(point)
     }
+    fn air(&self, point: Vec3, wind: Vec3) -> Vec3 {
+        (**self).air(point, wind)
+    }
     fn ray_hit(&self, origin: Vec3, dir: Vec3, max_dist: f32) -> bool {
         (**self).ray_hit(origin, dir, max_dist)
     }
@@ -93,6 +116,9 @@ impl<T: Level + ?Sized> Level for Arc<T> {
     }
     fn is_inside(&self, point: Vec3) -> bool {
         (**self).is_inside(point)
+    }
+    fn air(&self, point: Vec3, wind: Vec3) -> Vec3 {
+        (**self).air(point, wind)
     }
     fn ray_hit(&self, origin: Vec3, dir: Vec3, max_dist: f32) -> bool {
         (**self).ray_hit(origin, dir, max_dist)
@@ -300,6 +326,8 @@ pub struct VoxelObstacles {
     hollow: Vec<u64>,
     /// What to report for queries outside the voxelised region.
     pub outside_is_solid: bool,
+    /// How wind goes through it, once that's been worked out.
+    wind: Option<Arc<Wind>>,
 }
 
 /// Most voxels a [`VoxelObstacles`] holds: its lattice indexes them in
@@ -374,10 +402,10 @@ fn kept(bits: Vec<u64>) -> Vec<u64> {
 /// The voxels of a [`VoxelObstacles`], x fastest: those of the world
 /// lattice from index `first`.
 #[derive(Clone, Copy, Debug)]
-struct Lattice {
-    first: IVec3,
-    voxel_size: f32,
-    dims: UVec3,
+pub(crate) struct Lattice {
+    pub first: IVec3,
+    pub voxel_size: f32,
+    pub dims: UVec3,
 }
 
 impl Lattice {
@@ -412,8 +440,22 @@ impl Lattice {
         self.first.as_vec3() * self.voxel_size
     }
 
+    /// The same voxels along the axes of the internal frame, Y up.
+    pub fn turned(self, units: &Units) -> Self {
+        let (from, to) = (self.first, self.first + self.dims.as_ivec3());
+        match units.up {
+            UpAxis::Y => self,
+            // What was y is -z, so its last voxel is the first now.
+            UpAxis::Z => Self {
+                first: IVec3::new(from.x, from.z, -to.y),
+                dims: UVec3::new(self.dims.x, self.dims.z, self.dims.y),
+                ..self
+            },
+        }
+    }
+
     /// The lattice of the voxels holding `[min, max]`.
-    fn around(min: Vec3, max: Vec3, voxel_size: f32) -> Self {
+    pub fn around(min: Vec3, max: Vec3, voxel_size: f32) -> Self {
         assert!(
             voxel_size.is_finite() && voxel_size > 0.0,
             "VoxelObstacles needs a voxel size above 0, not {voxel_size}"
@@ -791,7 +833,21 @@ impl VoxelObstacles {
             clipped: kept(clipped),
             hollow: kept(hollow),
             outside_is_solid: false,
+            wind: None,
         }
+    }
+
+    /// Works out how wind goes through the level ([`Wind`]), and from then on
+    /// [`Level::air`] answers with that. Do it once, as the level loads and off
+    /// the main thread: 60 × 9 × 60 m take about 40 ms on an Apple M4, and
+    /// 120 × 18 × 120 m take 0.5 s. It keeps 12 bytes for every 2 × 2 × 2
+    /// voxels, 2 MB and 15 MB for those.
+    ///
+    /// `units` are the ones it was built in. Leave some open ground round the
+    /// buildings, as at the edges it blows as if nothing were there.
+    pub fn with_wind(mut self, units: Units) -> Self {
+        self.wind = Some(Arc::new(Wind::through(&self, units, self.lattice())));
+        self
     }
 
     /// Voxelise triangles (a level's render or collision mesh, in the
@@ -897,6 +953,10 @@ impl VoxelObstacles {
 
     /// The voxels as bytes, to save or send (a server can voxelise once and
     /// ship the result, so every machine's level is the same).
+    ///
+    /// How wind goes through them isn't in there: call [`Self::with_wind`]
+    /// again on what [`Self::from_bytes`] reads. It comes out the same on every
+    /// machine.
     pub fn to_bytes(&self) -> Vec<u8> {
         let words = self.bits.len() + self.clipped.len() + self.hollow.len();
         let mut out = Vec::with_capacity(38 + words * 8);
@@ -976,6 +1036,7 @@ impl VoxelObstacles {
             clipped,
             hollow,
             outside_is_solid,
+            wind: None,
         })
     }
 
@@ -1043,6 +1104,10 @@ impl Level for VoxelObstacles {
             Some(i) => bit(&self.hollow, i),
             None => self.outside_is_solid,
         }
+    }
+
+    fn air(&self, point: Vec3, wind: Vec3) -> Vec3 {
+        self.wind.as_ref().map_or(wind, |w| w.at(point, wind))
     }
 
     fn ray_hit(&self, origin: Vec3, dir: Vec3, max_dist: f32) -> bool {

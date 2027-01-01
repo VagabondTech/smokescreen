@@ -7,7 +7,9 @@
 //!   at most 0.2 ms, for every style and rule, while the clouds grow, once
 //!   they are grown and while they fade;
 //! - the per-tick state (`Smokes::view`) for a game that views every tick,
-//!   and the first view of a tick into a fresh cache slot.
+//!   and the first view of a tick into a fresh cache slot;
+//! - how wind goes through a level: working it out, once for the level, and
+//!   asking about it.
 //!
 //! Prints the best of several runs of each measurement.
 
@@ -147,6 +149,29 @@ fn main() {
             ms(per_tick[per_tick.len() - 1])
         );
     }
+
+    let worked_out = (0..11)
+        .map(|_| {
+            let level = voxels.clone();
+            time(|| black_box(level.with_wind(config.units))).1
+        })
+        .min()
+        .unwrap_or_default();
+    let windy = voxels.clone().with_wind(config.units);
+    let mut rng = common::Rng(0x0b1e_5e00_0000_0007);
+    let points: Vec<Vec3> = (0..10_000)
+        .map(|_| rng.point(Vec3::new(-20.0, 0.0, -15.0), Vec3::new(20.0, 4.0, 20.0)))
+        .collect();
+    let wind = Vec3::new(4.0, 0.0, 2.0);
+    let asked = (0..20)
+        .map(|_| time(|| black_box(points.iter().map(|&p| windy.air(p, wind)).sum::<Vec3>())).1)
+        .min()
+        .unwrap_or_default();
+    println!(
+        "Wind through the voxels (60 × 9 × 60 m): {:.1} ms to work out, {:.1} ns to ask about a point",
+        ms(worked_out),
+        asked.as_secs_f64() * 1e9 / points.len() as f64
+    );
 
     // Seconds after the pop: growing, grown, and three points in the fade
     // (the default timeline fades from 15 s to 18 s).

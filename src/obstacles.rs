@@ -35,6 +35,9 @@ use crate::{
 /// a box for a raised floor with open air below it. Where triangles face
 /// inwards (a room made of one box seen from inside), or a wall is a single
 /// upright sheet, smoke stops up to half a voxel short of the surface.
+///
+/// [`SmokePlugin::wind_round_obstacles`](crate::SmokePlugin::wind_round_obstacles)
+/// also works out how wind goes round them.
 #[derive(Component, Clone, Copy, Debug, Default, Reflect)]
 #[reflect(Component, Default, Debug)]
 pub struct SmokeObstacle;
@@ -132,11 +135,11 @@ pub(crate) fn voxelise_obstacles(
         return;
     }
     // The fills' voxels, in world units.
-    let (voxel, up) = (config.world_voxel_size, config.units.up);
-    build.task = Some(
-        AsyncComputeTaskPool::get()
-            .spawn(async move { Some(VoxelObstacles::from_triangles(&triangles, voxel, voxel * 4.0, up)) }),
-    );
+    let (voxel, units, wind) = (config.world_voxel_size, config.units, config.wind_round_obstacles);
+    build.task = Some(AsyncComputeTaskPool::get().spawn(async move {
+        let level = VoxelObstacles::from_triangles(&triangles, voxel, voxel * 4.0, units.up);
+        Some(if wind { level.with_wind(units) } else { level })
+    }));
 }
 
 /// Add a mesh's triangles, transformed to the world. `false` if it has none

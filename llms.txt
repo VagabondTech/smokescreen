@@ -389,6 +389,57 @@ fn open_ground(mut commands: Commands) {
 
 For multiplayer, voxelise once and ship the voxels (`VoxelObstacles::to_bytes`, `VoxelObstacles::from_bytes`), so every machine has the same level. `from_bytes` returns a `VoxelBytesError` for bytes it can't read (not voxels, a newer format, cut short, or nonsense), never a panic. `VoxelObstacles::from_triangles` voxelises meshes outside Bevy.
 
+### Which way the wind goes
+
+Wind goes round buildings, over walls, and in at one door and out at another. The level can say how, for your own leaves, dust and flags. Smoke doesn't go with the wind yet.
+
+```rust,no_run
+use bevy::prelude::*;
+use bevy_smokescreen::prelude::*;
+
+/// Yours: the wind over open ground, in world units a second.
+#[derive(Resource)]
+struct WindNow(Vec3);
+
+/// Your marker on what the wind carries.
+#[derive(Component)]
+struct Leaf;
+
+fn main() {
+    App::new()
+        .add_plugins((
+            DefaultPlugins,
+            // Off by default. It works out how wind goes round the meshes marked `SmokeObstacle`.
+            SmokePlugin {
+                wind_round_obstacles: true,
+                ..default()
+            },
+        ))
+        .insert_resource(WindNow(Vec3::new(4.0, 0.0, 1.5)))
+        .add_systems(Update, drift)
+        .run();
+}
+
+fn drift(
+    level: Option<Res<SmokeLevel>>,
+    wind: Res<WindNow>,
+    time: Res<Time>,
+    mut leaves: Query<&mut Transform, With<Leaf>>,
+) {
+    // There's no level until every marked mesh has loaded.
+    let Some(level) = level else {
+        return;
+    };
+    for mut leaf in &mut leaves {
+        // Any wind will do: turning it costs nothing.
+        let air = level.0.air(leaf.translation, wind.0);
+        leaf.translation += air * time.delta_secs();
+    }
+}
+```
+
+For a level you make yourself, call `with_wind` on its voxels, once, off the main thread: `VoxelObstacles::from_level(…).with_wind(Units::METRES_Y_UP)`. It takes about 40 ms for 60 × 9 × 60 m on an Apple M4. The bytes of `to_bytes` don't hold it: call it again after `from_bytes`. Without it `air` gives back the wind as it is, indoors too. Leave some open ground round the buildings.
+
 ### A glTF level
 
 `SmokeObstacle` marks only its own entity's mesh, and a glTF scene's meshes are its descendants. Mark each one once the scene has spawned:
@@ -824,7 +875,7 @@ Each is logged once per app, with what to do. If a log shows one:
 
 In `bevy_smokescreen::prelude` unless marked "root".
 
-- [SmokePlugin](https://docs.rs/bevy_smokescreen/0.2/bevy_smokescreen/struct.SmokePlugin.html): the plugin. `SmokePlugin::default()` or `SmokePlugin::new(config)`; add it after `DefaultPlugins`.
+- [SmokePlugin](https://docs.rs/bevy_smokescreen/0.2/bevy_smokescreen/struct.SmokePlugin.html): the plugin. `SmokePlugin::default()` or `SmokePlugin::new(config)`; add it after `DefaultPlugins`. Its field `wind_round_obstacles` (off by default) has the level of `SmokeObstacle` meshes know how wind goes round them.
 - [Smoke](https://docs.rs/bevy_smokescreen/0.2/bevy_smokescreen/struct.Smoke.html): component, a cloud popping where its entity is. Presets `grenade()`, `wall(offset)`, `gas()`, `fog_bank(half_extents)`, `steam_vent()`; `from_spec(spec)`, exactly the cloud a server announced; builders `with_style`, `with_volume`, `with_lifetime`, `with_grow_time`, `with_start`, `with_fade_time`, `with_seed`, `with_source`, `with_pop_tick`, `with_tint`, `with_density`, `with_despawn_when_done`; `cloud()` gives its `CloudId` once popped (for `SmokeVision::density_of`). Reflected, all but `style`.
 - [SmokeSource](https://docs.rs/bevy_smokescreen/0.2/bevy_smokescreen/enum.SmokeSource.html): `Point`, `Line { offset }`, `Box { half_extents }`, in world axes.
 - [SmokeStyle](https://docs.rs/bevy_smokescreen/0.2/bevy_smokescreen/enum.SmokeStyle.html): `Volumetric` (the default), `Crystal`, `Faceted` (experimental). The core's `Style`.
@@ -848,7 +899,7 @@ In `bevy_smokescreen::prelude` unless marked "root".
 - [SmokeSystems](https://docs.rs/bevy_smokescreen/0.2/bevy_smokescreen/enum.SmokeSystems.html): system sets in `PostUpdate`, after transform propagation: `Simulate` (it ends by preparing `SmokeVision`'s views again), then `PrepareRender` (only with Bevy's renderer).
 - [CrystalPuff](https://docs.rs/bevy_smokescreen/0.2/bevy_smokescreen/struct.CrystalPuff.html): marks the entities the plugin spawns for crystal puffs.
 - [quality](https://docs.rs/bevy_smokescreen/0.2/bevy_smokescreen/quality/index.html): the dial's steps: `VolumetricQuality` and `FacetQuality` (the knobs at each step, to pin with `SmokeCamera::volumetric` and `facets`), `TIER_NAMES`. `SmokeResolution` is the fraction of the screen's resolution volumetric smoke is marched at.
-- Root: `Config`, `ConfigError`, `Tuning`, `CloudSpec`, `CloudSource`, `CloudId`, `Impact`, `Smokes`, `Level`, `SmokeTimeline` (the core's `Timeline`), `HoleSettings`, `SharedLevel`, `VoxelBytesError`, and the core itself as `bevy_smokescreen::smokescreen`.
+- Root: `Config`, `ConfigError`, `Tuning`, `CloudSpec`, `CloudSource`, `CloudId`, `Impact`, `Smokes`, `Level`, `SmokeTimeline` (the core's `Timeline`), `HoleSettings`, `SharedLevel`, `VoxelBytesError`, `Wind`, and the core itself as `bevy_smokescreen::smokescreen`.
 
 ## API: smokescreen
 
@@ -860,8 +911,9 @@ In `bevy_smokescreen::prelude` unless marked "root".
 - [CloudSource](https://docs.rs/smokescreen/0.2/smokescreen/enum.CloudSource.html): `Point`, `Line { end }`, `Box { half_extents }`.
 - [Impact](https://docs.rs/smokescreen/0.2/smokescreen/enum.Impact.html): a bullet or an explosion with its tick, as given: `Bullet { start, end, tick }`, `Explosion { center, radius, tick }`, `CrispExplosion { center, radius, tick }`, `tick()`. What `Smokes::impacts()` gives back and `Smokes::impact(i)` takes.
 - [Style](https://docs.rs/smokescreen/0.2/smokescreen/enum.Style.html): `Volumetric`, `Faceted` (experimental), `Crystal`.
-- [Level](https://docs.rs/smokescreen/0.2/smokescreen/trait.Level.html): trait for level geometry: `is_blocked(center, half_extent)`, `ray_hit(origin, dir, max_dist)`, and `is_inside(point)`, which has a default.
-- [FlatGround](https://docs.rs/smokescreen/0.2/smokescreen/struct.FlatGround.html), [BoxObstacles](https://docs.rs/smokescreen/0.2/smokescreen/struct.BoxObstacles.html) with [ObstacleBox](https://docs.rs/smokescreen/0.2/smokescreen/struct.ObstacleBox.html), and [VoxelObstacles](https://docs.rs/smokescreen/0.2/smokescreen/struct.VoxelObstacles.html): ready-made levels. `VoxelObstacles::build`, `from_level`, `from_triangles`, `to_bytes`, `from_bytes` (a [VoxelBytesError](https://docs.rs/smokescreen/0.2/smokescreen/enum.VoxelBytesError.html) for bytes it can't read).
+- [Level](https://docs.rs/smokescreen/0.2/smokescreen/trait.Level.html): trait for level geometry: `is_blocked(center, half_extent)`, `ray_hit(origin, dir, max_dist)`, and two with defaults: `is_inside(point)`, and `air(point, wind)`, which way the air goes there while `wind` blows over open ground.
+- [FlatGround](https://docs.rs/smokescreen/0.2/smokescreen/struct.FlatGround.html), [BoxObstacles](https://docs.rs/smokescreen/0.2/smokescreen/struct.BoxObstacles.html) with [ObstacleBox](https://docs.rs/smokescreen/0.2/smokescreen/struct.ObstacleBox.html), and [VoxelObstacles](https://docs.rs/smokescreen/0.2/smokescreen/struct.VoxelObstacles.html): ready-made levels. `VoxelObstacles::build`, `from_level`, `from_triangles`, `to_bytes`, `from_bytes` (a [VoxelBytesError](https://docs.rs/smokescreen/0.2/smokescreen/enum.VoxelBytesError.html) for bytes it can't read), and `with_wind(units)`, which works out how wind goes round it.
+- [Wind](https://docs.rs/smokescreen/0.2/smokescreen/struct.Wind.html): how wind goes through a level, for a `Level` of your own to answer `air` with: `new(&level, units, min, max, voxel_size)` once, then `at(point, wind)`.
 - [Units](https://docs.rs/smokescreen/0.2/smokescreen/struct.Units.html) and [UpAxis](https://docs.rs/smokescreen/0.2/smokescreen/enum.UpAxis.html): `Units::METRES_Y_UP`, `Units::INCHES_Z_UP`, `Units::new(up, metres_per_unit)`.
 - [Timeline](https://docs.rs/smokescreen/0.2/smokescreen/struct.Timeline.html): a cloud's life in seconds: `start`, `grow_time`, `lifetime`, `fade_time`.
 - [HoleSettings](https://docs.rs/smokescreen/0.2/smokescreen/struct.HoleSettings.html): bullet tunnels' and explosions' sizes and times, and whether walls stop explosions (`explosion_through_walls`).
