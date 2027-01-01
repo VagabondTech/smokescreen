@@ -965,6 +965,7 @@ pub(crate) fn build(app: &mut App, config: SmokeConfig, uploads: SmokeUploads) -
         .init_gpu_resource::<shockwave::WaveWays>()
         .init_gpu_resource::<SpecializedRenderPipelines<OverlaySpecializer>>()
         .init_gpu_resource::<SpecializedComputePipelines<MarchSpecializer>>()
+        .add_observer(forget_view)
         .add_systems(
             RenderStartup,
             (
@@ -1550,6 +1551,16 @@ fn enable_depth_sampling(mut cameras: Query<&mut Camera3d, With<SmokeCamera>>) {
     for mut camera in &mut cameras {
         camera.depth_texture_usages.0 |= TextureUsages::TEXTURE_BINDING.bits();
     }
+}
+
+/// Takes what was prepared for a camera off it together with its
+/// `SmokeCamera`. The systems that prepare it only see cameras with one, so it
+/// would stay, and its passes would go on reading the depth, which nothing
+/// makes sampleable any more: wgpu refuses that, and Bevy quits the app.
+fn forget_view(camera: On<Remove<SmokeCamera>>, mut commands: Commands) {
+    commands
+        .entity(camera.entity)
+        .try_remove::<(ViewSmoke, fire::ViewFires, shockwave::ViewWaves)>();
 }
 
 fn upload_grid(
@@ -3241,6 +3252,59 @@ mod tests {
                 (5, 5),
                 "{pass}: timings, and the frames they came in"
             );
+        }
+    }
+
+    /// A camera can lose its `SmokeCamera` with smoke, a fire and a shockwave in
+    /// view. It draws none of them from the next frame on: its depth can't be
+    /// read any more, so wgpu refuses a pass that goes on, and a game would
+    /// quit. Once it has its `SmokeCamera` back it draws them again.
+    #[test]
+    fn a_camera_that_loses_its_smoke_camera_draws_nothing_more() {
+        use crate::{Fireball, Fuse, Shockwave, Smoke};
+        use smokescreen::Style;
+
+        /// Whether the camera draws smoke, fires and shockwaves.
+        fn drawn(app: &mut App) -> [bool; 3] {
+            let world = app.sub_app_mut(RenderApp).world_mut();
+            type Drawn = (Has<ViewSmoke>, Has<fire::ViewFires>, Has<shockwave::ViewWaves>);
+            let mut camera = world.query_filtered::<Drawn, With<ExtractedCamera>>();
+            camera.single(world).unwrap().into()
+        }
+
+        for (msaa, hdr) in [(Msaa::Sample4, true), (Msaa::Off, false)] {
+            let (mut app, camera) = noop_app(msaa, hdr);
+            // No pass runs until its pipelines are made.
+            smoke_pipelines(&mut app);
+            let world = app.world_mut();
+            for (x, style) in [(-2.0, Style::Volumetric), (2.0, Style::Faceted)] {
+                let smoke = Smoke::grenade().with_style(style);
+                world.spawn((smoke, Transform::from_xyz(x, 0.0, 0.0)));
+            }
+            let fire = Fireball::bomb().with_fuse(Fuse::Waiting);
+            let wave = Shockwave::bomb().with_reach(24.0, 1.2).with_fuse(Fuse::Waiting);
+            let blast = world.spawn((fire, wave, Transform::from_xyz(0.0, 0.1, 0.0))).id();
+            until_found(&mut app, 1, 1);
+            for _ in 0..40 {
+                app.update();
+            }
+            assert_eq!(drawn(&mut app), [true, false, false], "{msaa:?}");
+            let mut blast = app.world_mut().entity_mut(blast);
+            blast.get_mut::<Fireball>().unwrap().fuse = Fuse::Now;
+            blast.get_mut::<Shockwave>().unwrap().fuse = Fuse::Now;
+            app.update();
+            assert_eq!(drawn(&mut app), [true; 3], "{msaa:?}");
+
+            let lost = app.world_mut().entity_mut(camera).take::<SmokeCamera>().unwrap();
+            for _ in 0..3 {
+                app.update();
+                assert_eq!(drawn(&mut app), [false; 3], "{msaa:?}: without its SmokeCamera");
+            }
+            app.world_mut().entity_mut(camera).insert(lost);
+            for _ in 0..3 {
+                app.update();
+                assert_eq!(drawn(&mut app), [true; 3], "{msaa:?}: with it back");
+            }
         }
     }
 
