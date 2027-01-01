@@ -3230,11 +3230,21 @@ mod tests {
     }
 
     /// The level of marked meshes knows how wind goes round them if the plugin
-    /// was told to work that out, and only then.
+    /// was told to work that out, and only then, also once one has moved.
     #[test]
     fn wind_goes_round_marked_meshes_if_asked() {
         use bevy::{asset::AssetPlugin, mesh::MeshPlugin};
 
+        let wait_for = |app: &mut App, what: &str, there: &dyn Fn(&SmokeLevel) -> bool| {
+            for _ in 0..500 {
+                app.update();
+                if app.world().get_resource::<SmokeLevel>().is_some_and(there) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            panic!("no {what}");
+        };
         for wind_round_obstacles in [false, true] {
             let mut app = App::new();
             app.add_plugins((
@@ -3253,15 +3263,9 @@ mod tests {
             let floor = meshes.add(Plane3d::default().mesh().size(24.0, 24.0));
             let wall = meshes.add(Cuboid::new(0.6, 3.0, 8.0));
             app.world_mut().spawn((Mesh3d(floor), SmokeObstacle));
-            app.world_mut()
-                .spawn((Mesh3d(wall), Transform::from_xyz(0.0, 1.5, 0.0), SmokeObstacle));
-            for _ in 0..500 {
-                app.update();
-                if app.world().contains_resource::<SmokeLevel>() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(2));
-            }
+            let wall = (Mesh3d(wall), Transform::from_xyz(0.0, 1.5, 0.0), SmokeObstacle);
+            let wall = app.world_mut().spawn(wall).id();
+            wait_for(&mut app, "level", &|_| true);
             let level = &app.world().resource::<SmokeLevel>().0;
             let wind = Vec3::new(4.0, 0.0, 0.0);
             let behind = level.air(Vec3::new(0.7, 1.0, 0.0), wind);
@@ -3271,6 +3275,22 @@ mod tests {
                 assert!(beside.x > 4.2, "{beside} beside it");
             } else {
                 assert_eq!(behind, wind);
+            }
+            // The wall moves, and smoke meets it where it is now. So does the
+            // wind, a little later.
+            app.world_mut()
+                .entity_mut(wall)
+                .insert(Transform::from_xyz(6.0, 1.5, 0.0));
+            wait_for(&mut app, "moved wall", &|level| {
+                level.0.is_blocked(Vec3::new(6.0, 1.0, 0.0), 0.1)
+            });
+            let speed = |level: &SmokeLevel, x: f32| level.0.air(Vec3::new(x, 1.0, 0.0), wind).length();
+            if wind_round_obstacles {
+                wait_for(&mut app, "wind round it", &|level| {
+                    speed(level, 6.7) < 2.0 && speed(level, 0.7) > 2.0
+                });
+            } else {
+                assert_eq!(speed(app.world().resource::<SmokeLevel>(), 6.7), 4.0);
             }
         }
     }
