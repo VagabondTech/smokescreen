@@ -56,6 +56,9 @@ smokescreen = "0.2"
   every cloud added up, and `density_of(cloud, p)` one cloud's, for gas
   damage. Queries allocate nothing, skip clouds the segment doesn't come
   near, and a `View` of one tick can be shared between threads.
+- **Wind.** `VoxelObstacles::with_wind` works out once how wind goes round a
+  level, and `Level::air(point, wind)` then says which way the air goes at a
+  point, for your own dust and leaves. Smoke doesn't go with it yet.
 
 ## Multiplayer
 
@@ -104,9 +107,9 @@ Only exact `f32` arithmetic in a fixed order, `libm` for transcendental
 functions, no fused multiply-add, no SIMD types, no hash-map iteration, no
 threads or clocks; `clippy.toml` enforces it. `tests/determinism.rs` hashes
 10,000 query results across all styles, sources, holes and two unit systems,
-and a level voxelised from meshes; the hashes match on x86-64 (debug,
-release and `-C target-cpu=native`) and aarch64, and CI checks macOS, Linux
-and Windows.
+a level voxelised from meshes, and how wind goes through a level; the hashes
+match on x86-64 (debug, release and `-C target-cpu=native`) and aarch64, and
+CI checks macOS, Linux and Windows.
 
 ## Your units
 

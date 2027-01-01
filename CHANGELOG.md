@@ -5,6 +5,24 @@ versions) are marked **results**.
 
 ## Unreleased
 
+- A level can tell how wind goes round it: round buildings, over walls, in at
+  one door and out at another. `VoxelObstacles::with_wind` works that out once,
+  as the level loads. From then on `Level::air(point, wind)` says which way the
+  air goes at a point, and how fast, for any wind. Smoke doesn't go with the
+  wind yet, which comes next: for now this is for a game's own dust, leaves and
+  flags.
+  - For a level made of `SmokeObstacle` meshes, set
+    `SmokePlugin::wind_round_obstacles`. It's off by default, and then nothing
+    takes longer or more memory than before.
+  - On, it takes about 40 ms on an Apple M4 for a level of 60 × 9 × 60 m and
+    0.5 s for 120 × 18 × 120 m, in the background, each time the level is
+    built. It keeps 2 MB and 15 MB for those.
+  - Every machine gets the same, bit for bit. A `Level` of your own can answer
+    with a `Wind`. One that doesn't says the wind is the same everywhere.
+  - In the demo V switches the wind on and off, and R turns it. Streaks of air
+    show it.
+  - `SmokePlugin` has a field more. Code that spells it out, as in
+    `SmokePlugin { config }`, needs `SmokePlugin::new(config)` or `..default()`.
 - **results** A flat face of a mesh (`SmokeObstacle`,
   `VoxelObstacles::from_triangles`) stops smoke wherever it lies. One exactly
   a hundredth of a voxel past the boundary between two, 3 mm past a multiple

@@ -424,7 +424,7 @@ Nothing here changes what blocks, so it can differ from player to player (a grap
 | `anisotropy` | 0.25 | Glow when looking towards the sun through thin smoke |
 | `noise_frequency`, `erosion`, `detail_erosion` | 0.22, 0.6, 0.35 | Billow size and how ragged volumetric edges are |
 | `noise_within_rule` | off | Keeps the volumetric noise from showing through what the rule blocks, for games whose server, bots or abilities use the rule: `Capped` looks smoother inside and costs less, `Filled` keeps the billows and costs more |
-| `wind` | slight upward drift | Drift of the volumetric noise |
+| `wind` | slight upward drift | Drift of the volumetric noise: a look, and not the wind of `Level::air` |
 | `crystal_shadows` | on | Crystal puffs cast shadows |
 | `debug_silhouette` | off | Draws crystal and faceted smoke flat magenta, to check silhouettes |
 | `debug_transmittance` | off | Draws volumetric smoke as how much of the scene shows through it, to check it against the rule |
@@ -437,7 +437,7 @@ Nothing here changes what blocks, so it can differ from player to player (a grap
 | `minimal` | The next step: a grenade, bullets, explosions, a bot's line of sight |
 | `presets` | Every preset and look, in a yard made of `SmokeObstacle` meshes |
 | `blasts` | Explosions: a grenade in the open, a bomb in a house and burning fuel, with their shockwaves |
-| `demo` | A playable test range, also [in your browser](https://vagabondtech.github.io/smokescreen/) with touch controls on a phone ([how it's built](https://github.com/VagabondTech/smokescreen/blob/main/web/README.md)): throw smoke grenades, HE grenades and bombs (G, H, E), shoot, switch looks (F; the browser build leaves out the experimental faceted look), turn the dial (1–6), budget mode (B); GPU timings in the HUD; scripted captures, and the clips in this README |
+| `demo` | A playable test range, also [in your browser](https://vagabondtech.github.io/smokescreen/) with touch controls on a phone ([how it's built](https://github.com/VagabondTech/smokescreen/blob/main/web/README.md)): throw smoke grenades, HE grenades and bombs (G, H, E), shoot, switch looks (F; the browser build leaves out the experimental faceted look), turn the dial (1–6), budget mode (B), see how wind goes round the walls (V, R); GPU timings in the HUD; scripted captures, and the clips in this README |
 | `viewmodel` | A first-person weapon that stays visible inside smoke (a second camera) |
 | `units` | The same scene in Y-up metres and Z-up inches |
 | `smokescreen/examples/server` | A headless server loop in Z-up inches with 250 bots |
@@ -453,7 +453,7 @@ From a clone of the repository, run one with `cargo run --release --example pres
 - Orthographic cameras aren't supported: volumetric and faceted smoke aren't drawn through them (the log says so), nor are fires and shockwaves; crystal smoke is.
 - A shockwave bends the finished picture, a smoke in front of it included.
 - A fire or a shockwave that goes off right under a ceiling can come out above it: under one thinner than half a voxel (15 cm by default), under the roof of a cellar that's less than a voxel thick, the soil on it included, and under a floor made of a single sheet. In a room under a terrain it can also start inside the wall it goes off beside, or past it. From two voxels (60 cm) away it always stays in its room.
-- Clouds don't drift with wind, and doors closing on a smoke don't re-shape it.
+- Clouds don't drift with wind, and doors closing on a smoke don't re-shape it. A level can tell which way wind goes round it (`Level::air`, with `SmokePlugin::wind_round_obstacles` or `VoxelObstacles::with_wind`), for your own dust and leaves; smoke that grows with it is [next](https://github.com/VagabondTech/smokescreen/blob/main/ROADMAP.md).
 - Smoke fills right up to walls and floors at least a voxel thick (0.3 m by default), wherever they sit on the voxel grid. Against thinner walls it stops at the middle of the first voxel they reach into, so up to about half a voxel can stay clear in front of them, and as much can show past them; picture and rule agree. Level meshes (`SmokeObstacle`) need triangles facing outwards for this, as Bevy's shapes do; against a mesh facing inwards, or a wall made of a single vertical sheet, smoke stops up to half a voxel short. A single sheet facing up (a `Plane3d`, say) counts as ground, solid underneath, so up to a voxel of smoke can show beneath a raised floor made of one, and smoke popped right under it starts on top: use a box for floors with open air below.
 - Smoke can start on the far side of what it pops right against, or inside it if that is a mesh: by walls thinner than half a voxel (15 cm by default), in gaps narrower than a voxel (between a crate and a wall, say), under ceilings and walls that lean over it, right under the roof of a cellar if that is less than a voxel thick, the soil on it included, and in rooms under a terrain that are less than four voxels (1.2 m) wide.
 - With `explosion_through_walls: false`, an explosion can still clear the smoke on the far side of a wall in the first two of those places, and at the front wall of such a narrow room. From the middle of a mesh that's part of the level it gets out if that's up to 90 cm wide, such as a barrel; in one 1.2 m wide and high or more, such as a car, it clears nothing.
