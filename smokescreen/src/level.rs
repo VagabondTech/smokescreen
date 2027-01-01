@@ -67,8 +67,9 @@ pub trait Level {
     /// The default says the wind is the same everywhere, indoors and behind
     /// walls too. A [`VoxelObstacles`] knows how it goes round them once it has
     /// worked that out ([`VoxelObstacles::with_wind`]), and a level of your own
-    /// can answer with a [`Wind`]. Smoke doesn't go with the wind yet: this is
-    /// for a game's own dust, leaves and flags.
+    /// can answer with a [`Wind`]. Clouds that grow with the wind ask, so this
+    /// must be the same on every machine ([`crate::CloudSpec::wind_growth`]).
+    /// So can a game, for dust, leaves and flags of its own.
     fn air(&self, point: Vec3, wind: Vec3) -> Vec3 {
         let _ = point;
         wind

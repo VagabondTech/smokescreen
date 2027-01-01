@@ -8,11 +8,16 @@
 //! up where it left off. Stopping never changes what the next unit does, so
 //! the finished cloud is the same however the work was split across ticks.
 
-use std::{cmp::Reverse, collections::BinaryHeap, sync::OnceLock};
+use std::{
+    cmp::Reverse,
+    collections::BinaryHeap,
+    sync::{Arc, OnceLock},
+};
 
 use glam::{IVec3, UVec3, Vec3};
 
 use crate::{
+    downwind::Carried,
     facets::{BinBuilder, Bins, FacetSettings, POP_OVERSHOOT, Polyhedron, Puff, ShapeMix},
     grid::{BRICK, Chamfer, EMPTY_VOXEL, FILLED_MAX, Grid, REGION_RANGE, encode_region, occupancy},
     level::Level,
@@ -33,11 +38,50 @@ pub(crate) enum Source {
     Box { half: Vec3 },
 }
 
+/// How the wind draws a cloud out ([`crate::WindGrowth`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Drawn {
+    /// The wind over open ground, in the caller's units and frame.
+    pub wind: Vec3,
+    /// How much further downwind smoke gets in air going a metre a second, as
+    /// a share of how far it gets in still air.
+    pub further: f32,
+    /// How far out (voxels) smoke is as thin as at the edge of a cloud in
+    /// still air. It goes on past that, thinner and thinner, as far as
+    /// `fringe` times that.
+    pub reach: f32,
+    pub fringe: f32,
+    /// How far from the origin (voxels, seen from above) it may get at most.
+    pub within: f32,
+}
+
+/// The share of its cost a step downwind is let off in air that draws smoke
+/// `further` out, against how far it gets in still air: so it gets that much
+/// further.
+#[inline]
+fn drawn_out(further: Vec3) -> Vec3 {
+    let much = further.length();
+    if much.is_finite() && much > CALM {
+        further / (1.0 + much)
+    } else {
+        Vec3::ZERO
+    }
+}
+
 /// Parameters of one flood fill, in metres (internal frame).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FillSpec {
     pub origin: Vec3,
     pub source: Source,
+    /// Or from these points, each with its own start: a later fill of a cloud
+    /// that grows with the wind. `origin` is then what the grid is centred on.
+    pub from: Arc<[Carried]>,
+    /// The grid starts on a whole brick of the world's lattice, so two of them
+    /// lie a whole number of bricks apart.
+    pub aligned: bool,
+    /// A cloud the wind draws out: as big as that makes it, and `volume` is
+    /// only the most it may be.
+    pub drawn: Option<Drawn>,
     pub dims: UVec3,
     pub voxel: f32,
     /// The voxel size in the caller's units. The level is asked about the
@@ -58,6 +102,28 @@ pub(crate) struct FillSpec {
     pub crystal: bool,
 }
 
+impl FillSpec {
+    /// How many voxels the grid has, and how many of them `volume` is.
+    fn voxels(&self, volume: f32) -> (usize, usize) {
+        let count = self.dims.max(UVec3::splat(4)).element_product() as usize;
+        let v = self.voxel;
+        (count, ((volume / (v * v * v)).round() as usize).clamp(1, count))
+    }
+
+    /// Roughly how many units it takes to fill `volume`, for scheduling only.
+    pub fn units(&self, volume: f32, in_wind: bool, level_query: i64) -> i64 {
+        let (count, target) = self.voxels(volume);
+        let blown = if in_wind { cost::BLOWN + level_query } else { 0 };
+        let spread = target as i64 * (cost::SETTLE + cost::QUERIES_PER_SETTLE * level_query + blown);
+        let rest = if self.facets.is_some() {
+            cost::FACETED_REST_PER_10_VOXELS
+        } else {
+            cost::REST_PER_10_VOXELS
+        };
+        spread + count as i64 * rest / 10
+    }
+}
+
 /// A finished fill: everything about a cloud that doesn't change over its
 /// life. Internal frame (metres, Y up). Immutable and cheap to share.
 ///
@@ -74,6 +140,9 @@ pub struct CloudShape {
     /// Faceted clouds only.
     #[doc(hidden)]
     pub facets: Option<Facets>,
+    /// How far the smoke spread (voxels).
+    #[doc(hidden)]
+    pub reach: f32,
 }
 
 /// The puffs of a faceted cloud.
@@ -114,6 +183,8 @@ pub(crate) mod cost {
     /// Scanning the grid, per 64 voxels.
     pub const SCAN_PER_64: i64 = 8;
     pub const SETTLE: i64 = 48;
+    /// More per voxel for a cloud in the wind.
+    pub const BLOWN: i64 = 24;
     /// Per voxel the halo expands.
     pub const HALO_EXPAND: i64 = 15;
     /// Per eight voxels of a chamfer slice being seeded, and per four of
@@ -260,7 +331,7 @@ impl Work {
     }
 
     #[inline]
-    fn spend(&mut self, n: i64) {
+    pub fn spend(&mut self, n: i64) {
         self.left -= n;
         self.spent += n;
     }
@@ -281,8 +352,13 @@ impl Work {
         }
     }
 
+    /// Spend what it costs to ask the level `n` times.
+    pub fn ask(&mut self, n: i64) {
+        self.spend(n * self.level_query);
+    }
+
     #[inline]
-    fn exhausted(&self) -> bool {
+    pub fn exhausted(&self) -> bool {
         self.left <= 0
     }
 
@@ -434,6 +510,22 @@ fn steps() -> &'static [Step; 26] {
     })
 }
 
+/// Any less further out than this is still air, so a cloud in a room that
+/// hardly any wind gets into is the one it would be without any.
+const CALM: f32 = 0.02;
+
+/// Metres above its grenade where the ground no longer slows the wind on a
+/// cloud, and how much of the wind there is right at the ground.
+const OFF_THE_GROUND: f32 = 3.0;
+const AT_THE_GROUND: f32 = 0.6;
+
+/// It gets harder to go on over the last part of as far as it may get: this
+/// share of it.
+const CROWDED: f32 = 0.3;
+
+/// No step: where `FillJob::came` says a voxel is one the fill started from.
+const NOWHERE: u8 = u8::MAX;
+
 /// Heap keys: integer distances keep the expansion order (and so the shape)
 /// identical on every machine, ties broken by voxel index.
 #[inline]
@@ -446,6 +538,7 @@ type Heap = BinaryHeap<Reverse<(u32, u32)>>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stage {
     Start,
+    RoundPoints,
     WayOut,
     Spread,
     Finish,
@@ -480,6 +573,12 @@ pub(crate) fn level_center(voxel: IVec3, level_voxel: f32, units: &Units) -> Vec
 struct Probe<'a, L: Level + ?Sized> {
     level: &'a L,
     units: &'a Units,
+}
+
+/// Where a move is in [`FillJob::hops`].
+#[inline]
+fn hop(o: IVec3) -> usize {
+    (o.x + 2 + 5 * (o.y + 2 + 5 * (o.z + 2))) as usize
 }
 
 /// A flood fill in progress.
@@ -519,6 +618,13 @@ pub(crate) struct FillJob {
     order: Vec<u32>,
     target: usize,
     lengths: [f32; 26],
+    /// How many of the points it spreads from it has been round.
+    rounded: usize,
+    /// In the wind only: the step each voxel was reached by, or [`NOWHERE`].
+    came: Vec<u8>,
+    /// In the wind only: the way of every move of up to two voxels along
+    /// each axis, and its length with the vertical costs in it ([`hop`]).
+    hops: Vec<(Vec3, f32)>,
     /// Index delta of each of the 26 steps (wrapping, for negative ones).
     deltas: [usize; 26],
     /// Corner hashes of the lump noise's last few lattice cells.
@@ -552,6 +658,7 @@ pub(crate) struct FillJob {
     filled_min: IVec3,
     filled_max: IVec3,
     bounds: (Vec3, Vec3),
+    far: f32,
     // Halo.
     in_region: Vec<bool>,
     halo_dist: Vec<f32>,
@@ -591,7 +698,7 @@ pub(crate) struct FillJob {
 impl FillJob {
     pub fn new(spec: FillSpec) -> Self {
         let dims = spec.dims.max(UVec3::splat(4)).as_ivec3();
-        let count = (dims.x * dims.y * dims.z) as usize;
+        let (count, target) = spec.voxels(spec.volume);
         let v = spec.voxel;
         // Align the grid to the world voxel lattice.
         let offset = Vec3::new(
@@ -604,10 +711,16 @@ impl FillJob {
             Source::Line { end } => (spec.origin + end) * 0.5,
             Source::Point | Source::Box { .. } => spec.origin,
         };
-        let first = ((center - offset) / v).floor();
+        let first = (center - offset) / v;
+        let first = if spec.aligned {
+            // The nearest to where it would be, seen from above.
+            let brick = BRICK as f32;
+            (first / brick + Vec3::new(0.5, 0.0, 0.5)).floor() * brick
+        } else {
+            first.floor()
+        };
         let min = first * v;
         let settings = spec.facets.unwrap_or_else(FacetSettings::metric);
-        let target = ((spec.volume / (v * v * v)).round() as usize).clamp(1, count);
         Self {
             stage: Stage::Start,
             dims,
@@ -632,6 +745,9 @@ impl FillJob {
             order: Vec::new(),
             target,
             lengths: [0.0; 26],
+            rounded: 0,
+            came: Vec::new(),
+            hops: Vec::new(),
             deltas: std::array::from_fn(|k| {
                 let o = steps()[k].offset;
                 (o.x as isize + (dims.x as isize) * (o.y as isize + (dims.y as isize) * o.z as isize)) as usize
@@ -650,6 +766,7 @@ impl FillJob {
             filled_min: IVec3::MAX,
             filled_max: IVec3::MIN,
             bounds: (spec.origin, spec.origin),
+            far: 0.0,
             in_region: Vec::new(),
             halo_dist: Vec::new(),
             halo_queue: Vec::new(),
@@ -686,13 +803,12 @@ impl FillJob {
     /// Roughly how many units are left, for scheduling only: it never
     /// changes the result.
     pub(crate) fn remaining(&self, level_query: i64) -> i64 {
-        let spread = self.target as i64 * (cost::SETTLE + cost::QUERIES_PER_SETTLE * level_query);
-        let rest = if self.spec.facets.is_some() {
-            cost::FACETED_REST_PER_10_VOXELS
-        } else {
-            cost::REST_PER_10_VOXELS
-        };
-        (spread + self.count as i64 * rest / 10 - self.spent).max(0)
+        (self.spec.units(self.spec.volume, self.in_wind(), level_query) - self.spent).max(0)
+    }
+
+    /// Is there any wind to draw the cloud out?
+    fn in_wind(&self) -> bool {
+        self.spec.drawn.is_some_and(|d| d.wind != Vec3::ZERO)
     }
 
     #[inline]
@@ -781,6 +897,7 @@ impl FillJob {
         while !work.exhausted() && self.stage != Stage::Done {
             match self.stage {
                 Stage::Start => self.start(&probe, work),
+                Stage::RoundPoints => self.round_points(&probe, work),
                 Stage::WayOut => self.way_out(&probe, work),
                 Stage::Spread => self.spread(&probe, work),
                 Stage::Finish => self.finish(work),
@@ -821,9 +938,8 @@ impl FillJob {
         self.settled = vec![false; count];
         self.lumps = vec![0.0; count];
         self.order = Vec::with_capacity(self.target);
-        for (len, s) in self.lengths.iter_mut().zip(steps()) {
-            // Step lengths with the vertical anisotropy baked in.
-            let o = s.offset.as_vec3();
+        // Step lengths with the vertical anisotropy baked in.
+        let length = |o: Vec3| {
             let vertical = if o.y > 0.0 {
                 self.spec.up_cost
             } else if o.y < 0.0 {
@@ -831,7 +947,23 @@ impl FillJob {
             } else {
                 1.0
             };
-            *len = Vec3::new(o.x, o.y * vertical, o.z).length();
+            Vec3::new(o.x, o.y * vertical, o.z).length()
+        };
+        for (len, s) in self.lengths.iter_mut().zip(steps()) {
+            *len = length(s.offset.as_vec3());
+        }
+        if self.in_wind() {
+            self.came = vec![NOWHERE; count];
+            self.hops = (0..125)
+                .map(|k| {
+                    let o = (IVec3::new(k % 5, k / 5 % 5, k / 25) - 2).as_vec3();
+                    (o / o.length().max(1.0), length(o))
+                })
+                .collect();
+        }
+        if !self.spec.from.is_empty() {
+            self.stage = Stage::RoundPoints;
+            return;
         }
         let seeds = self.seeds(probe, work);
         if self.stuck.is_empty() {
@@ -851,9 +983,11 @@ impl FillJob {
         }
         for &(c, d) in seeds {
             let si = self.index(c);
-            self.dist[si] = d;
-            self.reached[si] = true;
-            self.heap.push(Reverse((key(d), si as u32)));
+            if !self.reached[si] || d < self.dist[si] {
+                self.dist[si] = d;
+                self.reached[si] = true;
+                self.heap.push(Reverse((key(d), si as u32)));
+            }
         }
         self.stage = Stage::Spread;
     }
@@ -1070,6 +1204,48 @@ impl FillJob {
         Some(if inside { Side::Inside } else { Side::Outside })
     }
 
+    /// The voxels round each of the points the fill spreads from: that way it
+    /// starts from where the point is, not from the middle of its voxel. One
+    /// point at a time, as there are hundreds of them.
+    fn round_points<L: Level + ?Sized>(&mut self, probe: &Probe<L>, work: &mut Work) {
+        let from = self.spec.from.clone();
+        let mut out = std::mem::take(&mut self.starts);
+        while !work.exhausted() {
+            let Some(p) = from.get(self.rounded) else {
+                self.spread_from(&out);
+                return;
+            };
+            self.rounded += 1;
+            work.spend(cost::SETTLE);
+            let c = ((p.at - self.min) / self.v).floor().as_ivec3();
+            // Its grid holds as much as any fill's; a point past it is left out.
+            if !self.is_interior(c) || self.solid(c, probe, work) {
+                continue;
+            }
+            let solid = self.solid_mask(c, probe, work);
+            let within = (p.at - self.min) / self.v - c.as_vec3() - 0.5;
+            // No more smoke from near the edge than fits in there.
+            let least = self.spec.drawn.map_or(0.0, |d| d.reach * d.fringe - self.room(c, &d));
+            let from = p.start.max(least);
+            let mut start = |c: IVec3, off: Vec3| {
+                let vertical = if off.y > 0.0 {
+                    self.spec.up_cost
+                } else {
+                    self.spec.down_cost
+                };
+                out.push((c, from + Vec3::new(off.x, off.y * vertical, off.z).length()));
+            };
+            start(c, -within);
+            for (k, s) in steps().iter().enumerate() {
+                let off = s.offset.as_vec3() - within;
+                if solid & (1 << k | s.guard_bits) == 0 && off.abs().max_element() < 1.0 {
+                    start(c + s.offset, off);
+                }
+            }
+        }
+        self.starts = out;
+    }
+
     /// Signed distance (metres) to the edge of the fill's region (fill plus
     /// halo), trilinearly sampled. Valid once the region is encoded.
     fn region_at(&self, p: Vec3) -> f32 {
@@ -1102,8 +1278,48 @@ impl FillJob {
         value_noise_lerp(&self.noise_cache[slot].1, f)
     }
 
+    /// How the air at a voxel draws the smoke there out: which way, and what
+    /// share of its cost a step that way is let off.
+    ///
+    /// Smoke that spreads this way from a point in the open fills an ellipsoid
+    /// with the point in a focus: `1 / (1 - share)` as far downwind as in
+    /// still air, hardly further to the sides, and less far upwind.
+    fn drawn_at<L: Level + ?Sized>(&self, c: IVec3, drawn: &Drawn, probe: &Probe<L>, work: &mut Work) -> Vec3 {
+        work.spend(cost::BLOWN + work.level_query);
+        let air = probe.level.air(self.level_center(c, probe), drawn.wind);
+        let high = ((self.center(c).y - self.spec.origin.y) / OFF_THE_GROUND).clamp(0.0, 1.0);
+        let held = AT_THE_GROUND + (1.0 - AT_THE_GROUND) * high.sqrt();
+        drawn_out(probe.units.to_internal(air) * (drawn.further * held))
+    }
+
+    /// How many voxels are left from one to as far as a cloud that's drawn out
+    /// may get.
+    fn room(&self, c: IVec3, drawn: &Drawn) -> f32 {
+        let off = (self.center(c) - self.spec.origin).with_y(0.0);
+        drawn.within - off.length() / self.v
+    }
+
+    /// How much harder it is to get to a voxel near there. So a cloud the wind
+    /// draws out further than the grid goes ends round, not flat, and it gets
+    /// as far whichever way it blows.
+    fn crowded(&self, c: IVec3, drawn: &Drawn) -> f32 {
+        let near = 1.0 - self.room(c, drawn) / (CROWDED * drawn.within);
+        if near > 0.0 { 1.0 + 5.0 * near * near } else { 1.0 }
+    }
+
+    /// What it costs smoke to get one [`hop`] on in air that draws it out by
+    /// `m`.
+    #[inline]
+    fn on(&self, hop: usize, m: Vec3) -> f32 {
+        let (way, length) = self.hops[hop];
+        length * (1.0 - m.dot(way))
+    }
+
     fn spread<L: Level + ?Sized>(&mut self, probe: &Probe<L>, work: &mut Work) {
         let all = steps();
+        let in_wind = self.in_wind();
+        let drawn = self.spec.drawn;
+        let no_further = drawn.map_or(f32::INFINITY, |d| d.reach * d.fringe);
         while !work.exhausted() {
             let Some(Reverse((_, idx))) = self.heap.pop() else {
                 break;
@@ -1111,6 +1327,10 @@ impl FillJob {
             let i = idx as usize;
             if self.settled[i] {
                 continue;
+            }
+            if self.dist[i] > no_further {
+                self.heap.clear();
+                break;
             }
             self.settled[i] = true;
             self.order.push(idx);
@@ -1128,6 +1348,10 @@ impl FillJob {
                 break;
             }
             let d = self.dist[i];
+            let m = match &drawn {
+                Some(drawn) if in_wind => self.drawn_at(c, drawn, probe, work),
+                _ => Vec3::ZERO,
+            };
             for (k, s) in all.iter().enumerate() {
                 // Solid neighbours are never relaxed, and the outermost
                 // layer is always solid, so a step taken stays inside the
@@ -1144,11 +1368,35 @@ impl FillJob {
                     let n = c + s.offset;
                     let noise = self.lump_noise(self.center(n) / self.spec.lump_size.max(0.01));
                     self.lumps[ni] = (1.0 + self.spec.lumpiness * (2.0 * noise - 1.0)).max(0.05);
+                    if let Some(drawn) = &drawn {
+                        self.lumps[ni] *= self.crowded(n, drawn);
+                    }
                 }
-                let nd = d + self.lengths[k] * self.lumps[ni];
+                let nd = if m == Vec3::ZERO {
+                    d + self.lengths[k] * self.lumps[ni]
+                } else {
+                    // Straight on from the voxel before this one is shorter
+                    // than by way of this one. Without it a cloud comes out
+                    // with a corner in each of the 26 directions, and in the
+                    // wind the lee side has only a few of those.
+                    let mut nd = d + self.on(hop(s.offset), m) * self.lumps[ni];
+                    let before = self.came[i];
+                    if before != NOWHERE {
+                        let on = all[before as usize].offset + s.offset;
+                        if on.abs().max_element() == 2 {
+                            let from = self.dist[i.wrapping_sub(self.deltas[before as usize])];
+                            let lumps = 0.5 * (self.lumps[i] + self.lumps[ni]);
+                            nd = nd.min((from + self.on(hop(on), m) * lumps).max(d));
+                        }
+                    }
+                    nd
+                };
                 if !self.reached[ni] || nd < self.dist[ni] {
                     self.dist[ni] = nd;
                     self.reached[ni] = true;
+                    if in_wind {
+                        self.came[ni] = k as u8;
+                    }
                     self.heap.push(Reverse((key(nd), ni as u32)));
                 }
             }
@@ -1171,20 +1419,29 @@ impl FillJob {
             .map(|&i| self.dist[i as usize])
             .fold(0.0_f32, f32::max)
             .max(1e-3);
+        // One that's drawn out goes on past where others end.
+        let (d_max, most) = match self.spec.drawn {
+            Some(d) if self.order.len() < self.target => (d.reach, d.fringe),
+            Some(d) => (d_max / d.fringe, d.fringe),
+            None => (d_max, 1.0),
+        };
         let (mut cmin, mut cmax) = (IVec3::MAX, IVec3::MIN);
         for k in 0..self.order.len() {
             let i = self.order[k] as usize;
             let c = self.decode(i);
             cmin = cmin.min(c);
             cmax = cmax.max(c);
-            let norm = (self.dist[i] / d_max).clamp(0.0, 1.0);
+            let norm = (self.dist[i] / d_max).clamp(0.0, most);
             self.distance[i] = (norm * FILLED_MAX * 255.0).round() as u8;
         }
+        self.far = d_max;
         self.filled_min = cmin;
         self.filled_max = cmax;
         self.dist = Vec::new();
         self.reached = Vec::new();
         self.lumps = Vec::new();
+        self.came = Vec::new();
+        self.hops = Vec::new();
         if self.walled.is_empty() {
             // Faceted (their puffs are clipped by the region instead), or
             // nowhere near a wall.
@@ -1976,7 +2233,11 @@ impl FillJob {
             puffs: self.puffs,
             settings: self.settings,
         });
-        CloudShape { grid, facets }
+        CloudShape {
+            grid,
+            facets,
+            reach: self.far,
+        }
     }
 }
 
@@ -2010,6 +2271,9 @@ mod profile {
             floor_fraction: 0.25,
             seed: 7,
             facets: Some(FacetSettings::metric()),
+            from: Arc::new([]),
+            aligned: false,
+            drawn: None,
             source: Source::Point,
             crystal: false,
         };

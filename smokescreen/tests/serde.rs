@@ -46,6 +46,10 @@ fn specs_and_impacts_come_back_exactly() {
         }
     }
     specs.push(CloudSpec::new(odd, u64::MAX, u32::MAX, Style::Crystal));
+    specs.push(specs[0].with_wind_growth(WindGrowth {
+        share: 0.1,
+        ..WindGrowth::default()
+    }));
     for spec in &specs {
         let (back, bytes) = round_trip(spec);
         assert_eq!(back, *spec);

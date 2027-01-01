@@ -6,6 +6,7 @@ use glam::{UVec3, Vec3};
 
 use crate::{
     chords::{ChordBounds, ChordField, CoreField, CrystalField},
+    downwind::{Around, Between, Downwind, WindGrowth, hole_gone},
     facets::{FacetField, FacetRule, FacetSettings, LivePuff},
     fill::{CloudShape, FillJob, FillSpec, Source, Work},
     holes::{HoleKind, HoleSettings, HoleShape, Impact, holes_near},
@@ -28,6 +29,10 @@ pub struct Tuning {
     /// Voxels per cloud along each axis (across, up, across). Rounded up to
     /// multiples of 4.
     pub grid_dims: UVec3,
+    /// The same for clouds that grow with the wind
+    /// ([`CloudSpec::wind_growth`]), which need more room. What doesn't fit in
+    /// there thins out towards its sides.
+    pub wind_grid_dims: UVec3,
     /// Voxel edge length.
     pub voxel_size: f32,
     /// Default cloud volume. The fill stops once this much is filled, so a
@@ -80,6 +85,7 @@ impl Tuning {
     pub fn metric() -> Self {
         Self {
             grid_dims: UVec3::new(48, 24, 48),
+            wind_grid_dims: UVec3::new(64, 24, 64),
             voxel_size: 0.3,
             volume: 90.0,
             up_cost: 1.4,
@@ -117,10 +123,12 @@ impl Tuning {
         }
     }
 
-    /// In metres, with the grid rounded to multiples of 4.
+    /// In metres, with the grids rounded to multiples of 4.
     fn to_internal(&self, units: &Units) -> Self {
         let mut t = self.map_lengths(|l| units.length_to_internal(l), |v| units.volume_to_internal(v));
-        t.grid_dims = (t.grid_dims.max(UVec3::splat(8)) + 3) / 4 * 4;
+        for dims in [&mut t.grid_dims, &mut t.wind_grid_dims] {
+            *dims = (dims.max(UVec3::splat(8)) + 3) / 4 * 4;
+        }
         t.voxel_size = t.voxel_size.max(1e-3);
         t
     }
@@ -149,9 +157,14 @@ pub struct Config {
     /// faceted one. With the default [`Timeline::start`] of 0.1 s, faceted
     /// fills therefore run at about two and a half times the budget: give
     /// faceted clouds a later start to keep to it.
+    ///
+    /// A cloud that grows with the wind ([`CloudSpec::wind_growth`]) is filled
+    /// again every second, which comes on top of this: about 11,000 units a
+    /// tick for each such cloud at 128 ticks a second, whatever the budget.
     pub fill_budget: u32,
     /// Work units charged per level query (default 4, about 40 ns):
-    /// [`crate::Level::is_blocked`] or [`crate::Level::is_inside`].
+    /// [`crate::Level::is_blocked`], [`crate::Level::is_inside`] or
+    /// [`crate::Level::air`].
     pub level_query_units: u32,
     /// Ticks after a cloud or hole has ended that it is kept, so a renderer
     /// drawing slightly in the past still sees it.
@@ -179,11 +192,11 @@ impl Config {
     /// Checks the settings that would otherwise make nonsense: every number
     /// must be finite; [`Self::tick_rate`], [`Units::metres_per_unit`],
     /// [`Tuning::voxel_size`] and [`Tuning::volume`] above 0;
-    /// [`Tuning::floor_fraction`] from 0 to 1; and [`Tuning::grid_dims`] at
-    /// most [`MAX_GRID_VOXELS`] voxels once rounded up to multiples of 4. Any
-    /// other value is allowed. [`Smokes::new`] and [`fill_cloud`] panic with
-    /// the error; call this first to handle it yourself (a configuration read
-    /// from a file, say).
+    /// [`Tuning::floor_fraction`] from 0 to 1; and [`Tuning::grid_dims`] and
+    /// [`Tuning::wind_grid_dims`] at most [`MAX_GRID_VOXELS`] voxels each once
+    /// rounded up to multiples of 4. Any other value is allowed.
+    /// [`Smokes::new`] and [`fill_cloud`] panic with the error; call this first
+    /// to handle it yourself (a configuration read from a file, say).
     pub fn validate(&self) -> Result<(), ConfigError> {
         let t = &self.tuning;
         for (field, value) in [
@@ -229,24 +242,30 @@ impl Config {
         for (name, value) in t.holes.iter().flat_map(HoleSettings::numbers) {
             finite(&|| format!("tuning.holes.{name}"), value)?;
         }
-        // As the world rounds them.
-        let dims = (t.grid_dims.max(UVec3::splat(8)).as_u64vec3() + 3) / 4 * 4;
-        let voxels = dims.x.saturating_mul(dims.y).saturating_mul(dims.z);
-        if voxels > MAX_GRID_VOXELS {
-            return Err(ConfigError::new(
-                "tuning.grid_dims".into(),
-                format!(
-                    "{} × {} × {} ({voxels} voxels in multiples of 4): a cloud's grid may have at most {MAX_GRID_VOXELS}",
-                    t.grid_dims.x, t.grid_dims.y, t.grid_dims.z
-                ),
-            ));
+        for (field, given) in [
+            ("tuning.grid_dims", t.grid_dims),
+            ("tuning.wind_grid_dims", t.wind_grid_dims),
+        ] {
+            // As the world rounds them.
+            let dims = (given.max(UVec3::splat(8)).as_u64vec3() + 3) / 4 * 4;
+            let voxels = dims.x.saturating_mul(dims.y).saturating_mul(dims.z);
+            if voxels > MAX_GRID_VOXELS {
+                return Err(ConfigError::new(
+                    field.into(),
+                    format!(
+                        "{} × {} × {} ({voxels} voxels in multiples of 4): a cloud's grid may have at most {MAX_GRID_VOXELS}",
+                        given.x, given.y, given.z
+                    ),
+                ));
+            }
         }
         Ok(())
     }
 }
 
-/// The most voxels [`Tuning::grid_dims`] may give a cloud's grid, once
-/// rounded up to multiples of 4: 2^24, about 300 times the default's.
+/// The most voxels [`Tuning::grid_dims`] or [`Tuning::wind_grid_dims`] may give
+/// a cloud's grid, once rounded up to multiples of 4: 2^24, about 300 times the
+/// default's.
 pub const MAX_GRID_VOXELS: u64 = 1 << 24;
 
 /// Why [`Config::validate`] refused a configuration: which setting, and
@@ -350,6 +369,9 @@ pub struct CloudSpec {
     pub style: Style,
     /// What it spreads from (the origin by default).
     pub source: CloudSource,
+    /// How it grows with the wind ([`Smokes::wind`]). `None`, the default, for
+    /// a cloud that stays as its grenade filled it. Volumetric clouds only.
+    pub wind_growth: Option<WindGrowth>,
     /// Volume instead of [`Tuning::volume`].
     pub volume: Option<f32>,
     /// Timeline instead of [`Tuning::timeline`].
@@ -366,6 +388,7 @@ impl CloudSpec {
             seed,
             style,
             source: CloudSource::Point,
+            wind_growth: None,
             volume: None,
             timeline: None,
         }
@@ -374,6 +397,12 @@ impl CloudSpec {
     /// The same cloud spreading from `source`.
     pub fn with_source(mut self, source: CloudSource) -> Self {
         self.source = source;
+        self
+    }
+
+    /// The same cloud, growing with the wind.
+    pub fn with_wind_growth(mut self, growth: WindGrowth) -> Self {
+        self.wind_growth = Some(growth);
         self
     }
 
@@ -388,6 +417,12 @@ impl CloudSpec {
     pub fn with_timeline(mut self, timeline: Timeline) -> Self {
         self.timeline = Some(timeline);
         self
+    }
+
+    /// How it grows with the wind, if it does: only volumetric clouds can.
+    #[doc(hidden)]
+    pub fn grows(&self) -> Option<WindGrowth> {
+        self.wind_growth.filter(|_| self.style == Style::Volumetric)
     }
 
     /// A seed made from the origin's bits, so the same throw gives the same
@@ -444,7 +479,9 @@ struct Cloud {
     start_tick: u64,
     /// First tick at which it is gone.
     end_tick: u64,
+    /// The first fill; the only one, unless it grows with the wind.
     fill: Fill,
+    downwind: Option<Box<Downwind>>,
 }
 
 impl Cloud {
@@ -470,9 +507,19 @@ struct HoleEntry {
     /// The impact as it was given, in the caller's units: converting `kind`
     /// back wouldn't always give the same bits.
     given: Impact,
-    /// An explosion that walls stop: the clouds near enough to it, and
-    /// whether it has a straight line to each (see [`Smokes::ask_walls`]).
-    reaches: Vec<(CloudId, bool)>,
+    /// An explosion's: see [`Smokes::find_reaches`].
+    reaches: Vec<Reach>,
+}
+
+/// What an explosion does to a cloud near it.
+#[derive(Clone, Copy, Debug)]
+struct Reach {
+    cloud: CloudId,
+    /// It clears smoke there.
+    clears: bool,
+    /// How fast the air takes the smoke along there, if it grows with the wind
+    /// (metres a second).
+    taken: Vec3,
 }
 
 fn hole_key(kind: &HoleKind) -> u64 {
@@ -527,6 +574,10 @@ pub struct CloudState {
     /// nothing (internal frame). Smaller than `bounds` while it grows and
     /// fades.
     pub active: Option<(Vec3, Vec3)>,
+    /// What a cloud that grows with the wind is at this tick, and how far its
+    /// smoke has gone by now, on the whole (internal frame).
+    pub between: Option<Between>,
+    pub gone: Vec3,
     /// Open holes, oldest first (internal frame; bullets clipped to the
     /// cloud).
     pub holes: Vec<HoleShape>,
@@ -722,6 +773,8 @@ pub struct Smokes<L> {
     clouds: Vec<Cloud>,
     /// Sorted by (tick, key).
     holes: Vec<HoleEntry>,
+    /// The wind over open ground from each tick on, sorted by tick.
+    winds: Vec<(u64, Vec3)>,
     next_id: u64,
     generation: u64,
     snapshots: Vec<Snapshot>,
@@ -769,6 +822,7 @@ impl<L: Level> Smokes<L> {
             level,
             clouds: Vec::new(),
             holes: Vec::new(),
+            winds: Vec::new(),
             next_id: 0,
             generation: 0,
             snapshots: Vec::new(),
@@ -802,13 +856,18 @@ impl<L: Level> Smokes<L> {
 
     /// Replace the level. Clouds already filled keep their shape, and
     /// explosions what they were found to reach; fills in progress start over
-    /// against the new level.
+    /// against the new level. Clouds that grow with the wind go by it a second
+    /// or two later, with their next fill: they go through a door that has
+    /// opened, and no further through one that has shut.
     pub fn set_level(&mut self, level: L) {
         self.level = level;
         for i in 0..self.clouds.len() {
             if matches!(self.clouds[i].fill, Fill::Pending(_)) {
                 let spec = self.fill_spec(&self.clouds[i].spec);
                 self.clouds[i].fill = Fill::Pending(Box::new(FillJob::new(spec)));
+            }
+            if let Some(downwind) = &mut self.clouds[i].downwind {
+                downwind.level_changed();
             }
         }
     }
@@ -851,6 +910,13 @@ impl<L: Level> Smokes<L> {
         let timeline = self.timeline_of(&spec);
         let start_tick = self.first_tick(spec.pop_tick, timeline.start, |a| timeline.has_started(a));
         let end_tick = self.first_tick(spec.pop_tick, timeline.lifetime, |a| timeline.is_finished(a));
+        let downwind = spec.grows().map(|growth| {
+            let mut downwind = Downwind::new(self.fill_spec(&spec), growth, start_tick, self.rate());
+            if let Fill::Ready(ready) = &fill {
+                downwind.begin(ready.filled.shape.clone());
+            }
+            Box::new(downwind)
+        });
         self.clouds.push(Cloud {
             id,
             spec,
@@ -858,6 +924,7 @@ impl<L: Level> Smokes<L> {
             start_tick,
             end_tick,
             fill,
+            downwind,
         });
         self.generation += 1;
         id
@@ -900,11 +967,67 @@ impl<L: Level> Smokes<L> {
         removed
     }
 
-    /// Remove every cloud and hole.
+    /// Remove every cloud and hole. The wind goes on blowing as it was last
+    /// told to, from tick 0 on: so the ticks may start again.
     pub fn clear(&mut self) {
         self.clouds.clear();
         self.holes.clear();
+        self.winds.drain(..self.winds.len().saturating_sub(1));
+        for (tick, _) in &mut self.winds {
+            *tick = 0;
+        }
         self.generation += 1;
+    }
+
+    /// From `tick` on the wind over open ground is `wind`, in the caller's units
+    /// a second. Until the first of these the air is still.
+    ///
+    /// It matters to clouds with a [`CloudSpec::wind_growth`]: they grow
+    /// downwind, wherever [`Level::air`] says the wind gets to. Every machine has
+    /// to be told, as it has of a pop or a shot; when and in what order makes no
+    /// difference. It costs next to nothing, so a gusty wind may change every
+    /// tick, but clouds look at it once a second. What a change does to them
+    /// shows one to two seconds later.
+    ///
+    /// ```
+    /// use smokescreen::glam::Vec3;
+    /// use smokescreen::*;
+    ///
+    /// let mut smokes = Smokes::new(Config::new(Units::METRES_Y_UP, 128.0), FlatGround::default());
+    /// smokes.wind(Vec3::new(4.5, 0.0, 0.0), 0); // a breeze along x
+    /// smokes.pop(CloudSpec::new(Vec3::ZERO, 0, 7, Style::Volumetric).with_wind_growth(WindGrowth::default()));
+    ///
+    /// // A line of sight that crosses the wind's way 7 m downwind of the grenade.
+    /// let (eye, target) = (Vec3::new(7.0, 1.5, -10.0), Vec3::new(7.0, 1.5, 10.0));
+    /// assert!(!smokes.blocks_sight(eye, target, 2 * 128));
+    /// assert!(smokes.blocks_sight(eye, target, 8 * 128));
+    /// ```
+    pub fn wind(&mut self, wind: Vec3, tick: u64) {
+        let key = |(t, w): (u64, Vec3)| (t, w.x.to_bits(), w.y.to_bits(), w.z.to_bits());
+        let Err(at) = self.winds.binary_search_by_key(&key((tick, wind)), |w| key(*w)) else {
+            return; // heard before
+        };
+        self.winds.insert(at, (tick, wind));
+        for cloud in &mut self.clouds {
+            let Some(downwind) = &mut cloud.downwind else {
+                continue;
+            };
+            downwind.wind_changed(tick);
+            // Explosions from then on went off in other air, near a cloud that
+            // was elsewhere.
+            for h in self.holes.iter_mut().filter(|h| h.tick >= tick) {
+                h.reaches.retain(|r| r.cloud != cloud.id);
+            }
+        }
+        self.generation += 1;
+    }
+
+    /// The winds the world keeps, with the tick each came up at, exactly as they
+    /// were given: those that any of its clouds grew in, and the one that's
+    /// blowing. They come in order of tick. A late joiner needs them, with the
+    /// clouds and [`Self::impacts`].
+    pub fn winds(&self) -> impl Iterator<Item = (Vec3, u64)> + '_ {
+        self.winds.iter().map(|&(tick, wind)| (wind, tick))
     }
 
     /// A shot from `start` to `end` at `tick`: a tunnel through any cloud it
@@ -970,8 +1093,9 @@ impl<L: Level> Smokes<L> {
     /// the same order within a tick on every machine, whatever order they
     /// arrived in. Empty when holes are off, as impacts are then ignored.
     ///
-    /// With the [`CloudSpec`] of each cloud still alive, this is all a late
-    /// joiner needs: its world then computes the same clouds, to the bit.
+    /// With the [`CloudSpec`] of each cloud still alive (and [`Self::winds`], if
+    /// any grow with the wind), this is all a late joiner needs: its world then
+    /// computes the same clouds, to the bit.
     /// The world keeps the impacts as given because it works in metres
     /// inside, and converting back wouldn't always give the same bits.
     ///
@@ -1022,7 +1146,11 @@ impl<L: Level> Smokes<L> {
             return;
         }
         let job = std::mem::replace(job, Box::new(FillJob::new(placeholder_spec())));
-        cloud.fill = Fill::Ready(Ready::new(Arc::new(job.into_shape()), cloud.spec, cloud.timeline));
+        let shape = Arc::new(job.into_shape());
+        if let Some(downwind) = &mut cloud.downwind {
+            downwind.begin(shape.clone());
+        }
+        cloud.fill = Fill::Ready(Ready::new(shape, cloud.spec, cloud.timeline));
     }
 
     /// Finish every fill whose cloud has started growing by `tick`.
@@ -1042,6 +1170,7 @@ impl<L: Level> Smokes<L> {
         let elapsed = self.last_tick.map_or(1, |last| tick.saturating_sub(last)).min(8) as i64;
         self.last_tick = Some(self.last_tick.map_or(tick, |last| last.max(tick)));
         self.finish_due(tick);
+        self.grow_on(tick, elapsed);
 
         // Earliest deadline first. The budget grows if a fill would otherwise
         // still be running when its cloud starts, spreading what is left
@@ -1080,10 +1209,38 @@ impl<L: Level> Smokes<L> {
         if self.clouds.len() != before {
             self.generation += 1;
         }
+        // Of the winds: those before the one the oldest cloud popped in.
+        let oldest = self.clouds.iter().map(|c| c.spec.pop_tick);
+        let oldest = oldest.fold(tick.saturating_sub(history), u64::min);
+        let blown = self.winds.partition_point(|(t, _)| *t <= oldest);
+        self.winds.drain(..blown.saturating_sub(1));
         if let Some(h) = self.internal.holes {
             let lasting = (h.max_duration() * self.config.tick_rate).ceil() as u64 + 1;
             self.holes
                 .retain(|e| tick < e.tick.saturating_add(lasting).saturating_add(history));
+        }
+    }
+
+    /// Work on the next fills of the clouds that grow with the wind: what's left
+    /// of each, spread over the ticks until it's needed.
+    fn grow_on(&mut self, tick: u64, elapsed: i64) {
+        let query = self.config.level_query_units as i64;
+        let oldest = tick.saturating_sub(self.config.history_ticks);
+        let around = Around {
+            level: &self.level,
+            units: &self.config.units,
+            winds: &self.winds,
+        };
+        for cloud in &mut self.clouds {
+            let Some(downwind) = &mut cloud.downwind else {
+                continue;
+            };
+            if let Some((n, due)) = downwind.next(tick, cloud.end_tick) {
+                let ticks = due.saturating_sub(tick).max(1) as i64;
+                let units = downwind.remaining(n, query).max(1000 * ticks) * elapsed / ticks;
+                downwind.work(n, around, &mut Work::new(units, query));
+            }
+            downwind.forget(oldest);
         }
     }
 
@@ -1105,14 +1262,27 @@ impl<L: Level> Smokes<L> {
         self.clouds.iter().find(|c| c.id == id).map(CloudInfo::new)
     }
 
-    /// With [`HoleSettings::explosion_through_walls`] off, find out which of
-    /// the clouds near each explosion open at `tick` it has a straight line
-    /// to. Each is asked once, and the answer kept: neither moves.
-    fn ask_walls(&mut self, tick: u64) {
-        let Some(settings) = self.internal.holes.filter(|h| !h.explosion_through_walls) else {
+    /// Find out which clouds the explosions open at `tick` clear, where that's
+    /// not just those they're near: with
+    /// [`HoleSettings::explosion_through_walls`] off, one needs a straight line
+    /// to a cloud. And in a cloud that grows with the wind it clears the smoke
+    /// that was there when it went off, not what gets there later. Each is asked
+    /// once about each cloud, and the answer kept: neither changes it later.
+    fn find_reaches(&mut self, tick: u64) {
+        let Some(settings) = self.internal.holes else {
             return;
         };
+        let through = settings.explosion_through_walls;
+        let asks = |cloud: &Cloud| !through || cloud.downwind.is_some();
+        if !self.clouds.iter().any(asks) {
+            return;
+        }
         let rate = self.config.tick_rate;
+        let around = Around {
+            level: &self.level,
+            units: &self.config.units,
+            winds: &self.winds,
+        };
         for h in self.holes.iter_mut().take_while(|h| h.tick <= tick) {
             let HoleKind::Explosion { center, radius, .. } = h.kind else {
                 continue;
@@ -1120,26 +1290,41 @@ impl<L: Level> Smokes<L> {
             if h.kind.shape((tick - h.tick) as f32 / rate, &settings).is_none() {
                 continue;
             }
-            for cloud in &self.clouds {
-                let Some(ready) = cloud.ready() else {
+            for cloud in self.clouds.iter_mut().filter(|c| asks(c)) {
+                let Fill::Ready(ready) = &cloud.fill else {
                     continue;
                 };
                 if h.tick < cloud.spec.pop_tick
                     || ready.filled.shape.is_empty()
-                    || !boxes_overlap(h.kind.bounds(&settings), ready.bounds)
-                    || h.reaches.iter().any(|&(id, _)| id == cloud.id)
+                    || h.reaches.iter().any(|r| r.cloud == cloud.id)
                 {
                     continue;
                 }
-                let line = reaches(
-                    &self.level,
-                    &self.config.units,
-                    self.config.tuning.voxel_size,
-                    &ready.filled.shape.grid,
-                    center,
-                    radius,
-                );
-                h.reaches.push((cloud.id, line));
+                // As it was when the explosion went off.
+                let then = cloud.downwind.as_mut().map(|d| d.between(h.tick, around).shape());
+                let (shape, bounds) = match &then {
+                    Some(shape) => (shape, shape.bounds()),
+                    None => (&ready.filled.shape, ready.bounds),
+                };
+                let clears = boxes_overlap(h.kind.bounds(&settings), bounds)
+                    && (through
+                        || reaches(
+                            &self.level,
+                            &self.config.units,
+                            self.config.tuning.voxel_size,
+                            &shape.grid,
+                            center,
+                            radius,
+                        ));
+                let taken = match &cloud.downwind {
+                    Some(downwind) if clears => downwind.taken(center, h.tick, around),
+                    _ => Vec3::ZERO,
+                };
+                h.reaches.push(Reach {
+                    cloud: cloud.id,
+                    clears,
+                    taken,
+                });
             }
         }
     }
@@ -1157,7 +1342,7 @@ impl<L: Level> Smokes<L> {
             return i;
         }
         self.finish_due(tick);
-        self.ask_walls(tick);
+        self.find_reaches(tick);
         // Pinned snapshots stay out of the turnover, and don't take the
         // cache's room.
         let pinned = |i: usize| self.pins.contains(&Some(i));
@@ -1182,20 +1367,46 @@ impl<L: Level> Smokes<L> {
         };
         let rate = self.config.tick_rate;
         let max_clouds = self.internal.max_clouds;
+        let around = Around {
+            level: &self.level,
+            units: &self.config.units,
+            winds: &self.winds,
+        };
         let snap = &mut self.snapshots[slot];
         snap.tick = tick;
         snap.generation = self.generation;
         snap.stamp = self.stamp;
         snap.len = 0;
-        for cloud in &self.clouds {
-            let (Some(ready), Some(age)) = (cloud.ready(), cloud.age(tick, rate)) else {
+        for cloud in &mut self.clouds {
+            let Some(age) = cloud.age(tick, rate) else {
+                continue;
+            };
+            let Fill::Ready(ready) = &cloud.fill else {
                 continue;
             };
             let tl = &cloud.timeline;
-            let shape = &ready.filled.shape;
-            if !tl.has_started(age) || tl.is_finished(age) || shape.is_empty() {
+            if !tl.has_started(age) || tl.is_finished(age) || ready.filled.shape.is_empty() {
                 continue;
             }
+            // Where it has got to by now, if it grows with the wind.
+            let between = cloud.downwind.as_mut().map(|d| d.between(tick, around));
+            let filled = match &between {
+                Some(now) if !now.is(&ready.filled.shape) => &Arc::new(Filled {
+                    shape: now.shape(),
+                    spec: cloud.spec,
+                    timeline: cloud.timeline,
+                }),
+                _ => &ready.filled,
+            };
+            let shape = &filled.shape;
+            if shape.is_empty() {
+                continue;
+            }
+            let bounds = if between.is_some() {
+                shape.bounds()
+            } else {
+                ready.bounds
+            };
             if snap.len == snap.states.len() {
                 snap.states.push(CloudState::default());
             }
@@ -1204,8 +1415,8 @@ impl<L: Level> Smokes<L> {
             st.id = cloud.id;
             // Kept as it is while the slot's state is the same cloud's (a
             // grown cloud's, every tick).
-            if !st.filled.as_ref().is_some_and(|f| Arc::ptr_eq(f, &ready.filled)) {
-                st.filled = Some(ready.filled.clone());
+            if !st.filled.as_ref().is_some_and(|f| Arc::ptr_eq(f, filled)) {
+                st.filled = Some(filled.clone());
             }
             st.age = age;
             st.growth = tl.growth(age);
@@ -1217,7 +1428,12 @@ impl<L: Level> Smokes<L> {
             } else {
                 st.density.set(0.0, 0.0);
             }
-            st.bounds = ready.bounds;
+            st.bounds = bounds;
+            st.gone = match &mut cloud.downwind {
+                Some(downwind) => downwind.gone(tick, around),
+                None => Vec3::ZERO,
+            };
+            st.between = between;
             st.holes.clear();
             if let Some(hs) = &self.internal.holes {
                 collect_holes(
@@ -1227,7 +1443,7 @@ impl<L: Level> Smokes<L> {
                     tick,
                     rate,
                     hs,
-                    ready.bounds,
+                    bounds,
                     self.internal.max_holes_per_cloud,
                     &mut st.holes,
                 );
@@ -1260,6 +1476,7 @@ impl<L: Level> Smokes<L> {
                     o.y.to_bits(),
                     o.z.to_bits(),
                     f.spec.style as u8,
+                    f.spec.grows().map(|g| [g.share, g.ahead, g.stays].map(f32::to_bits)),
                 )
             });
             (key, st.id)
@@ -1273,6 +1490,7 @@ impl<L: Level> Smokes<L> {
         // the fills of clouds that may be gone.
         for st in &mut snap.states[snap.len..] {
             st.filled = None;
+            st.between = None;
         }
         snap.facets_to_bound = snap.states[..snap.len]
             .iter()
@@ -1430,6 +1648,9 @@ fn placeholder_spec() -> FillSpec {
     FillSpec {
         origin: Vec3::ZERO,
         source: Source::Point,
+        from: Arc::new([]),
+        aligned: false,
+        drawn: None,
         crystal: false,
         dims: UVec3::splat(4),
         voxel: 1.0,
@@ -1469,8 +1690,17 @@ fn collect_holes(
         let Some(mut shape) = h.kind.shape(age, settings) else {
             continue;
         };
-        if !boxes_overlap(h.kind.bounds(settings), bounds) || h.reaches.contains(&(cloud, false)) {
+        if !boxes_overlap(h.kind.bounds(settings), bounds) {
             continue;
+        }
+        if let Some(reach) = h.reaches.iter().find(|r| r.cloud == cloud) {
+            if !reach.clears {
+                continue;
+            }
+            // The wind closes it from one side.
+            let gone = hole_gone(&h.kind, age, reach.taken, settings);
+            shape.a += gone;
+            shape.b += gone;
         }
         if let HoleKind::Bullet { start, end } = h.kind {
             // Clip the tunnel to the cloud; inside it nothing changes.
@@ -1509,7 +1739,7 @@ pub fn fill_cloud<L: Level + ?Sized>(config: &Config, spec: &CloudSpec, level: &
 
 /// A fill's parameters in metres, from tuning in metres (and the voxel size
 /// in the caller's units, for asking the level).
-fn make_fill_spec(t: &Tuning, level_voxel: f32, units: &Units, spec: &CloudSpec) -> FillSpec {
+pub(crate) fn make_fill_spec(t: &Tuning, level_voxel: f32, units: &Units, spec: &CloudSpec) -> FillSpec {
     let source = match spec.source {
         CloudSource::Point => Source::Point,
         CloudSource::Line { end } => Source::Line {
@@ -1530,10 +1760,14 @@ fn make_fill_spec(t: &Tuning, level_voxel: f32, units: &Units, spec: &CloudSpec)
             true,
         ),
     };
+    let grows = spec.grows().is_some();
     FillSpec {
         origin: units.to_internal(spec.origin),
         source,
-        dims: t.grid_dims,
+        from: Arc::new([]),
+        aligned: grows,
+        drawn: None,
+        dims: if grows { t.wind_grid_dims } else { t.grid_dims },
         voxel: t.voxel_size,
         level_voxel,
         volume: spec.volume.map_or(t.volume, |v| units.volume_to_internal(v)),
@@ -1615,9 +1849,19 @@ impl<'a> CloudInfo<'a> {
         self.cloud.end_tick
     }
 
-    /// The finished fill, once it is.
+    /// The finished fill, once it is. Of a cloud that grows with the wind, the
+    /// first one: what its grenade filled.
     pub fn shape(&self) -> Option<&'a Arc<CloudShape>> {
         self.cloud.ready().map(|r| &r.filled.shape)
+    }
+
+    /// Every fill it has of a cloud that grows with the wind, the next one too
+    /// if it's done; of any other, its only one. For lighting them before they
+    /// show.
+    #[doc(hidden)]
+    pub fn fills(&self) -> impl Iterator<Item = &'a Arc<CloudShape>> + use<'a> {
+        let later = self.cloud.downwind.iter().flat_map(|d| d.fills().skip(1));
+        self.shape().into_iter().chain(later)
     }
 
     /// Seconds since the pop at `tick` (`None` before the pop).
@@ -2143,10 +2387,17 @@ mod tests {
             lifetime: 9.0,
             ..Timeline::default()
         };
+        let growth = WindGrowth {
+            ahead: 4.0,
+            ..WindGrowth::default()
+        };
         let spec = CloudSpec::new(Vec3::ZERO, 3, 1, Style::Crystal)
+            .with_wind_growth(growth)
             .with_volume(40.0)
             .with_timeline(timeline);
         assert_eq!((spec.volume, spec.timeline), (Some(40.0), Some(timeline)));
+        assert_eq!(spec.wind_growth, Some(growth));
+        assert_eq!(spec.grows(), None, "only volumetric clouds grow");
     }
 
     /// Summaries, not megabytes of voxels.

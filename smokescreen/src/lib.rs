@@ -16,7 +16,8 @@
 //!   like metaballs.
 //! - **Time.** The caller supplies ticks. A cloud at tick `t` is a pure
 //!   function of its [`CloudSpec`] (origin, pop tick, seed, style, source,
-//!   volume, timeline), the [`Level`], the [`Tuning`] and `t`.
+//!   volume, timeline), the [`Level`], the [`Tuning`] and `t`. One that grows
+//!   with the wind is a function of the winds up to then as well.
 //! - **Holes.** Bullets and explosions are events with a tick too
 //!   ([`Smokes::bullet`], [`Smokes::explosion`],
 //!   [`Smokes::crisp_explosion`]); `Tuning::holes = None` turns
@@ -26,9 +27,12 @@
 //!   segment, every cloud added up; [`Smokes::blocks_sight`] is whether that
 //!   reaches [`Tuning::sight_threshold`]. Queries allocate nothing and skip
 //!   clouds the segment doesn't come near.
-//! - **Wind.** [`Level::air`] says which way the air goes at a point, and a
-//!   voxelised level can work out how wind goes round it
-//!   ([`VoxelObstacles::with_wind`]). Smoke doesn't go with it yet.
+//! - **Wind.** A volumetric cloud stays as it first fills, unless its
+//!   [`CloudSpec::wind_growth`] has it grow with the wind: further and further
+//!   downwind, round corners and in at doors, while it clears on the windward
+//!   side. The wind is an event with a tick too ([`Smokes::wind`]), and
+//!   [`Level::air`] says where it gets to. A voxelised level can work out how
+//!   it goes round its walls ([`VoxelObstacles::with_wind`]).
 //! - **Units.** Positions, lengths and results are in the caller's units with
 //!   the caller's up axis ([`Units`]). Internally everything is metres, Y up,
 //!   which is also the frame renderers draw in.
@@ -57,10 +61,11 @@
 //!
 //! - **`serde`** (off by default): `Serialize` and `Deserialize` on what
 //!   machines send each other: [`CloudSpec`] (with [`CloudSource`],
-//!   [`Style`] and [`Timeline`]) and [`Impact`]. Binary formats such as
-//!   postcard and bincode carry every number exactly, and so does
-//!   `serde_json` for every finite `f32` (all of them checked). Without the
-//!   feature, the crate depends on `glam` and `libm` only.
+//!   [`Style`], [`Timeline`] and [`WindGrowth`]) and [`Impact`]. A wind is a
+//!   `Vec3` and a tick. Binary formats such as postcard and bincode carry every
+//!   number exactly, and so does `serde_json` for every finite `f32` (all of
+//!   them checked). Without the feature, the crate depends on `glam` and `libm`
+//!   only.
 //!
 //! ## Versions
 //!
@@ -73,8 +78,9 @@
 //!   written the way these docs write it. Enums marked `#[non_exhaustive]`
 //!   may gain variants, so match them with a `_` arm. The settings structs
 //!   ([`Config`], [`Tuning`], [`Timeline`], [`HoleSettings`],
-//!   [`FacetSettings`], [`FacetLimits`]) may gain fields, so build them from
-//!   their constructors or `Default` and set fields, or use `..` with one.
+//!   [`WindGrowth`], [`FacetSettings`], [`FacetLimits`]) may gain fields, so
+//!   build them from their constructors or `Default` and set fields, or use
+//!   `..` with one.
 //!   [`CloudSpec`] and [`Impact`] gain fields only in a new 0.x: every
 //!   machine must send them, so a new one should stop code that sends them
 //!   field by field from compiling.
@@ -109,6 +115,7 @@
 // `grid`, `light` and `math` are hidden rather than private: the renderer
 // and the tests use their paths.
 mod chords;
+mod downwind;
 mod facets;
 mod fill;
 #[doc(hidden)]
@@ -126,6 +133,7 @@ mod volume;
 mod wind;
 mod world;
 
+pub use downwind::WindGrowth;
 pub use facets::{FacetLimits, FacetRule, FacetSettings, Polyhedron, ShapeMix};
 pub use fill::CloudShape;
 pub use holes::{HoleSettings, Impact};
@@ -142,6 +150,8 @@ pub use world::{
 // What bevy_smokescreen reads to draw, and the tests to check: public, but
 // not part of the API. Each definition is `#[doc(hidden)]` too, as
 // `missing_docs` looks there, not at the re-export.
+#[doc(hidden)]
+pub use downwind::Between;
 #[doc(hidden)]
 pub use facets::{LivePuff, POP_OVERSHOOT};
 #[doc(hidden)]
