@@ -28,8 +28,8 @@
 // frame.
 
 import package::shaders::smoke_common::{
-    SmokeGlobals, SmokeSlot, SmokeView, FLAG_AS_SHOWN, STOPPED, STYLE_FACETED, ray_aabb, interleaved_gradient_noise,
-    remap, sstep
+    SmokeGlobals, SmokeSlot, SmokeView, FLAG_AS_SHOWN, STOPPED, STYLE_FACETED, farthest_depth, ray_aabb,
+    interleaved_gradient_noise, remap, sstep
 };
 
 // `render/fire.rs`: `GpuFire`.
@@ -245,7 +245,7 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
     let divisor = view.march.w;
     let full_size = vec2<u32>(view.target_size.xy);
     let full_px = min(vec2<u32>(floor(vec2<f32>(px) * divisor)), full_size - vec2<u32>(1u));
-    let raw_depth = textureLoad(depth_texture, vec2<i32>(full_px) + vec2<i32>(view.viewport.xy), 0);
+    let raw_depth = farthest_depth(depth_texture, vec2<i32>(full_px) + vec2<i32>(view.viewport.xy));
     let uv = (vec2<f32>(full_px) + 0.5) / vec2<f32>(full_size);
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     let ro = view.camera_position.xyz;

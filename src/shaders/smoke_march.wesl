@@ -83,7 +83,7 @@
 
 import package::shaders::smoke_common::{
     SmokeGlobals, SmokeSlot, SmokeView, MAX_SLOTS, PI, STYLE_FACETED,
-    hg_phase, ray_aabb, interleaved_gradient_noise, remap, sstep
+    farthest_depth, hg_phase, ray_aabb, interleaved_gradient_noise, remap, sstep
 };
 
 // A ray ends once less than this share of the scene shows through it, and is
@@ -345,7 +345,7 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
     // uses the same texel's depth for its depth-aware upsample.
     let full_px = min(vec2<u32>(floor(vec2<f32>(px) * divisor)), full_size - vec2<u32>(1u));
     let target_px = vec2<i32>(full_px) + vec2<i32>(view.viewport.xy);
-    let raw_depth = textureLoad(depth_texture, target_px, 0);
+    let raw_depth = farthest_depth(depth_texture, target_px);
 
     let uv = (vec2<f32>(full_px) + 0.5) / vec2<f32>(full_size);
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);

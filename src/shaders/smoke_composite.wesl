@@ -2,7 +2,8 @@
 // the scene by the fixed-function blender: scene * transmittance + light.
 //
 // Each smoke texel was marched against the depth of one representative
-// full-resolution texel. For every full-resolution pixel we take the 2x2
+// full-resolution texel (with MSAA, that of its farthest sample, as are all
+// depths here). For every full-resolution pixel we take the 2x2
 // smoke texels around it and weight them by bilinear position and by how
 // close their representative depth is to this pixel's depth, so smoke doesn't
 // bleed across the silhouettes of objects in front of it. Where the four
@@ -11,7 +12,7 @@
 // are blended by position alone and the depth buffer is left unread. At full
 // resolution a pixel's own texel is all it needs.
 
-import package::shaders::smoke_common::{SmokeView, FLAG_AS_SHOWN, FLAG_DEBUG_TRANSMITTANCE};
+import package::shaders::smoke_common::{SmokeView, FLAG_AS_SHOWN, FLAG_DEBUG_TRANSMITTANCE, farthest_depth};
 
 // How far apart, in every channel, the four texels around a pixel may be for
 // it to skip the depth weights: no weights could then move the pixel by more.
@@ -104,12 +105,12 @@ fn fragment(in: FullscreenOutput) -> @location(0) vec4<f32> {
         return finish(smoke);
     }
 
-    let z = linear_depth(textureLoad(depth_texture, target_px, 0));
+    let z = linear_depth(farthest_depth(depth_texture, target_px));
     var sum = vec4<f32>(0.0);
     var weight_sum = 0.0;
     for (var k = 0; k < 4; k++) {
         let representative = viewport_origin + min(vec2<i32>(floor(vec2<f32>(coords[k]) * divisor)), full_max);
-        let zs = linear_depth(textureLoad(depth_texture, representative, 0));
+        let zs = linear_depth(farthest_depth(depth_texture, representative));
         let wx = select(1.0 - f.x, f.x, (k & 1) == 1);
         let wy = select(1.0 - f.y, f.y, (k >> 1) == 1);
         let relative = abs(zs - z) / max(z, 1e-3);

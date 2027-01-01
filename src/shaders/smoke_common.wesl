@@ -175,6 +175,37 @@ fn ray_aabb(ro: vec3<f32>, inv_rd: vec3<f32>, bmin: vec3<f32>, bmax: vec3<f32>) 
     return vec2<f32>(max(max(lo.x, lo.y), lo.z), min(min(hi.x, hi.y), hi.z));
 }
 
+// The depth of the farthest thing seen in a pixel (Bevy's depth runs
+// backwards: the farthest is the smallest, and 0 the sky). With MSAA a pixel
+// on the edge of something holds some of what's behind it too, in samples of
+// their own, but the smoke is laid over the pixel as a whole. So every pass
+// that draws smoke or fire goes as far as the farthest sample, which puts up
+// to a pixel of smoke over such an edge. Going by any other, like the first,
+// left a line of what's behind the smoke along the edges of things in front of
+// it. The march and the composite must go by the same one, or smoke bleeds
+// over those things.
+//
+// The reads are written out because in a loop each waits for the one before:
+// close up at 4K on an Apple M4 that cost 0.3 ms a frame more than reading one
+// sample, and this 0.07. With 2 samples the second is read three times.
+@if(MULTISAMPLED)
+fn farthest_depth(depth: texture_depth_multisampled_2d, px: vec2<i32>) -> f32 {
+    let last = i32(textureNumSamples(depth)) - 1;
+    let a = min(textureLoad(depth, px, 0), textureLoad(depth, px, 1));
+    let b = min(textureLoad(depth, px, min(2, last)), textureLoad(depth, px, min(3, last)));
+    var raw = min(a, b);
+    if (last > 3) {
+        let c = min(textureLoad(depth, px, 4), textureLoad(depth, px, 5));
+        let d = min(textureLoad(depth, px, 6), textureLoad(depth, px, 7));
+        raw = min(raw, min(c, d));
+    }
+    return raw;
+}
+@else
+fn farthest_depth(depth: texture_depth_2d, px: vec2<i32>) -> f32 {
+    return textureLoad(depth, px, 0);
+}
+
 // Jimenez's interleaved gradient noise, optionally animated per frame.
 fn interleaved_gradient_noise(p: vec2<f32>, frame: u32) -> f32 {
     let q = p + 5.588238 * f32(frame % 64u);

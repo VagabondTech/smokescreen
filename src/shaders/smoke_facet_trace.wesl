@@ -4,7 +4,7 @@
 // (Reduced resolutions use the coarse, classify, retrace and composite passes
 // instead.)
 
-import package::shaders::smoke_common::FLAG_DEBUG_SILHOUETTE;
+import package::shaders::smoke_common::{FLAG_DEBUG_SILHOUETTE, farthest_depth};
 import package::shaders::smoke_facets::{
     view, depth_texture, trace_all, pixel_ray, scene_distance, shade, inside_slot, whiteout
 };
@@ -45,7 +45,7 @@ fn fragment(in: FullscreenOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(finish(whiteout(u32(inside))), 1.0);
     }
 
-    let raw_depth = textureLoad(depth_texture, target_px, 0);
+    let raw_depth = farthest_depth(depth_texture, target_px);
     let t_scene = scene_distance(local, ray.rd, raw_depth);
     let hit = trace_all(ray.ro, ray.rd, 0.0, t_scene, view.facet_f.y, view.facet_f.x, 0.0, view.facet.y);
     if (hit.trace.hit) {

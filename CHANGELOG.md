@@ -161,6 +161,20 @@ versions) are marked **results**.
   Bevy's clock many times faster: at normal speed that never jumps so far.
 - Changing `Smoke::density` on a grown smoke changes the light inside it too,
   not only how much it hides.
+- With MSAA, which Bevy turns on by default, what's behind a smoke no longer
+  shows in a thin, broken line along the edges of things in front of it. On a
+  pixel that such an edge crosses, volumetric and faceted smoke went by the
+  first of its depth samples. Where that one lay on the thing in front, no
+  smoke was drawn, and the rest of the pixel showed what's behind the smoke.
+  With 4 samples that happened in 17 to 34 % of those pixels, and up to 75 % of
+  what's behind showed in them. Fires did the same. Now they all go by the
+  farthest sample.
+  - In return, up to a pixel of smoke covers such an edge, and something about
+    a pixel wide all but vanishes in front of a smoke. With 4 samples a wire
+    0.9 pixels wide keeps 10 % of its contrast instead of 40 %, and a pole of
+    2 pixels 65 % instead of 90 %. Wider things hardly change.
+  - Nothing changes without MSAA, and no results change. On an Apple M4 it
+    costs nothing measurable at 1080p, and 0.07 ms a frame close up at 4K.
 - Fires and shockwaves show if they go off a little under the ground. Only the
   surface of a terrain is solid to them, or of a floor or a crate made of a
   mesh (`SmokeObstacle`, `VoxelObstacles::from_triangles`). The voxels right

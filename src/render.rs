@@ -3046,6 +3046,31 @@ mod tests {
         assert!(!reaches(&light(-2.0, 1.95), min, max));
     }
 
+    /// With MSAA, a pass that went by one of a pixel's depth samples would
+    /// leave a line of what's behind the smoke along the edges of things in
+    /// front of it. Shockwaves do: they bend the picture, and by the farthest
+    /// sample would bend those edges away.
+    #[test]
+    fn smoke_and_fire_go_by_the_farthest_depth_sample() {
+        let mut reads = 0;
+        for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src/shaders")).unwrap() {
+            let path = file.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy();
+            if name.starts_with("shock_") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                !source.contains("textureLoad(depth_texture"),
+                "{name} should read the depth with `farthest_depth`"
+            );
+            reads += source.matches("farthest_depth(depth_texture, ").count();
+        }
+        // The march, the composite (two), the faceted look's three passes, and
+        // the fires' march and what evens it out.
+        assert!(reads >= 8, "only {reads} reads of the depth found");
+    }
+
     #[test]
     fn limits_match_the_shaders() {
         let common = include_str!("shaders/smoke_common.wesl");

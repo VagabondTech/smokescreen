@@ -9,7 +9,7 @@
 // the cheap ones that would share their SIMD groups. Both write premultiplied
 // smoke into `layer`, which is composited over the scene afterwards.
 
-import package::shaders::smoke_common::FLAG_DEBUG_SILHOUETTE;
+import package::shaders::smoke_common::{FLAG_DEBUG_SILHOUETTE, farthest_depth};
 import package::shaders::smoke_facets::{
     view, globals, depth_texture, trace_all, pixel_ray, scene_distance, inside_slot, whiteout,
     Lighting, surface_normal, sun_visibility, ambient_visibility, radiance, oct_decode
@@ -218,7 +218,7 @@ fn store(px: vec2<u32>, v: vec4<f32>) {
 }
 
 fn pixel_scene_distance(px: vec2<u32>, local: vec2<f32>, rd: vec3<f32>) -> f32 {
-    let raw = textureLoad(depth_texture, vec2<i32>(px) + vec2<i32>(view.viewport.xy), 0);
+    let raw = farthest_depth(depth_texture, vec2<i32>(px) + vec2<i32>(view.viewport.xy));
     return scene_distance(local, rd, raw);
 }
 

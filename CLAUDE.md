@@ -272,6 +272,18 @@ cargo run --example presets                 # every preset and look; also basic,
   Apple M4. So each overlay pipeline exists for both sample counts
   (`OverlayPipelines`). Bevy's render internals change every release:
   expect this file to need work on each Bevy upgrade.
+- With MSAA, everything that draws smoke or fire goes by the farthest of a
+  pixel's depth samples (`farthest_depth` in `smoke_common.wesl`), the march
+  and the composite by the same one. By the first, as they did, what's behind
+  a smoke showed in a line along the edges of things in front of it
+  (`smoke_and_fire_go_by_the_farthest_depth_sample` catches a pass that does).
+  Shockwaves go by the first on purpose: by the farthest they'd bend such
+  edges away. Keep the reads written out: in a loop over the samples each
+  waited for the last, four times the cost on the M4. Having the march mark
+  the texels whose samples lie apart, so that the composite reads one sample
+  of the others, cost more than it saved. A pixel's own colour samples, which
+  would make the edges exact, can't be read: Bevy makes the multisampled
+  texture a render attachment only.
 - `prepare_smoke_views` asks for every overlay pipeline on a camera's first
   frame, smoke or no smoke, and a new one must be asked for there too.
   Nothing stands in for an overlay that isn't compiled, as the general

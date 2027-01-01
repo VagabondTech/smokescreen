@@ -11,7 +11,7 @@
 // it did stop one, and the nine differ, they count by how close the scene is
 // to where it is at the pixel, as in the composite.
 
-import package::shaders::smoke_common::{SmokeView, STOPPED};
+import package::shaders::smoke_common::{SmokeView, STOPPED, farthest_depth};
 
 @group(0) @binding(0) var<uniform> view: SmokeView;
 @if(MULTISAMPLED)
@@ -36,7 +36,7 @@ fn near(px: vec2<i32>, i: i32) -> vec2<i32> {
 // nearer: past it, it's all the same.
 fn scene_at(px: vec2<i32>) -> f32 {
     let full_px = min(vec2<i32>(floor(vec2<f32>(px) * view.march.w)), vec2<i32>(view.target_size.xy) - vec2<i32>(1));
-    let raw = textureLoad(depth_texture, full_px + vec2<i32>(view.viewport.xy), 0);
+    let raw = farthest_depth(depth_texture, full_px + vec2<i32>(view.viewport.xy));
     return min(view.camera_position.w / max(raw, 1e-7), view.facet_f.x);
 }
 
