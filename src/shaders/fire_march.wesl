@@ -173,7 +173,7 @@ fn as_drawn(slot: SmokeSlot, p: vec3<f32>, base: f32) -> f32 {
         return base;
     }
     let seed = vec3<f32>(slot.params.w, slot.params.w * 0.37, slot.params.w * 0.71);
-    let q = (p - globals.wind.xyz * globals.noise.w) * globals.noise.x + seed;
+    let q = (p - slot.drift.xyz) * globals.noise.x + seed;
     let n = textureSampleLevel(noise_texture, linear_repeat, q, 0.0);
     let erosion = clamp(globals.noise.y + slot.params.z, 0.0, 0.95);
     let d = clamp(remap(base, (1.0 - n.r) * erosion, 1.0, 0.0, 1.0), 0.0, 1.0);

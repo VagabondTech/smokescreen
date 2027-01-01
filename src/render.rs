@@ -162,6 +162,8 @@ pub(crate) struct FrameSlot {
     pub dissolve: f32,
     pub density: f32,
     pub tint: Vec3,
+    /// How far the noise has gone since the smoke popped, metres.
+    pub drift: Vec3,
     pub seed: f32,
     pub hole_start: u32,
     pub hole_count: u32,
@@ -195,7 +197,9 @@ pub(crate) struct SmokeFrame {
     /// The rule's [`Tuning::sight_threshold`](smokescreen::Tuning), metres.
     pub sight_threshold: f32,
     pub voxel_size: f32,
-    pub grid_dims: UVec3,
+    /// Voxels of the atlas's tiles along each axis: room for the grid of any
+    /// cloud there has been.
+    pub tile: UVec3,
     /// The core's internal frame (metres, Y up) from the Bevy world's: all
     /// smoke data is in the internal frame, cameras are moved into it.
     pub internal_from_world: Mat4,
@@ -291,6 +295,8 @@ struct GpuSlot {
     /// nothing.
     drawn_min: Vec4,
     drawn_max: Vec4,
+    /// xyz: how far the noise has drifted.
+    drift: Vec4,
 }
 
 #[derive(ShaderType, Clone, Copy, Default)]
@@ -430,8 +436,11 @@ impl NoiseData {
     }
 }
 
-#[derive(Resource)]
-struct SmokeGpu {
+/// The smokes' voxels: in each texture a tile for every slot, one behind the
+/// other.
+struct Atlas {
+    /// Voxels of a tile along each axis. A cloud's grid may be smaller.
+    tile: UVec3,
     source: Texture,
     source_view: TextureView,
     /// Per voxel, 1 where the level is open, 0 where it is solid: the march
@@ -440,6 +449,51 @@ struct SmokeGpu {
     open_view: TextureView,
     density_view: TextureView,
     lit_view: TextureView,
+}
+
+impl Atlas {
+    fn new(device: &RenderDevice, tile: UVec3, slots: u32) -> Self {
+        let atlas = |label: &'static str, format: TextureFormat, usage: TextureUsages| {
+            device.create_texture(&TextureDescriptor {
+                label: Some(label),
+                size: Extent3d {
+                    width: tile.x,
+                    height: tile.y,
+                    depth_or_array_layers: tile.z * slots,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D3,
+                format,
+                usage: usage | TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+        };
+        let source = atlas("smoke_source_atlas", TextureFormat::Rgba8Unorm, TextureUsages::COPY_DST);
+        let open = atlas("smoke_open_atlas", TextureFormat::R8Unorm, TextureUsages::COPY_DST);
+        let baked = |label: &'static str| atlas(label, TextureFormat::Rgba8Unorm, TextureUsages::STORAGE_BINDING);
+        let view = |t: &Texture| t.create_view(&TextureViewDescriptor::default());
+        Self {
+            tile,
+            source_view: view(&source),
+            source,
+            open_view: view(&open),
+            open,
+            density_view: view(&baked("smoke_density_atlas")),
+            lit_view: view(&baked("smoke_lit_atlas")),
+        }
+    }
+
+    /// Whether a device's 3D textures are long enough for it.
+    fn fits(device: &RenderDevice, tile: UVec3, slots: u32) -> bool {
+        let most = device.limits().max_texture_dimension_3d;
+        tile.x.max(tile.y).max(tile.z.saturating_mul(slots)) <= most
+    }
+}
+
+#[derive(Resource)]
+struct SmokeGpu {
+    atlas: Atlas,
     noise_view: TextureView,
     linear_clamp: Sampler,
     linear_repeat: Sampler,
@@ -1086,44 +1140,16 @@ fn init_smoke_gpu(
         return;
     }
     commands.remove_resource::<NoCompute>();
-    let dims = config.grid_dims;
-    let atlas_size = Extent3d {
-        width: dims.x,
-        height: dims.y,
-        depth_or_array_layers: dims.z * config.max_smokes,
-    };
-    let atlas = |label: &'static str, format: TextureFormat, usage: TextureUsages| {
-        device.create_texture(&TextureDescriptor {
-            label: Some(label),
-            size: atlas_size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: TextureDimension::D3,
-            format,
-            usage,
-            view_formats: &[],
-        })
-    };
-    let source = atlas(
-        "smoke_source_atlas",
-        TextureFormat::Rgba8Unorm,
-        TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-    );
-    let open = atlas(
-        "smoke_open_atlas",
-        TextureFormat::R8Unorm,
-        TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-    );
-    let density = atlas(
-        "smoke_density_atlas",
-        TextureFormat::Rgba8Unorm,
-        TextureUsages::TEXTURE_BINDING | TextureUsages::STORAGE_BINDING,
-    );
-    let lit = atlas(
-        "smoke_lit_atlas",
-        TextureFormat::Rgba8Unorm,
-        TextureUsages::TEXTURE_BINDING | TextureUsages::STORAGE_BINDING,
-    );
+    let wind_tile = config.grid_dims.max(config.wind_grid_dims);
+    if !Atlas::fits(&device, wind_tile, config.max_smokes) && !*warned {
+        *warned = true;
+        warn!(
+            "Tuning::wind_grid_dims is {}, and with {} smokes drawn at once (Tuning::max_clouds, at most 32) that's more than this GPU's 3D textures hold ({} voxels along an axis): smoke that grows with the wind isn't drawn, though it blocks sight. Lower max_clouds, or wind_grid_dims.",
+            config.wind_grid_dims,
+            config.max_smokes,
+            device.limits().max_texture_dimension_3d
+        );
+    }
     let noise_texture = device.create_texture_with_data(
         &queue,
         &TextureDescriptor {
@@ -1189,13 +1215,9 @@ fn init_smoke_gpu(
     };
     *generation += 1;
     commands.insert_resource(SmokeGpu {
-        source_view: view(&source),
-        open_view: view(&open),
-        open,
-        density_view: view(&density),
-        lit_view: view(&lit),
+        // Larger once a cloud comes that needs it (`prepare_smoke`).
+        atlas: Atlas::new(&device, config.grid_dims, config.max_smokes),
         noise_view: view(&noise_texture),
-        source,
         linear_clamp: sampler_with("smoke_linear_clamp", AddressMode::ClampToEdge),
         linear_repeat: sampler_with("smoke_linear_repeat", AddressMode::Repeat),
         globals,
@@ -1571,21 +1593,20 @@ fn upload_grid(
     shape: &CloudShape,
     lighting: Option<&Lighting>,
 ) {
-    let dims = config.grid_dims;
+    let Atlas { tile, source, open, .. } = &gpu.atlas;
     let grid = &shape.grid;
-    if grid.dims != dims {
-        warn_once!(
-            "A cloud's grid ({}) isn't the size this plugin's Tuning::grid_dims gives ({}), so it isn't drawn, though it blocks sight: it was filled with another Tuning (SmokeWorld::insert?). Fill clouds with the plugin's Config.",
-            grid.dims,
-            dims
-        );
-        return;
-    }
     if layer >= config.max_smokes {
         warn!("Smoke grid doesn't fit atlas layer {layer}");
         return;
     }
-    let write = |texture: &Texture, texels: &[u8], bytes_per_texel: u32| {
+    let fits = grid.dims.cmple(*tile).all();
+    if !fits {
+        warn_once!(
+            "A cloud's grid ({}) is larger than this plugin's Tuning gives ({tile}), so it isn't drawn, though it blocks sight: it was filled with another Tuning (SmokeWorld::insert?). Fill clouds with the plugin's Config.",
+            grid.dims
+        );
+    }
+    let write = |texture: &Texture, texels: &dyn Fn() -> Vec<u8>, bytes_per_texel: u32| {
         queue.write_texture(
             TexelCopyTextureInfo {
                 texture,
@@ -1593,25 +1614,53 @@ fn upload_grid(
                 origin: Origin3d {
                     x: 0,
                     y: 0,
-                    z: layer * dims.z,
+                    z: layer * tile.z,
                 },
                 aspect: TextureAspect::All,
             },
-            texels,
+            // One that isn't drawn mustn't leave what its slot held before.
+            &if fits {
+                in_tile(texels(), grid.dims, *tile)
+            } else {
+                vec![255; (tile.element_product() * bytes_per_texel) as usize]
+            },
             TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(dims.x * bytes_per_texel),
-                rows_per_image: Some(dims.y),
+                bytes_per_row: Some(tile.x * bytes_per_texel),
+                rows_per_image: Some(tile.y),
             },
             Extent3d {
-                width: dims.x,
-                height: dims.y,
-                depth_or_array_layers: dims.z,
+                width: tile.x,
+                height: tile.y,
+                depth_or_array_layers: tile.z,
             },
         );
     };
-    write(&gpu.source, &grid.rgba_texels(lighting.map(|l| l.as_slice())), 4);
-    write(&gpu.open, &grid.open_texels(), 1);
+    write(source, &|| grid.rgba_texels(lighting.map(|l| l.as_slice())), 4);
+    write(open, &|| grid.open_texels(), 1);
+}
+
+/// A grid's texels in the corner of a tile that may be larger. The rest of it
+/// repeats the grid's last ones, so a sample from past the grid reads what it
+/// would in a tile of the grid's size, whose sampler stops at the edge.
+fn in_tile(texels: Vec<u8>, grid: UVec3, tile: UVec3) -> Vec<u8> {
+    if grid == tile {
+        return texels;
+    }
+    let bytes = texels.len() / grid.element_product() as usize;
+    let long = grid.x as usize * bytes;
+    let mut out = Vec::with_capacity(tile.element_product() as usize * bytes);
+    for z in 0..tile.z {
+        for y in 0..tile.y {
+            let row = y.min(grid.y - 1) + grid.y * z.min(grid.z - 1);
+            let row = &texels[row as usize * long..][..long];
+            out.extend_from_slice(row);
+            for _ in grid.x..tile.x {
+                out.extend_from_slice(&row[long - bytes..]);
+            }
+        }
+    }
+    out
 }
 
 /// Copy a faceted cloud's bins into its slot's region of the cell and index
@@ -1670,14 +1719,22 @@ fn prepare_smoke(
         state.uploaded.resize(layers, None);
     }
 
-    // Fresh GPU resources (first frame or a recovered device): restore every
-    // grid we know about.
+    // Clouds that grow with the wind have a grid of another size. The first one
+    // makes the atlas anew, with tiles that hold it too.
+    if frame.tile != gpu.atlas.tile && Atlas::fits(&device, frame.tile, config.max_smokes) {
+        gpu.atlas = Atlas::new(&device, frame.tile, config.max_smokes);
+        state.generation = 0;
+    }
+
+    // Fresh GPU resources (first frame, a larger atlas or a recovered device):
+    // restore every grid that is drawn.
+    let active: HashSet<u32> = frame.slots.iter().map(|s| s.layer).collect();
     if state.generation != gpu.generation {
         state.generation = gpu.generation;
-        for layer in 0..layers {
-            if let Some(data) = state.uploaded[layer].clone() {
-                upload_layer(&queue, &gpu, &config, layer as u32, &data);
-                state.pending_bake.insert(layer as u32);
+        for &layer in &active {
+            if let Some(Some(data)) = state.uploaded.get(layer as usize) {
+                upload_layer(&queue, &gpu, &config, layer, data);
+                state.pending_bake.insert(layer);
             }
         }
     }
@@ -1699,7 +1756,6 @@ fn prepare_smoke(
     }
 
     // Bake what the main world asked for plus anything still pending.
-    let active: HashSet<u32> = frame.slots.iter().map(|s| s.layer).collect();
     state.pending_bake.retain(|layer| active.contains(layer));
     let mut bake: Vec<u32> = Vec::new();
     for (i, slot) in frame.slots.iter().enumerate().take(MAX_SLOTS) {
@@ -1711,6 +1767,7 @@ fn prepare_smoke(
     state.bake_count = bake.len() as u32;
 
     let s = &frame.settings;
+    let tile = gpu.atlas.tile;
     let g = gpu.globals.get_mut();
     let slot_count = frame.slots.len().min(MAX_SLOTS);
     for (dst, src) in g.slots.iter_mut().zip(frame.slots.iter()) {
@@ -1723,6 +1780,7 @@ fn prepare_smoke(
             holes: UVec4::new(src.hole_start, src.hole_count, 0, 0),
             drawn_min: src.drawn_min.extend(0.0),
             drawn_max: src.drawn_max.extend(0.0),
+            drift: src.drift.extend(0.0),
             ..default()
         };
         if let Some(f) = src.facet
@@ -1755,7 +1813,7 @@ fn prepare_smoke(
     for (i, slot) in bake.iter().enumerate() {
         g.bake_slots[i / 4][i % 4] = *slot;
     }
-    g.grid = config.grid_dims.extend(config.max_smokes);
+    g.grid = tile.extend(config.max_smokes);
     g.counts = UVec4::new(slot_count as u32, light_count as u32, state.bake_count, frame.frame);
     g.sun_direction = frame
         .sun_direction
@@ -2342,7 +2400,6 @@ fn bake_smoke(
     gpu: Option<Res<SmokeGpu>>,
     pipelines: Option<Res<SmokePipelines>>,
     pipeline_cache: Res<PipelineCache>,
-    config: Res<SmokeConfig>,
     mut state: ResMut<SmokeRenderState>,
 ) {
     if state.bake_count == 0 {
@@ -2364,25 +2421,29 @@ fn bake_smoke(
     let density_group = device.create_bind_group(
         "smoke_bake_density",
         &pipeline_cache.get_bind_group_layout(&pipelines.bake_density_layout),
-        &BindGroupEntries::with_indices(((0, globals.clone()), (1, &gpu.source_view), (2, &gpu.density_view))),
+        &BindGroupEntries::with_indices((
+            (0, globals.clone()),
+            (1, &gpu.atlas.source_view),
+            (2, &gpu.atlas.density_view),
+        )),
     );
     let light_group = device.create_bind_group(
         "smoke_bake_light",
         &pipeline_cache.get_bind_group_layout(&pipelines.bake_light_layout),
         &BindGroupEntries::with_indices((
             (0, globals),
-            (3, &gpu.density_view),
+            (3, &gpu.atlas.density_view),
             (4, &gpu.linear_clamp),
-            (5, &gpu.lit_view),
-            (6, &gpu.open_view),
+            (5, &gpu.atlas.lit_view),
+            (6, &gpu.atlas.open_view),
         )),
     );
 
-    let dims = config.grid_dims;
+    let tile = gpu.atlas.tile;
     let groups = UVec3::new(
-        dims.x / BAKE_WORKGROUP,
-        dims.y / BAKE_WORKGROUP,
-        dims.z / BAKE_WORKGROUP * state.bake_count,
+        tile.x / BAKE_WORKGROUP,
+        tile.y / BAKE_WORKGROUP,
+        tile.z / BAKE_WORKGROUP * state.bake_count,
     );
 
     let diagnostics = ctx.diagnostic_recorder();
@@ -2524,8 +2585,8 @@ fn smoke_pass(
                 globals.clone(),
                 view_binding.clone(),
                 depth_view,
-                &gpu.source_view,
-                &gpu.lit_view,
+                &gpu.atlas.source_view,
+                &gpu.atlas.lit_view,
                 &gpu.linear_clamp,
                 gpu.facet_puffs.as_entire_binding(),
                 gpu.facet_cells.as_entire_binding(),
@@ -2696,12 +2757,12 @@ fn smoke_pass(
                 globals.clone(),
                 view_binding.clone(),
                 depth_view,
-                &gpu.lit_view,
+                &gpu.atlas.lit_view,
                 &gpu.linear_clamp,
                 &gpu.noise_view,
                 &gpu.linear_repeat,
                 &vol.texture.default_view,
-                &gpu.open_view,
+                &gpu.atlas.open_view,
                 vol.depth.as_ref().map_or(&gpu.depth_unused, |d| &d.texture),
                 vol.edges.as_ref().map_or(&gpu.edges_unused, |t| &t.default_view),
             )),
@@ -2838,6 +2899,11 @@ mod tests {
     /// also returned, looks at open ground and draws into an image. A frame is
     /// 50 ms.
     fn noop_app(msaa: Msaa, hdr: bool) -> (App, Entity) {
+        noop_app_with(crate::SmokePlugin::default(), msaa, hdr)
+    }
+
+    /// The same, with this plugin.
+    fn noop_app_with(plugin: crate::SmokePlugin, msaa: Msaa, hdr: bool) -> (App, Entity) {
         use bevy::{
             camera::{Hdr, RenderTarget},
             log::LogPlugin,
@@ -2897,7 +2963,7 @@ mod tests {
                     ..default()
                 }),
             RenderDiagnosticsPlugin,
-            crate::SmokePlugin::default(),
+            plugin,
         ))
         // Bevy logs what wgpu refuses and stops drawing.
         .insert_resource(RenderErrorHandler(|error, _, _| panic!("{}", error.description)))
@@ -3337,6 +3403,119 @@ mod tests {
         assert_eq!(slots, [Some(seen as u32)]);
         let [_, _, width, height] = volumetric.scissors[0].to_array();
         assert!(width < 1920 && height < 1080, "{width}x{height}");
+    }
+
+    /// The size of the atlas's tiles, the layers baked in the last frame, and
+    /// what a layer holds.
+    fn atlas(app: &App, layer: usize) -> (UVec3, Vec<u32>, Option<UploadedLayer>) {
+        let world = app.sub_app(RenderApp).world();
+        let (gpu, state) = (world.resource::<SmokeGpu>(), world.resource::<SmokeRenderState>());
+        assert_eq!(
+            gpu.globals.get().grid.truncate(),
+            gpu.atlas.tile,
+            "what the shaders go by"
+        );
+        let layer = state.uploaded.get(layer).cloned().flatten();
+        (gpu.atlas.tile, state.baking_layers.clone(), layer)
+    }
+
+    /// Run frames until `there`, or panic after a while.
+    fn until(app: &mut App, what: &str, there: impl Fn(&App) -> bool) {
+        for _ in 0..1000 {
+            app.update();
+            if there(app) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("never {what}");
+    }
+
+    /// A smoke that grows with the wind has a larger grid than others. The atlas
+    /// is made anew for that once there's a wind, or else as the first one pops,
+    /// and the smokes there are move along. Then it's uploaded every tick, with
+    /// its light.
+    #[test]
+    fn a_wind_makes_room_for_smoke_that_grows() {
+        use crate::{Smoke, SmokeClock, SmokeWind, WindGrowth};
+
+        let (mut app, _) = noop_app(Msaa::Off, true);
+        smoke_pipelines(&mut app); // or nothing is baked
+        let lit = |layer: usize| move |app: &App| atlas(app, layer).2.is_some_and(|(_, light)| light.is_some());
+        app.world_mut().spawn((Smoke::grenade(), Transform::default()));
+        until(&mut app, "lit", lit(0));
+        // It has spread, and nothing more is baked.
+        until(&mut app, "at rest", |app| atlas(app, 0).1.is_empty());
+        assert_eq!(atlas(&app, 0).0, UVec3::new(48, 24, 48));
+
+        app.world_mut().write_message(SmokeWind {
+            wind: Vec3::new(4.5, 0.0, 0.0),
+            ..default()
+        });
+        app.update();
+        let (tile, baked, _) = atlas(&app, 0);
+        assert_eq!(tile, UVec3::new(64, 24, 64));
+        assert_eq!(baked, [0], "the smoke that was there is in the new atlas");
+
+        let growing = Smoke::grenade().with_wind_growth(WindGrowth::default());
+        app.world_mut()
+            .spawn((growing.clone(), Transform::from_xyz(3.0, 0.0, 6.0)));
+        until(&mut app, "lit", lit(1));
+        // Far enough on for it to be on its way.
+        app.world_mut().resource_mut::<SmokeClock>().auto = false;
+        app.world_mut().resource_mut::<SmokeClock>().tick += 3 * 128;
+        until(&mut app, "lit again", lit(1));
+        let shape = |app: &App| atlas(app, 1).2.expect("a shape").0;
+        let before = shape(&app);
+        app.update();
+        assert!(Arc::ptr_eq(&before, &shape(&app)), "no tick has passed");
+        app.world_mut().resource_mut::<SmokeClock>().tick += 1;
+        app.update();
+        assert!(!Arc::ptr_eq(&before, &shape(&app)), "a tick has passed");
+        assert_eq!(atlas(&app, 1).1, [1], "the one that stays isn't baked again");
+
+        // Without a wind told, as one pops.
+        let (mut app, _) = noop_app(Msaa::Off, true);
+        app.world_mut().spawn((growing, Transform::default()));
+        app.update();
+        assert_eq!(atlas(&app, 0).0, UVec3::new(64, 24, 64));
+    }
+
+    /// An atlas the GPU can't hold isn't made: smoke that would need it isn't
+    /// drawn, and the rest goes on as it was.
+    #[test]
+    fn a_wind_grid_too_large_for_the_gpu_takes_nothing_down() {
+        use crate::{Smoke, WindGrowth};
+
+        let mut plugin = crate::SmokePlugin::default();
+        plugin.config.tuning.wind_grid_dims = UVec3::new(68, 24, 68);
+        let (mut app, _) = noop_app_with(plugin, Msaa::Off, true);
+        let growing = Smoke::grenade().with_wind_growth(WindGrowth::default());
+        app.world_mut().spawn((growing, Transform::default()));
+        app.world_mut()
+            .spawn((Smoke::grenade(), Transform::from_xyz(6.0, 0.0, 0.0)));
+        until(&mut app, "uploaded", |app| {
+            atlas(app, 0).2.is_some() && atlas(app, 1).2.is_some()
+        });
+        for _ in 0..5 {
+            app.update();
+        }
+        assert_eq!(atlas(&app, 0).0, UVec3::new(48, 24, 48));
+    }
+
+    /// Past its edge, a grid in a larger tile reads as one in a tile of its own
+    /// does, where the sampler stops at the edge.
+    #[test]
+    fn a_grid_in_a_larger_tile_goes_on_as_it_ends() {
+        let (grid, tile) = (UVec3::new(2, 3, 2), UVec3::new(4, 4, 3));
+        let texel = |c: UVec3| [c.x as u8, (c.y * 16 + c.z) as u8];
+        let all = |dims: UVec3| {
+            (0..dims.z).flat_map(move |z| (0..dims.y).flat_map(move |y| (0..dims.x).map(move |x| UVec3::new(x, y, z))))
+        };
+        let texels: Vec<u8> = all(grid).flat_map(texel).collect();
+        let expected: Vec<u8> = all(tile).flat_map(|c| texel(c.min(grid - 1))).collect();
+        assert_eq!(in_tile(texels.clone(), grid, tile), expected);
+        assert_eq!(in_tile(texels.clone(), grid, grid), texels);
     }
 
     #[test]

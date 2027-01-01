@@ -26,6 +26,10 @@
 //!   field. It costs many times what volumetric smoke costs to draw, and more
 //!   again with bullet tunnels.
 //!
+//! A smoke stays where it popped, unless it's to grow with the wind
+//! ([`Smoke::with_wind_growth`], [`SmokeWind`]): then a volumetric one reaches
+//! further and further downwind, round corners and in at doors.
+//!
 //! Explosions find their way through the level as smoke does: a [`Fireball`]
 //! is a blast's fire, and a [`Shockwave`] the squeezed air ahead of it, which
 //! bends what's seen through it. Both are looks only.
@@ -37,7 +41,9 @@
 //!    at walls and flowing through doorways. Each voxel stores *when* the smoke
 //!    reaches it. Faceted and crystal clouds also seed their puffs.
 //! 2. **Upload (once per cloud).** The grid goes into a slot of a 3D texture
-//!    atlas, with sun and sky visibility worked out on a background thread.
+//!    atlas, with sun and sky visibility worked out on a background thread. A
+//!    cloud that grows with the wind is filled again every second and uploaded
+//!    every tick.
 //! 3. **Bake (GPU, only while something changes).** Growth, fade and holes
 //!    per voxel, then per-voxel lighting.
 //! 4. **Per camera.** Volumetric smokes are raymarched at reduced resolution
@@ -76,15 +82,15 @@
 //! [`SmokePopped`] and [`SmokeEnded`] are triggered on a smoke's entity when
 //! its cloud pops and ends, for sounds, effects and UI. The components,
 //! resources and messages are reflected and registered, for inspectors,
-//! editors and scene files; a smoke's style, the core's type, is the one
-//! field left out.
+//! editors and scene files; a smoke's style and its growth with the wind, the
+//! core's types, are the fields left out.
 //!
 //! ## Features
 //!
 //! - **`serde`** (off by default): `Serialize` and `Deserialize` on
-//!   [`SmokeBullet`] and [`SmokeExplosion`], and on the core's [`CloudSpec`]
-//!   and [`Impact`] (its own `serde` feature), for networking crates such as
-//!   bevy_replicon and lightyear.
+//!   [`SmokeBullet`], [`SmokeExplosion`] and [`SmokeWind`], and on the core's
+//!   [`CloudSpec`] and [`Impact`] (its own `serde` feature), for networking
+//!   crates such as bevy_replicon and lightyear.
 //! - **`webgpu`**: draw through WebGPU in a browser (wasm32).
 //!
 //! ## Versions
@@ -97,8 +103,8 @@
 //! - structs whose fields are all public may gain fields, so build them
 //!   from a constructor ([`SmokePlugin::new`], [`SmokeCamera::HIGH`]) or with
 //!   `..default()` ([`SmokeSettings`], [`SmokeCamera`], [`SmokeClock`],
-//!   [`SmokeBullet`], [`SmokeExplosion`], and the core's settings the same
-//!   way);
+//!   [`SmokeBullet`], [`SmokeExplosion`], [`SmokeWind`], and the core's settings
+//!   the same way);
 //! - a [`Smoke`] is built with its presets and builders, and may gain both;
 //! - [`SmokePopped`] and [`SmokeEnded`] may gain fields: read the ones you
 //!   need.
@@ -108,8 +114,8 @@
 //! on every machine in a match. Each version of this crate depends on exactly
 //! one, so a server built on `smokescreen` alone should pin the one its
 //! clients have. Serialised forms follow the types, so they need the same
-//! version at both ends: of this crate, for [`SmokeBullet`] and
-//! [`SmokeExplosion`]. A scene file saved by an earlier 0.2 release still
+//! version at both ends: of this crate, for [`SmokeBullet`],
+//! [`SmokeExplosion`] and [`SmokeWind`]. A scene file saved by an earlier 0.2 release still
 //! loads: a field it lacks takes its default. Items hidden from these docs may
 //! change in any release.
 //!
@@ -137,7 +143,7 @@ use bevy::{
     camera::visibility::VisibilitySystems,
     ecs::system::SystemParam,
     light::{DirectionalLight, GlobalAmbientLight, PointLight},
-    platform::collections::HashMap,
+    platform::collections::{HashMap, HashSet},
     prelude::*,
     render::{RenderApp, RenderPlugin, extract_component::ExtractComponent},
     tasks::{AsyncComputeTaskPool, Task, futures::check_ready},
@@ -162,13 +168,16 @@ pub use smokescreen::View as SmokeView;
 pub use smokescreen::{
     BoxObstacles, CloudId, CloudSource, CloudSpec, Config, ConfigError, FacetRule, FacetSettings, FlatGround,
     HoleSettings, Impact, Level, ObstacleBox, Polyhedron, ShapeMix, Smokes, Tuning, Units, UpAxis, VolumeSteps,
-    VoxelBytesError, VoxelObstacles, Wind,
+    VoxelBytesError, VoxelObstacles, Wind, WindGrowth,
 };
 pub use spread::Fuse;
 
 use render::{FrameFacet, FrameLight, FrameSlot, SlotUpload, SmokeFrame, SmokeUploads};
 use setup::{Mistake, SetupWarnings, shown};
-use smokescreen::light::{LightRays, visibility};
+use smokescreen::{
+    CloudShape,
+    light::{LightRays, visibility, visibility_marked},
+};
 
 /// What most apps use: `use bevy_smokescreen::prelude::*;`.
 pub mod prelude {
@@ -177,7 +186,7 @@ pub mod prelude {
         Fuse, NoiseWithinRule, ObstacleBox, Polyhedron, ShapeMix, Shockwave, Smoke, SmokeBullet, SmokeCamera,
         SmokeClock, SmokeEnded, SmokeExplosion, SmokeLevel, SmokeObstacle, SmokePlugin, SmokePopped, SmokeQuality,
         SmokeResolution, SmokeSettings, SmokeSource, SmokeStyle, SmokeSun, SmokeSystems, SmokeView, SmokeVision,
-        SmokeWorld, Units, UpAxis, VolumeSteps, VolumetricQuality, VoxelObstacles,
+        SmokeWind, SmokeWorld, Units, UpAxis, VolumeSteps, VolumetricQuality, VoxelObstacles, WindGrowth,
     };
 }
 
@@ -196,8 +205,9 @@ pub struct LlmsTxtDoctests;
 /// The core [`Config`] (your units, tick rate and [`Tuning`]) sizes the GPU
 /// atlas, so it is fixed when the plugin is added: one slot per cloud
 /// [`Tuning::max_clouds`] allows (at most 32), so every cloud that counts is
-/// drawn. With the defaults the atlases and noise take about 24 MB of VRAM and
-/// the faceted style's puff buffers about 10 MB; lower `max_clouds` to save
+/// drawn. With the defaults the atlases and noise take about 24 MB of VRAM (about
+/// 42 MB once a [`SmokeWind`] has been told, as smoke that grows needs more room)
+/// and the faceted style's puff buffers about 10 MB; lower `max_clouds` to save
 /// memory. Per camera at 1080p, add about 7 MB for volumetric smoke and up to
 /// about 35 MB for faceted smoke at a reduced-resolution dial step. Crystal
 /// smoke needs none of this: it is drawn as ordinary meshes.
@@ -213,8 +223,9 @@ pub struct SmokePlugin {
     /// The simulation's configuration: units, ticks per second and the rules.
     pub config: Config,
     /// Work out how wind goes round the meshes marked [`SmokeObstacle`], for
-    /// [`Level::air`] to answer with. Off by default, as nothing in this crate
-    /// needs it yet: it's for a game's own dust, leaves and flags.
+    /// [`Level::air`] to answer with. Turn it on for smoke that grows with the
+    /// wind ([`Smoke::wind_growth`]), or for dust, leaves and flags of your own.
+    /// Off by default, as nothing else needs it.
     ///
     /// On, the first level takes longer, still in the background. On an Apple
     /// M4 that's 40 to 65 ms more for 60 × 9 × 60 m, and 0.4 to 1 s more for
@@ -243,8 +254,9 @@ impl Default for SmokePlugin {
 }
 
 /// System sets, in order, all in `PostUpdate` after transform propagation.
-/// Write [`SmokeBullet`]/[`SmokeExplosion`] messages in `Update` (or anywhere
-/// before [`SmokeSystems::Simulate`]). Later versions may add sets.
+/// Write [`SmokeBullet`], [`SmokeExplosion`] and [`SmokeWind`] messages in
+/// `Update` (or anywhere before [`SmokeSystems::Simulate`]). Later versions may
+/// add sets.
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum SmokeSystems {
@@ -283,6 +295,7 @@ impl Plugin for SmokePlugin {
         let config = SmokeConfig {
             max_smokes: (internal.max_clouds as u32).clamp(1, render::MAX_SLOTS as u32),
             grid_dims: internal.grid_dims,
+            wind_grid_dims: internal.wind_grid_dims,
             voxel_size: internal.voxel_size,
             world_voxel_size: self.config.tuning.voxel_size,
             wind_round_obstacles: self.wind_round_obstacles,
@@ -314,6 +327,7 @@ impl Plugin for SmokePlugin {
             .init_resource::<obstacles::ObstacleBuild>()
             .add_message::<SmokeBullet>()
             .add_message::<SmokeExplosion>()
+            .add_message::<SmokeWind>()
             // For inspectors, editors and scene files, also in apps without
             // Bevy's automatic registration (a server's, say).
             .register_type::<Smoke>()
@@ -333,6 +347,7 @@ impl Plugin for SmokePlugin {
             .register_type::<CrystalPuff>()
             .register_type::<SmokeBullet>()
             .register_type::<SmokeExplosion>()
+            .register_type::<SmokeWind>()
             .register_type::<Fireball>()
             .register_type::<Shockwave>()
             .register_type::<Fuse>()
@@ -429,6 +444,8 @@ pub(crate) struct SmokeConfig {
     pub max_smokes: u32,
     /// Voxels per cloud.
     pub grid_dims: UVec3,
+    /// The same for clouds that grow with the wind.
+    pub wind_grid_dims: UVec3,
     /// Voxel edge length, metres.
     pub voxel_size: f32,
     /// Voxel edge length in the world's units ([`Tuning::voxel_size`]):
@@ -597,8 +614,8 @@ pub struct SmokeSettings {
     /// blocks. Off by default; see [`NoiseWithinRule`].
     pub noise_within_rule: NoiseWithinRule,
     /// Drift of the noise, in world units per second. A little upward drift
-    /// reads as rising smoke. Only a look: where the air goes in a level is
-    /// what [`Level::air`] says.
+    /// reads as rising smoke. Only a look: the wind that smoke grows with is
+    /// [`SmokeWind`].
     pub wind: Vec3,
     /// Crystal puffs cast shadows onto the level (and each other).
     pub crystal_shadows: bool,
@@ -756,6 +773,50 @@ pub struct SmokeBullet {
     /// tick (as [`Smoke::with_pop_tick`] does for a pop): a shot heard late,
     /// or replayed, then opens the same tunnel on every machine. A tick
     /// still to come opens it then.
+    pub tick: Option<u64>,
+}
+
+/// The wind over open ground, for smoke that grows with it
+/// ([`Smoke::wind_growth`]). It blows like this from its tick on, until the
+/// next one. Before the first the air is still.
+///
+/// Write one when the level starts, and one whenever the wind changes. The first
+/// one makes room on the GPU for smoke that grows, which takes a long frame
+/// (about 15 ms on an Apple M4), so let that be while the level loads:
+///
+/// ```no_run
+/// # use bevy::prelude::*;
+/// # use bevy_smokescreen::prelude::*;
+/// fn start(mut commands: Commands, mut winds: MessageWriter<SmokeWind>) {
+///     let wind = Vec3::new(4.5, 0.0, 0.0); // a breeze along x
+///     winds.write(SmokeWind { wind, ..default() });
+///     commands.spawn(Smoke::grenade().with_wind_growth(WindGrowth::default()));
+/// }
+/// ```
+///
+/// Where it gets to is the level's to say. With
+/// [`SmokePlugin::wind_round_obstacles`] it goes round the meshes marked
+/// [`SmokeObstacle`], and with [`VoxelObstacles::with_wind`] round the walls of
+/// a [`SmokeLevel`] of your own. Without, it blows indoors as it does outside.
+///
+/// Smoke looks at it once a second, so what a change does to it shows one to
+/// two seconds later. [`SmokeSettings::wind`] is something else, a look: how
+/// the noise in the smoke drifts.
+///
+/// In a networked game every machine must hear of the same winds, as it must of
+/// shots: when and in what order makes no difference. A late joiner needs those
+/// that [`Smokes::winds`] on [`SmokeWorld`] lists.
+///
+/// Build it with `..default()`: later versions may add fields.
+#[derive(Message, Clone, Copy, Debug, Default, PartialEq, Reflect)]
+#[reflect(Default, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SmokeWind {
+    /// Where the air goes, and how fast, in world units a second.
+    /// [`Vec3::ZERO`] for calm air.
+    pub wind: Vec3,
+    /// The tick it comes up at. `None` is the current [`SmokeClock::tick`]. In
+    /// a networked game, give it the tick of the event that changed it.
     pub tick: Option<u64>,
 }
 
@@ -1018,15 +1079,21 @@ pub enum SmokeSource {
 /// cloud pops and ends, for sounds, effects and UI.
 ///
 /// It is reflected, so inspectors, editors and scene files see its fields,
-/// all but [`style`](Self::style): the core's [`SmokeStyle`] can't be
-/// reflected from here. A smoke loaded from a scene takes
-/// [`DefaultSmokeStyle`]; give it a style of its own in code.
+/// all but [`style`](Self::style) and [`wind_growth`](Self::wind_growth): the
+/// core's types can't be reflected from here. A smoke loaded from a scene takes
+/// [`DefaultSmokeStyle`] and stays where it is; give it a style of its own, or
+/// have it grow with the wind, in code.
 #[derive(Component, Debug, Reflect)]
 #[reflect(Component, Default, Debug, Clone)]
 #[require(Transform)]
 pub struct Smoke {
     /// What it spreads from.
     pub source: SmokeSource,
+    /// Grow with the wind like this, once [`SmokeWind`] has said what it is.
+    /// `None`, the default, for a smoke that stays as it first fills. A rule,
+    /// and for volumetric smoke only. Not reflected.
+    #[reflect(ignore)]
+    pub wind_growth: Option<WindGrowth>,
     /// Volume in cubic world units. `None` uses [`Tuning::volume`] (90 m³ by
     /// default, a CS2-sized smoke).
     pub volume: Option<f32>,
@@ -1080,6 +1147,7 @@ impl Default for Smoke {
     fn default() -> Self {
         Self {
             source: SmokeSource::Point,
+            wind_growth: None,
             volume: None,
             lifetime: None,
             grow_time: None,
@@ -1163,9 +1231,9 @@ impl Smoke {
     /// The cloud a server announced, to the bit: its origin, pop tick and
     /// every rule are `spec`'s, the cloud [`Smokes::pop`] of it gives. The
     /// entity's position, the clock and this smoke's rule fields (source,
-    /// volume, lifetime, grow time, start, fade time, seed, style, pop tick)
-    /// aren't used. The
-    /// look ([`tint`](Self::tint), [`density`](Self::density)) and
+    /// wind growth, volume, lifetime, grow time, start, fade time, seed, style,
+    /// pop tick) aren't used. The look ([`tint`](Self::tint),
+    /// [`density`](Self::density)) and
     /// [`despawn_when_done`](Self::despawn_when_done) are the entity's, as
     /// for any smoke. Give it a [`Transform`] at `spec.origin` if anything
     /// else needs its position.
@@ -1179,6 +1247,12 @@ impl Smoke {
     /// Spread from `source` instead.
     pub fn with_source(mut self, source: SmokeSource) -> Self {
         self.source = source;
+        self
+    }
+
+    /// Grow with the wind ([`Smoke::wind_growth`]).
+    pub fn with_wind_growth(mut self, growth: WindGrowth) -> Self {
+        self.wind_growth = Some(growth);
         self
     }
 
@@ -1464,13 +1538,46 @@ impl Owned {
     }
 }
 
-/// Sun and sky visibility per cloud, worked out on a background thread.
+/// How much sun and sky the voxels of each fill see, worked out on background
+/// threads. By the fill's address, which no other can have while it's in here.
 #[derive(Resource, Default)]
-struct SmokeLighting(HashMap<CloudId, Light>);
+struct SmokeLighting(HashMap<usize, (Arc<CloudShape>, Light)>);
 
 enum Light {
     Pending(Task<Vec<[u8; 2]>>),
     Ready(Arc<Vec<[u8; 2]>>),
+}
+
+impl SmokeLighting {
+    fn address(fill: &Arc<CloudShape>) -> usize {
+        Arc::as_ptr(fill) as usize
+    }
+
+    /// A fill's light, if it's ready.
+    fn of(&self, fill: &Arc<CloudShape>) -> Option<&Arc<Vec<[u8; 2]>>> {
+        match self.0.get(&Self::address(fill)) {
+            Some((_, Light::Ready(light))) => Some(light),
+            _ => None,
+        }
+    }
+
+    /// The light of a cloud as it's now, as far as it's ready.
+    fn of_cloud(&self, cloud: &smokescreen::CloudView) -> Option<Arc<Vec<[u8; 2]>>> {
+        let Some(between) = &cloud.state.between else {
+            return self.of(cloud.shape).cloned();
+        };
+        let [from, to] = [&between.from, &between.to].map(|fill| self.of(fill).map(|light| &light[..]));
+        (from.is_some() || to.is_some()).then(|| Arc::new(between.light(from, to)))
+    }
+
+    /// Whether all of it is ready. An empty fill has none.
+    fn is_ready(&self, cloud: &smokescreen::CloudView) -> bool {
+        let ready = |fill| self.of(fill).is_some() || fill.is_empty();
+        match &cloud.state.between {
+            Some(between) => ready(&between.from) && ready(&between.to),
+            None => ready(cloud.shape),
+        }
+    }
 }
 
 /// Which GPU atlas slot holds which cloud.
@@ -1481,6 +1588,9 @@ struct SlotTable {
 
 struct SlotOwner {
     cloud: CloudId,
+    /// What was uploaded: a cloud that grows with the wind has another shape
+    /// every tick.
+    shown: Option<Arc<CloudShape>>,
     /// Uploaded with lighting (else with everything fully lit, for now).
     lit: bool,
     /// Its growth, fade and density as last baked; `None` bakes it afresh.
@@ -1506,6 +1616,7 @@ impl SlotTable {
         let slot = self.owners.iter().position(Option::is_none)?;
         self.owners[slot] = Some(SlotOwner {
             cloud,
+            shown: None,
             lit: false,
             baked: None,
             holes: 0,
@@ -1558,6 +1669,11 @@ fn tick_at(seconds: f64, tick_rate: f32) -> (u64, f32) {
     (ticks.floor() as u64, (ticks - ticks.floor()) as f32)
 }
 
+/// How far the billows of a cloud that grows with the wind go, against how far
+/// its smoke does. They hardly move: the cloud grows over them, so new ones
+/// come up at its front.
+const BILLOWS_CARRIED: f32 = 0.3;
+
 /// Seconds on the volumetric noise's clock: the drawn tick and the fraction
 /// past it, never the machine's own clock, so every player drawing the same
 /// tick sees the same noise. It starts again after an hour's worth of ticks,
@@ -1585,6 +1701,7 @@ fn pop_smokes(
     default_style: Res<DefaultSmokeStyle>,
     level: Option<Res<SmokeLevel>>,
     obstacles: Res<obstacles::ObstacleBuild>,
+    config: Res<SmokeConfig>,
     warnings: Res<SetupWarnings>,
 ) {
     // The first level built from marked meshes is on its way: wait for it.
@@ -1613,6 +1730,7 @@ fn pop_smokes(
                 SmokeSource::Line { offset } => CloudSource::Line { end: origin + offset },
                 SmokeSource::Box { half_extents } => CloudSource::Box { half_extents },
             };
+            spec.wind_growth = smoke.wind_growth;
             spec.volume = smoke.volume;
             if [smoke.start, smoke.grow_time, smoke.lifetime, smoke.fade_time]
                 .iter()
@@ -1633,6 +1751,20 @@ fn pop_smokes(
         {
             warnings.warn(Mistake::TooBig, || message);
         }
+        if spec.wind_growth.is_some() && spec.grows().is_none() {
+            warnings.warn(Mistake::GrowthStays, || {
+                format!(
+                    "A {:?} smoke has a wind_growth, but only volumetric smoke grows with the wind, so it stays as it first fills. Leave wind_growth out, or give it SmokeStyle::Volumetric.",
+                    spec.style
+                )
+            });
+        }
+        if spec.grows().is_some() && obstacles.built() && !config.wind_round_obstacles {
+            warnings.warn(Mistake::WindThroughWalls, || {
+                "A smoke grows with the wind, but the wind doesn't know of the meshes marked SmokeObstacle: smoke stops at them, and the wind blows on through, indoors as hard as outside. Turn on SmokePlugin::wind_round_obstacles to have it go round them."
+                    .into()
+            });
+        }
         let id = world.pop(spec);
         smoke.cloud = Some(id);
         entities.0.insert(
@@ -1649,9 +1781,13 @@ fn pop_smokes(
 fn apply_impacts(
     mut bullets: MessageReader<SmokeBullet>,
     mut explosions: MessageReader<SmokeExplosion>,
+    mut winds: MessageReader<SmokeWind>,
     mut world: ResMut<SmokeWorld>,
     clock: Res<SmokeClock>,
 ) {
+    for w in winds.read() {
+        world.wind(w.wind, w.tick.unwrap_or(clock.tick));
+    }
     for b in bullets.read() {
         world.bullet(b.start, b.end, b.tick.unwrap_or(clock.tick));
     }
@@ -1675,8 +1811,9 @@ fn prepare_views(mut world: ResMut<SmokeWorld>, clock: Res<SmokeClock>) {
 }
 
 /// Clouds that count for less than their smokes promise: past
-/// `Tuning::max_clouds`, or empty, popped inside solid geometry. Servers are
-/// told too, as they draw nothing.
+/// `Tuning::max_clouds`, or empty, popped inside solid geometry. And those that
+/// are to grow with a wind nobody has told. Servers are told too, as they draw
+/// nothing.
 fn warn_of_clouds(world: Res<SmokeWorld>, warnings: Res<SetupWarnings>) {
     if !warnings.warned(Mistake::TooManyClouds) && world.pinned_view(VISION_PIN).is_some_and(|v| v.uncounted() > 0) {
         let max_clouds = world.config().tuning.max_clouds;
@@ -1695,6 +1832,18 @@ fn warn_of_clouds(world: Res<SmokeWorld>, warnings: Res<SetupWarnings>) {
                 "A smoke popped inside solid level geometry at {}: nothing next to it is open, so its cloud is empty, isn't drawn and blocks nothing. Pop smokes in open air, on or just above the floor. If every smoke does this, check that the level's meshes face outwards (see SmokeObstacle).",
                 shown(cloud.spec().origin)
             )
+        });
+    }
+    // Once it's filled: the wind may be told in the frame it pops.
+    if !warnings.warned(Mistake::NoWind)
+        && world.winds().next().is_none()
+        && world
+            .clouds()
+            .any(|c| c.spec().grows().is_some() && c.shape().is_some())
+    {
+        warnings.warn(Mistake::NoWind, || {
+            "A smoke is to grow with the wind, but nothing has said what the wind is, so it stays as it first fills. Write a SmokeWind message when the level starts, and whenever the wind changes (or call wind on SmokeWorld). For calm air on purpose, write one with Vec3::ZERO."
+                .into()
         });
     }
 }
@@ -1767,7 +1916,8 @@ fn announce_smokes(
 }
 
 /// Start (and collect) the background work out how much sun and sky each
-/// cloud's voxels see.
+/// cloud's voxels see: of a cloud that grows with the wind, each fill's, as soon
+/// as it's done.
 fn light_clouds(
     world: Res<SmokeWorld>,
     mut lighting: ResMut<SmokeLighting>,
@@ -1779,32 +1929,35 @@ fn light_clouds(
         return;
     }
     let units = *world.units();
-    let sun = find_sun(&lights).map(|(_, dir, _)| dir);
     let rays = LightRays {
-        sun,
+        sun: find_sun(&lights).map(|(_, dir, _)| dir),
         sun_length: units.length_from_internal(60.0),
         sky_length: units.length_from_internal(20.0),
     };
-    for cloud in world.clouds() {
-        let Some(shape) = cloud.shape() else {
-            continue;
+    let mut there = HashSet::new();
+    // Crystals are lit by Bevy's own renderer.
+    for cloud in world.clouds().filter(|c| c.spec().style != SmokeStyle::Crystal) {
+        let light = match cloud.spec().grows() {
+            Some(_) => visibility_marked,
+            None => visibility,
         };
-        // Crystals are lit by Bevy's own renderer.
-        if lighting.0.contains_key(&cloud.id()) || shape.is_empty() || cloud.spec().style == SmokeStyle::Crystal {
-            continue;
+        for fill in cloud.fills().filter(|fill| !fill.is_empty()) {
+            there.insert(SmokeLighting::address(fill));
+            lighting.0.entry(SmokeLighting::address(fill)).or_insert_with(|| {
+                let (shape, level) = (fill.clone(), world.level().clone());
+                let task = AsyncComputeTaskPool::get().spawn(async move { light(&shape.grid, &level, &units, &rays) });
+                (fill.clone(), Light::Pending(task))
+            });
         }
-        let (shape, level) = (shape.clone(), world.level().clone());
-        let task = AsyncComputeTaskPool::get().spawn(async move { visibility(&shape.grid, &level, &units, &rays) });
-        lighting.0.insert(cloud.id(), Light::Pending(task));
     }
-    for light in lighting.0.values_mut() {
+    for (_, light) in lighting.0.values_mut() {
         if let Light::Pending(task) = light
             && let Some(done) = check_ready(task)
         {
             *light = Light::Ready(Arc::new(done));
         }
     }
-    lighting.0.retain(|id, _| world.cloud(*id).is_some());
+    lighting.0.retain(|fill, _| there.contains(fill));
 }
 
 /// The box whose screen rectangle a smoke is dispatched over this tick: what
@@ -1867,7 +2020,12 @@ fn build_frame(
     frame.settings.wind = units.to_internal(settings.wind);
     frame.sight_threshold = world.internal_tuning().sight_threshold;
     frame.voxel_size = config.voxel_size;
-    frame.grid_dims = config.grid_dims;
+    frame.tile = frame.tile.max(config.grid_dims);
+    // Room for clouds that grow, which takes a long frame to make: as soon as
+    // there's a wind for them, so as the level starts, or else as one pops.
+    if world.winds().next().is_some() || world.clouds().any(|c| c.spec().grows().is_some()) {
+        frame.tile = frame.tile.max(config.wind_grid_dims);
+    }
     frame.internal_from_world = config.internal_from_world();
     frame.time = noise_time(clock.drawn(), clock.draw_fraction, config.tick_rate);
     frame.frame = frame.frame.wrapping_add(1);
@@ -1914,50 +2072,32 @@ fn build_frame(
             break;
         }
         let id = cloud.state.id;
-        let light = match lighting.0.get(&id) {
-            Some(Light::Ready(l)) => Some(l.clone()),
-            _ => None,
-        };
-        let layer = match slots.slot_of(id) {
-            Some(layer) => layer,
-            None => match slots.allocate(config.max_smokes, id) {
-                Some(layer) => {
-                    uploads.push(SlotUpload {
-                        layer,
-                        shape: cloud.shape.clone(),
-                        lighting: light.clone(),
-                    });
-                    if let Some(owner) = slots.owners[layer as usize].as_mut() {
-                        owner.lit = light.is_some();
-                    }
-                    layer
-                }
-                None => {
-                    // Only past 32: up to that, `max_clouds` keeps every
-                    // cloud that counts within the slots.
-                    warnings.warn(Mistake::SlotsFull, || {
-                        format!(
-                            "More than {} volumetric or faceted smokes count at once (Tuning::max_clouds is {max_clouds}): one that pops while all {} slots are taken isn't drawn until a slot frees, though it blocks sight. Keep max_clouds at {} or less, or use the crystal style for the rest.",
-                            config.max_smokes, config.max_smokes, config.max_smokes
-                        )
-                    });
-                    continue;
-                }
-            },
+        let Some(layer) = slots.slot_of(id).or_else(|| slots.allocate(config.max_smokes, id)) else {
+            // Only past 32: up to that, `max_clouds` keeps every cloud that
+            // counts within the slots.
+            warnings.warn(Mistake::SlotsFull, || {
+                format!(
+                    "More than {} volumetric or faceted smokes count at once (Tuning::max_clouds is {max_clouds}): one that pops while all {} slots are taken isn't drawn until a slot frees, though it blocks sight. Keep max_clouds at {} or less, or use the crystal style for the rest.",
+                    config.max_smokes, config.max_smokes, config.max_smokes
+                )
+            });
+            continue;
         };
         let Some(owner) = slots.owners[layer as usize].as_mut() else {
             continue;
         };
-        // Lighting arrived after the first upload: upload again with it.
-        if !owner.lit
-            && let Some(light) = &light
-        {
+        // When it first shows, whenever it has another shape (one that grows
+        // with the wind, every tick), and again once its light is ready.
+        let lit = lighting.is_ready(&cloud);
+        let same = |shown: &Arc<CloudShape>| Arc::ptr_eq(shown, cloud.shape);
+        if !owner.shown.as_ref().is_some_and(same) || (lit && !owner.lit) {
             uploads.push(SlotUpload {
                 layer,
                 shape: cloud.shape.clone(),
-                lighting: Some(light.clone()),
+                lighting: lighting.of_cloud(&cloud),
             });
-            owner.lit = true;
+            owner.shown = Some(cloud.shape.clone());
+            owner.lit = lit;
             owner.baked = None;
         }
 
@@ -2002,6 +2142,8 @@ fn build_frame(
         });
         // Offset into the tiling noise so neighbouring smokes don't billow in sync.
         let noise_seed = (smokescreen::math::hash_u32(cloud.spec.seed) >> 8) as f32 / (1u32 << 24) as f32 * 64.0;
+        // The cloud's own way is zero for one that stays where it is.
+        let drift = frame.settings.wind * frame.time + state.gone * BILLOWS_CARRIED;
         let (drawn_min, drawn_max) = drawn_bounds(state, cloud.shape.facets.as_ref());
         frame.slots.push(FrameSlot {
             layer,
@@ -2015,6 +2157,7 @@ fn build_frame(
             dissolve: state.dissolve,
             density,
             tint,
+            drift,
             seed: noise_seed,
             hole_start,
             hole_count,
@@ -3070,6 +3213,88 @@ mod tests {
     }
 
     #[test]
+    fn a_smoke_that_cannot_grow_is_warned() {
+        for (style, stays) in [
+            (SmokeStyle::Volumetric, false),
+            (SmokeStyle::Faceted, true),
+            (SmokeStyle::Crystal, true),
+        ] {
+            let mut app = headless_app();
+            app.world_mut().write_message(SmokeWind::default());
+            let smoke = Smoke::grenade().with_wind_growth(WindGrowth::default());
+            app.world_mut().spawn((smoke.with_style(style), Transform::default()));
+            app.update();
+            assert_eq!(warned(&app, Mistake::GrowthStays), stays, "{style:?}");
+        }
+        // Its grid has a size of its own: 19.2 across by default.
+        let wall = |growth| Smoke {
+            wind_growth: growth,
+            ..Smoke::wall(Vec3::new(16.0, 0.0, 0.0))
+        };
+        for (growth, too_big) in [(None, true), (Some(WindGrowth::default()), false)] {
+            let mut app = headless_app();
+            app.world_mut().spawn((wall(growth), Transform::default()));
+            app.update();
+            assert_eq!(warned(&app, Mistake::TooBig), too_big);
+        }
+    }
+
+    /// Whoever wants a smoke to grow has to say what the wind is, if only that
+    /// there's none.
+    #[test]
+    fn a_wind_nobody_told_is_warned() {
+        let tell = |tell: bool, growth: Option<WindGrowth>| {
+            let mut app = headless_app();
+            app.insert_resource(SmokeLevel::new(FlatGround::default()));
+            let smoke = Smoke {
+                wind_growth: growth,
+                ..default()
+            };
+            app.world_mut().spawn((smoke, Transform::default()));
+            if tell {
+                app.world_mut().write_message(SmokeWind::default());
+            }
+            run_until_drawn(&mut app);
+            let warnings = app.world().resource::<SetupWarnings>();
+            assert_eq!(warnings.none(), !warnings.warned(Mistake::NoWind));
+            warnings.warned(Mistake::NoWind)
+        };
+        let growth = Some(WindGrowth::default());
+        assert_eq!(
+            [tell(false, growth), tell(true, growth), tell(false, None)],
+            [true, false, false]
+        );
+    }
+
+    #[test]
+    fn wind_that_blows_through_marked_meshes_is_warned() {
+        for (wind_round_obstacles, growth) in [
+            (false, Some(WindGrowth::default())),
+            (true, Some(WindGrowth::default())),
+            (false, None),
+        ] {
+            let mut app = headless_app_with(SmokePlugin {
+                wind_round_obstacles,
+                ..default()
+            });
+            app.world_mut().write_message(SmokeWind::default());
+            let floor = Plane3d::default().mesh().size(12.0, 12.0);
+            let floor = app.world_mut().resource_mut::<Assets<Mesh>>().add(floor);
+            app.world_mut().spawn((Mesh3d(floor), SmokeObstacle));
+            let smoke = Smoke {
+                wind_growth: growth,
+                ..default()
+            };
+            app.world_mut().spawn((smoke, Transform::default()));
+            run_until_drawn(&mut app);
+            assert_eq!(
+                warned(&app, Mistake::WindThroughWalls),
+                growth.is_some() && !wind_round_obstacles
+            );
+        }
+    }
+
+    #[test]
     fn a_smoke_inside_solid_geometry_is_warned() {
         let mut app = headless_app();
         let solid = BoxObstacles::new(vec![ObstacleBox::from_center_size(Vec3::ZERO, Vec3::splat(10.0))]);
@@ -3171,6 +3396,42 @@ mod tests {
         assert!(vision.blocks_sight(at + Vec3::new(-8.0, 1.0, 0.0), at + Vec3::new(8.0, 1.0, 0.0)));
         assert!(app.world().resource::<SmokeFrame>().slots.is_empty());
         assert_eq!(app.world().resource::<SmokeUploads>().len(), 0);
+        assert!(app.world().resource::<SetupWarnings>().none());
+    }
+
+    /// The wind comes as a message, for a tick or for now. A smoke that grows
+    /// with it hides something else later on, on a server too, and one that
+    /// doesn't stays as it was.
+    #[test]
+    fn smoke_grows_with_the_wind_it_is_told() {
+        let mut app = server_app(true);
+        let (breeze, calm) = (Vec3::new(4.5, 0.0, 0.0), Vec3::ZERO);
+        let growing = Smoke::grenade().with_wind_growth(WindGrowth::default());
+        let far = Vec3::new(0.0, 0.0, 60.0);
+        for (smoke, at) in [(growing, Vec3::ZERO), (Smoke::grenade(), far)] {
+            app.world_mut().spawn((smoke, Transform::from_translation(at)));
+        }
+        for (wind, tick) in [(breeze, None), (calm, Some(2000))] {
+            app.world_mut().write_message(SmokeWind { wind, tick });
+        }
+        // Lines across the wind's way, 7 m downwind of each.
+        let hidden = |app: &App, tick: u64| {
+            let world = app.world().resource::<SmokeWorld>();
+            let view = world.pinned_view(VISION_PIN).expect("prepared");
+            assert_eq!(view.tick(), tick);
+            [Vec3::ZERO, far]
+                .map(|at| view.blocks_sight(at + Vec3::new(7.0, 1.5, -10.0), at + Vec3::new(7.0, 1.5, 10.0)))
+        };
+        for tick in 0..1025 {
+            app.world_mut().resource_mut::<SmokeClock>().tick = tick;
+            app.update();
+            if tick == 256 {
+                assert_eq!(hidden(&app, tick), [false, false]);
+            }
+        }
+        assert_eq!(hidden(&app, 1024), [true, false]);
+        let world = app.world().resource::<SmokeWorld>();
+        assert_eq!(world.winds().collect::<Vec<_>>(), [(breeze, 0), (calm, 2000)]);
         assert!(app.world().resource::<SetupWarnings>().none());
     }
 
@@ -3604,6 +3865,7 @@ mod tests {
             for (name, id) in [
                 ("SmokeBullet", TypeId::of::<SmokeBullet>()),
                 ("SmokeExplosion", TypeId::of::<SmokeExplosion>()),
+                ("SmokeWind", TypeId::of::<SmokeWind>()),
                 ("SmokeSource", TypeId::of::<SmokeSource>()),
                 ("SmokeResolution", TypeId::of::<SmokeResolution>()),
                 ("NoiseWithinRule", TypeId::of::<NoiseWithinRule>()),
@@ -3623,7 +3885,7 @@ mod tests {
             fields.contains(&"density") && fields.contains(&"fade_time"),
             "{fields:?}"
         );
-        for hidden in ["style", "spec", "cloud"] {
+        for hidden in ["style", "wind_growth", "spec", "cloud"] {
             assert!(!fields.contains(&hidden), "{hidden} in {fields:?}");
         }
 

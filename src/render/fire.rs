@@ -500,8 +500,8 @@ pub(super) fn fire_pass(
                     &gpu.linear_repeat,
                     marched,
                     globals.clone(),
-                    &gpu.lit_view,
-                    &gpu.open_view,
+                    &gpu.atlas.lit_view,
+                    &gpu.atlas.open_view,
                     draw.edges.as_ref().map_or(&gpu.edges_unused, |t| &t.default_view),
                 )),
             );

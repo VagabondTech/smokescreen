@@ -46,6 +46,12 @@ pub(crate) enum Mistake {
     /// `SmokeVision` asked after the clock moved past the tick its views
     /// were prepared for.
     VisionTick,
+    /// `wind_growth` on a smoke that isn't volumetric.
+    GrowthStays,
+    /// A smoke grows with the wind, which nobody has told.
+    NoWind,
+    /// A smoke grows with a wind that doesn't know of the marked meshes.
+    WindThroughWalls,
 }
 
 /// The mistakes warned about so far. Atomic, so that systems that only read
@@ -89,7 +95,11 @@ pub(crate) fn misfit(spec: &CloudSpec, world: &Smokes<SharedLevel>) -> Option<St
     let t = world.internal_tuning();
     let units = world.units();
     let v = t.voxel_size;
-    let dims = t.grid_dims.as_vec3();
+    let (dims, setting) = match spec.grows() {
+        Some(_) => (t.wind_grid_dims, "wind_grid_dims"),
+        None => (t.grid_dims, "grid_dims"),
+    };
+    let dims = dims.as_vec3();
     // Room each way from the grid's centre (the source's).
     let below = dims.y * t.floor_fraction * v;
     let above = dims.y * (1.0 - t.floor_fraction) * v;
@@ -97,7 +107,7 @@ pub(crate) fn misfit(spec: &CloudSpec, world: &Smokes<SharedLevel>) -> Option<St
     let fits = |half: Vec3| half.x <= across.x && half.z <= across.z && half.y <= below.min(above);
     let world_voxel = world.config().tuning.voxel_size;
     let grid = format!(
-        "{} × {} across and {} high, {} of it below the source: Tuning::grid_dims × voxel_size",
+        "{} × {} across and {} high, {} of it below the source: Tuning::{setting} × voxel_size",
         round(dims.x * world_voxel),
         round(dims.z * world_voxel),
         round(dims.y * world_voxel),
@@ -108,7 +118,7 @@ pub(crate) fn misfit(spec: &CloudSpec, world: &Smokes<SharedLevel>) -> Option<St
             let half = (units.dir_to_internal(half_extents) * units.metres_per_unit).abs();
             if !fits(half) {
                 return Some(format!(
-                    "A smoke's box source (half extents {}) doesn't fit its fill grid ({grid}), so the cloud is cut off at the grid's faces. Use a smaller box or several smokes, or a larger grid_dims or voxel_size.",
+                    "A smoke's box source (half extents {}) doesn't fit its fill grid ({grid}), so the cloud is cut off at the grid's faces. Use a smaller box or several smokes, or a larger {setting} or voxel_size.",
                     shown(half_extents)
                 ));
             }
@@ -117,7 +127,7 @@ pub(crate) fn misfit(spec: &CloudSpec, world: &Smokes<SharedLevel>) -> Option<St
             let half = (units.to_internal(end) - units.to_internal(spec.origin)).abs() * 0.5;
             if !fits(half) {
                 return Some(format!(
-                    "A smoke's line source ({} long) doesn't fit its fill grid ({grid}), so the wall is cut off at the grid's faces. Use several shorter walls, or a larger grid_dims or voxel_size.",
+                    "A smoke's line source ({} long) doesn't fit its fill grid ({grid}), so the wall is cut off at the grid's faces. Use several shorter walls, or a larger {setting} or voxel_size.",
                     round(end.distance(spec.origin))
                 ));
             }
@@ -129,7 +139,7 @@ pub(crate) fn misfit(spec: &CloudSpec, world: &Smokes<SharedLevel>) -> Option<St
     let holds = dims.x * dims.y * dims.z * v * v * v;
     (volume > holds).then(|| {
         format!(
-            "A smoke asks for a volume of {}, more than its fill grid holds ({}; {grid}), so it fills the grid and stops. Use a smaller volume or several smokes, or a larger grid_dims or voxel_size.",
+            "A smoke asks for a volume of {}, more than its fill grid holds ({}; {grid}), so it fills the grid and stops. Use a smaller volume or several smokes, or a larger {setting} or voxel_size.",
             round(units.volume_from_internal(volume)),
             round(units.volume_from_internal(holds)),
         )
