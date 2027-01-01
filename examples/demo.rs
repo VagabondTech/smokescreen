@@ -17,16 +17,18 @@
 //!   In a browser it skips the experimental faceted look, which costs 20–40
 //!   times what a volumetric smoke does to draw; `?style=faceted` still
 //!   starts in it.
-//! - V: switch the wind on and off; it's off at first. R: turn it. Streaks
-//!   show how it goes round the walls and in at the door. Smoke doesn't go
-//!   with it yet
+//! - V: switch the wind off and on. R: turn it. Streaks show how it goes round
+//!   the walls and in at the door
+//! - N: volumetric smoke grows with the wind, or stays as it first fills. The
+//!   smokes there are swapped for the same ones, as old as they were, so the
+//!   two can be compared
 //! - 1-6: the quality dial, cheapest to best; it starts at 3, low
 //! - B: budget mode (the dial turns itself to fit a GPU budget), [ and ]: budget -/+
 //! - M: toggle MSAA, T: toggle TAA (enables temporal jitter on the smoke)
 //! - F1: toggle the help
 //!
-//! The buttons at the top right throw, clear, step the style and the dial, and
-//! switch and turn the wind.
+//! The buttons at the top right throw, clear, step the style and the dial,
+//! switch and turn the wind, and have smoke grow with it or not.
 //!
 //! On a touch screen: drag to look, put a thumb down in the lower left for a
 //! stick that moves (look up and push forward to rise), tap the scene to
@@ -38,8 +40,12 @@
 //! - `SMOKE_DEMO_STYLE=faceted` or `crystal` starts in that style.
 //! - `SMOKE_DEMO_LDR=1` draws without HDR; `SMOKE_DEMO_MSAA=0` without MSAA.
 //! - `SMOKE_DEMO_SMOKE=0` leaves out the smoke that pops at the start.
-//! - `SMOKE_DEMO_WIND=1` starts with the wind on, `2` to `4` with it turned.
-//!   Without it a scripted capture has none.
+//! - `SMOKE_DEMO_WIND=0` starts without wind, `2` to `4` with it turned. A
+//!   scripted capture has none unless it's given, `1` for the wind as it is.
+//! - `SMOKE_DEMO_GROWTH=0` starts with smoke that doesn't grow with the wind.
+//!   In a scripted capture it doesn't unless this is `1`. Three numbers say how
+//!   it grows: `0.1,4,10` are `WindGrowth`'s `share`, `ahead` and `stays` for
+//!   smoke that hides less than by default (`0.15,8,14`).
 //! - `SMOKE_DEMO_NOISE=0` draws volumetric smoke without its noise: only the
 //!   coarse density, which is what the rule integrates.
 //! - `SMOKE_DEMO_NOISE_WITHIN_RULE=capped` or `filled` sets
@@ -149,11 +155,7 @@ fn main() {
         } else {
             UVec2::new(1600, 900)
         });
-    let style = match setting("style").as_deref() {
-        Some("faceted") => SmokeStyle::Faceted,
-        Some("crystal") => SmokeStyle::Crystal,
-        _ => SmokeStyle::Volumetric,
-    };
+    let style = style_at_start();
     let budget_ms = setting("budget_ms").and_then(|v| v.parse().ok()).unwrap_or(2.0);
 
     // GPU timings (HUD, budget mode, tier sweep) use timestamp queries, which
@@ -236,6 +238,7 @@ fn main() {
         .init_resource::<Actions>()
         .init_resource::<MouseLook>()
         .insert_resource(Breeze::at_start())
+        .insert_resource(Growth::at_start())
         .insert_resource(TouchControls {
             active: coarse_pointer(),
             ..default()
@@ -266,7 +269,7 @@ fn main() {
                 quality_keys,
                 style_key,
                 clear_smokes,
-                wind_keys,
+                (wind_keys, growth_key, tell_wind).chain(),
                 draw_wind.after(wind_keys).after(fly_camera),
                 update_effects,
                 update_hud,
@@ -350,6 +353,14 @@ fn setting(name: &str) -> Option<String> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     std::env::var(format!("SMOKE_DEMO_{}", name.to_uppercase())).ok()
+}
+
+fn style_at_start() -> SmokeStyle {
+    match setting("style").as_deref() {
+        Some("faceted") => SmokeStyle::Faceted,
+        Some("crystal") => SmokeStyle::Crystal,
+        _ => SmokeStyle::Volumetric,
+    }
 }
 
 /// How far the app's clock starts ahead of the smoke's ticks
@@ -725,7 +736,8 @@ fn setup_camera_and_hud(mut commands: Commands, target: Res<ShotTarget>) {
         Text::new(
             "Click to look around (Esc lets go), or hold RMB  WASD move  Space/C up/down  Shift fast\n\
              LMB shoot  G smoke grenade  H HE grenade  E bomb (try it indoors)  X clear  F style\n\
-             1-6 quality dial  B budget mode  [ ] budget -/+  M MSAA  T TAA  V wind  R turn it  F1 hide help",
+             V wind  R turn it  N smoke grows with it, or stays\n\
+             1-6 quality dial  B budget mode  [ ] budget -/+  M MSAA  T TAA  F1 hide help",
         ),
         TextFont {
             font_size: FontSize::Px(14.0),
@@ -742,10 +754,16 @@ fn setup_camera_and_hud(mut commands: Commands, target: Res<ShotTarget>) {
     ));
 }
 
-fn opening_smoke(mut commands: Commands, time: Res<Time>, mut done: Local<bool>) {
+fn opening_smoke(
+    mut commands: Commands,
+    time: Res<Time>,
+    style: Res<DefaultSmokeStyle>,
+    growth: Res<Growth>,
+    mut done: Local<bool>,
+) {
     if !*done && time.elapsed_secs() > 0.5 {
         *done = true;
-        commands.spawn((Smoke::default(), Transform::from_xyz(0.0, 0.0, 4.6)));
+        commands.spawn((growth.smoke(style.0), Transform::from_xyz(0.0, 0.0, 4.6)));
     }
 }
 
@@ -830,6 +848,7 @@ struct Actions {
     clear: bool,
     switch_wind: bool,
     turn_wind: bool,
+    switch_growth: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1090,6 +1109,8 @@ fn fly_grenades(
     mut commands: Commands,
     time: Res<Time>,
     level: Res<Level>,
+    style: Res<DefaultSmokeStyle>,
+    growth: Res<Growth>,
     mut grenades: Query<(Entity, &mut Grenade, &mut Transform)>,
     mut explosions: MessageWriter<SmokeExplosion>,
 ) {
@@ -1159,7 +1180,7 @@ fn fly_grenades(
             GrenadeKind::Smoke => {
                 commands.entity(entity).despawn();
                 let floor = p - Vec3::Y * GRENADE_RADIUS;
-                commands.spawn((Smoke::default(), Transform::from_translation(floor)));
+                commands.spawn((growth.smoke(style.0), Transform::from_translation(floor)));
             }
             GrenadeKind::He => {
                 commands.entity(entity).despawn();
@@ -1366,6 +1387,7 @@ enum ToolButton {
     Quality,
     Wind,
     TurnWind,
+    Growth,
 }
 
 /// The text of a toolbar button.
@@ -1379,7 +1401,7 @@ fn setup_toolbar(mut commands: Commands) {
     let rows: [&[ToolButton]; 3] = [
         &[ToolButton::Smoke, ToolButton::He, ToolButton::Bomb],
         &[ToolButton::Clear, ToolButton::Style, ToolButton::Quality],
-        &[ToolButton::Wind, ToolButton::TurnWind],
+        &[ToolButton::Wind, ToolButton::TurnWind, ToolButton::Growth],
     ];
     commands
         .spawn(Node {
@@ -1457,14 +1479,16 @@ fn press(button: ToolButton, actions: &mut Actions) {
         ToolButton::Quality => actions.cycle_quality = true,
         ToolButton::Wind => actions.switch_wind = true,
         ToolButton::TurnWind => actions.turn_wind = true,
+        ToolButton::Growth => actions.switch_growth = true,
     }
 }
 
-/// The buttons say what the style, the dial and the wind are on, more briefly
-/// on a small screen, and without their keys on a touch screen.
+/// The buttons say what the style, the dial, the wind and the growth are on,
+/// more briefly on a small screen, and without their keys on a touch screen.
 fn update_toolbar(
     style: Res<DefaultSmokeStyle>,
     breeze: Res<Breeze>,
+    growth: Res<Growth>,
     touch: Res<TouchControls>,
     cameras: Query<(&SmokeQuality, &Camera)>,
     mut labels: Query<(&ToolLabel, &mut Text)>,
@@ -1473,15 +1497,23 @@ fn update_toolbar(
         .single()
         .map_or(("-", false), |(q, camera)| (q.tier_name(), small_screen(camera)));
     for (label, mut text) in &mut labels {
-        let wanted = tool_label(label.0, style.0, tier, breeze.on, small, touch.active);
+        let switches = [breeze.on, growth.on];
+        let wanted = tool_label(label.0, style.0, tier, switches, small, touch.active);
         if text.0 != wanted {
             text.0 = wanted;
         }
     }
 }
 
-fn tool_label(button: ToolButton, style: SmokeStyle, tier: &str, wind: bool, small: bool, touch: bool) -> String {
-    let wind = if wind { "on" } else { "off" };
+fn tool_label(
+    button: ToolButton,
+    style: SmokeStyle,
+    tier: &str,
+    switches: [bool; 2],
+    small: bool,
+    touch: bool,
+) -> String {
+    let [wind, growth] = switches.map(|on| if on { "on" } else { "off" });
     let (text, key) = match button {
         ToolButton::Smoke if small => ("Smoke".into(), "G"),
         ToolButton::Smoke => ("Smoke grenade".into(), "G"),
@@ -1497,6 +1529,8 @@ fn tool_label(button: ToolButton, style: SmokeStyle, tier: &str, wind: bool, sma
         ToolButton::Wind => (format!("Wind: {wind}"), "V"),
         ToolButton::TurnWind if small => ("Turn".into(), "R"),
         ToolButton::TurnWind => ("Turn wind".into(), "R"),
+        ToolButton::Growth if small => (format!("Grow {growth}"), "N"),
+        ToolButton::Growth => (format!("Smoke grows: {growth}"), "N"),
     };
     if touch { text } else { format!("{text} ({key})") }
 }
@@ -1543,15 +1577,17 @@ fn clear_smokes(
 }
 
 // ---------------------------------------------------------------------------
-// The wind: switched on and off, turned, and shown by streaks of air.
+// The wind: switched on and off, turned, and shown by streaks of air. And
+// whether smoke grows with it.
 // ---------------------------------------------------------------------------
 
-/// The ways the wind can blow, in the order that R turns it.
+/// The ways the wind can blow, in the order that R turns it. The first is
+/// across the view, so that the first smoke can be seen to grow.
 const WINDS: [(Vec3, &str); 4] = [
-    (Vec3::Z, "to the building"),
     (Vec3::X, "to the corridor"),
     (Vec3::NEG_Z, "away from the building"),
     (Vec3::NEG_X, "to the platform"),
+    (Vec3::Z, "to the building"),
 ];
 
 /// How fast it blows over open ground, metres a second.
@@ -1566,15 +1602,67 @@ struct Breeze {
 }
 
 impl Breeze {
-    /// What `SMOKE_DEMO_WIND` asks for: 0 (or nothing) is none, 1 to 4 one of
-    /// [`WINDS`]. `?wind` alone is the first.
+    /// What `SMOKE_DEMO_WIND` asks for: 0 is none, 1 to 4 one of [`WINDS`],
+    /// and `?wind` alone the first. Without it, the first too, but none in a
+    /// scripted capture.
     fn at_start() -> Self {
-        let asked: usize = setting("wind").map_or(0, |s| s.parse().unwrap_or(1));
+        let asked: usize = setting("wind").map_or(!scripted() as usize, |s| s.parse().unwrap_or(1));
         Self {
             on: asked > 0,
             way: asked.saturating_sub(1) % WINDS.len(),
         }
     }
+
+    /// The wind over open ground, metres a second.
+    fn wind(&self) -> Vec3 {
+        if self.on {
+            WINDS[self.way].0 * WIND_SPEED
+        } else {
+            Vec3::ZERO
+        }
+    }
+}
+
+/// Whether the smokes thrown grow with the wind, and how.
+#[derive(Resource)]
+struct Growth {
+    on: bool,
+    how: WindGrowth,
+}
+
+impl Growth {
+    /// They do unless `SMOKE_DEMO_GROWTH` is 0. In a scripted capture, only if
+    /// it's given and isn't.
+    fn at_start() -> Self {
+        let asked = setting("growth");
+        let numbers = asked.iter().flat_map(|s| s.split(','));
+        let numbers: Vec<f32> = numbers.filter_map(|n| n.parse().ok()).collect();
+        Self {
+            on: asked.map_or(!scripted(), |s| s != "0"),
+            how: match numbers[..] {
+                [share, ahead, stays] => WindGrowth { share, ahead, stays },
+                _ => WindGrowth::default(),
+            },
+        }
+    }
+
+    /// A smoke to throw: a grenade's, which grows if it's to and if its style
+    /// can.
+    fn smoke(&self, style: SmokeStyle) -> Smoke {
+        match self.of(style) {
+            Some(growth) => Smoke::default().with_wind_growth(growth),
+            None => Smoke::default(),
+        }
+    }
+
+    fn of(&self, style: SmokeStyle) -> Option<WindGrowth> {
+        (self.on && style == SmokeStyle::Volumetric).then_some(self.how)
+    }
+}
+
+/// A script runs the demo, and saves what it shows.
+fn scripted() -> bool {
+    setting("capture").is_some() && !cfg!(target_arch = "wasm32")
 }
 
 /// V (or the toolbar): the wind comes up or dies down. R: it turns a quarter.
@@ -1591,6 +1679,49 @@ fn wind_keys(keys: Res<ButtonInput<KeyCode>>, mut actions: ResMut<Actions>, mut 
     }
 }
 
+/// Tells the smokes what the wind is, at the start and whenever it changes.
+///
+/// That there's none is news only once smoke is to grow: a wind makes room for
+/// that on the GPU, which changes how samples round. So a scripted capture
+/// without either comes out as it always did, to the byte.
+fn tell_wind(
+    breeze: Res<Breeze>,
+    growth: Res<Growth>,
+    mut told: Local<Option<Vec3>>,
+    mut winds: MessageWriter<SmokeWind>,
+) {
+    let wind = breeze.wind();
+    if *told != Some(wind) && (breeze.on || growth.on || told.is_some()) {
+        *told = Some(wind);
+        winds.write(SmokeWind { wind, ..default() });
+    }
+}
+
+/// N (or the toolbar): smoke grows with the wind, or stays. Every smoke there
+/// is makes room for the same one popped on the same tick, as it would be by
+/// now if it had grown, or hadn't.
+fn growth_key(
+    mut commands: Commands,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut actions: ResMut<Actions>,
+    mut growth: ResMut<Growth>,
+    style: Res<DefaultSmokeStyle>,
+    world: Res<SmokeWorld>,
+    smokes: Query<(Entity, &Smoke, &Transform)>,
+) {
+    if !(std::mem::take(&mut actions.switch_growth) | keys.just_pressed(KeyCode::KeyN)) {
+        return;
+    }
+    growth.on = !growth.on;
+    for (entity, smoke, transform) in &smokes {
+        let mut same = smoke.clone();
+        same.wind_growth = growth.of(style.0);
+        same.pop_tick = (smoke.cloud().and_then(|id| world.cloud(id))).map(|cloud| cloud.spec().pop_tick);
+        commands.entity(entity).despawn();
+        commands.spawn((same, *transform));
+    }
+}
+
 /// A streak of air starts in every square of ground this wide (metres), this
 /// many squares each way from the camera.
 const STREAK_SQUARE: f32 = 2.5;
@@ -1604,22 +1735,25 @@ const STREAK_STEP: f32 = 1.0 / 16.0;
 /// Streaks that go with the air, so that the wind shows. Each sets off
 /// somewhere in its square, and again somewhere else in it once it's over.
 /// Where they are follows from the drawn tick, as with the smoke.
+#[allow(clippy::too_many_arguments)]
 fn draw_wind(
     breeze: Res<Breeze>,
     level: Res<SmokeLevel>,
     world: Res<SmokeWorld>,
     clock: Res<SmokeClock>,
     camera: Query<&GlobalTransform, With<FlyCam>>,
+    settings: Res<SmokeSettings>,
     vision: SmokeVision,
     mut gizmos: Gizmos,
 ) {
     let Ok(eye) = camera.single().map(GlobalTransform::translation) else {
         return;
     };
-    if !breeze.on {
+    // A streak would read as a hole in the smoke where that is measured.
+    if !breeze.on || settings.debug_transmittance {
         return;
     }
-    let wind = WINDS[breeze.way].0 * WIND_SPEED;
+    let wind = breeze.wind();
     let ticks = clock.drawn() as f64 + f64::from(clock.draw_fraction);
     let lives = ticks / f64::from(world.config().tick_rate * STREAK_LIFE);
     let share = |n: u32| (n >> 8) as f32 / (1 << 24) as f32;
@@ -1795,6 +1929,7 @@ fn style_key(
     keys: Res<ButtonInput<KeyCode>>,
     mut actions: ResMut<Actions>,
     mut style: ResMut<DefaultSmokeStyle>,
+    growth: Res<Growth>,
     smokes: Query<(Entity, &Smoke, &Transform)>,
 ) {
     if !(std::mem::take(&mut actions.cycle_style) | keys.just_pressed(KeyCode::KeyF)) {
@@ -1810,7 +1945,8 @@ fn style_key(
         commands.entity(entity).despawn();
         // A clone pops a fresh cloud, here in the new default style.
         let mut fresh = smoke.clone();
-        fresh.style = None;
+        (fresh.style, fresh.pop_tick) = (None, None);
+        fresh.wind_growth = growth.of(style.0);
         commands.spawn((fresh, *transform));
     }
 }
@@ -2312,8 +2448,8 @@ fn capture_script(
         capture.step += 1;
         match name {
             "spawn" => {
-                commands.spawn((Smoke::default(), Transform::from_xyz(0.0, 0.0, 4.6)));
-                commands.spawn((Smoke::default().with_seed(3), Transform::from_xyz(12.6, 0.0, -2.0)));
+                commands.spawn((scripted_smoke(), Transform::from_xyz(0.0, 0.0, 4.6)));
+                commands.spawn((scripted_smoke().with_seed(3), Transform::from_xyz(12.6, 0.0, -2.0)));
                 place(front.0, front.1, &mut transform, &mut cam);
             }
             "shoot" => {
@@ -2352,7 +2488,7 @@ fn capture_script(
             "overlap" => {
                 // A second, short-lived smoke overlapping the first one.
                 commands.spawn((
-                    Smoke::default().with_lifetime(6.0).with_seed(11),
+                    scripted_smoke().with_lifetime(6.0).with_seed(11),
                     Transform::from_translation(OVERLAP_SMOKE),
                 ));
             }
@@ -2463,6 +2599,11 @@ impl Sweep {
     }
 }
 
+/// A smoke for the scripts to throw. With `SMOKE_DEMO_GROWTH=1` it grows.
+fn scripted_smoke() -> Smoke {
+    Growth::at_start().smoke(style_at_start())
+}
+
 /// Where the showcase's `overlap` shot pops a second smoke: on screen it
 /// overlaps the one by the doorway in every view.
 const OVERLAP_SMOKE: Vec3 = Vec3::new(3.2, 0.0, 2.6);
@@ -2497,7 +2638,7 @@ fn spawn_more_smokes(commands: &mut Commands) {
     let beside = setting("sweep_beside").is_some_and(|s| s != "0");
     let beside = (20..).zip(BESIDE_SMOKES).filter(|_| beside);
     for (seed, at) in more.chain(beside) {
-        commands.spawn((Smoke::default().with_seed(seed), Transform::from_translation(at)));
+        commands.spawn((scripted_smoke().with_seed(seed), Transform::from_translation(at)));
     }
 }
 
@@ -2705,7 +2846,7 @@ fn tier_sweep(
                 None => 1,
             };
             if sweep.stage_frame == pop_frame {
-                commands.spawn((Smoke::default().with_seed(7), Transform::from_xyz(0.0, 0.0, 4.6)));
+                commands.spawn((scripted_smoke().with_seed(7), Transform::from_xyz(0.0, 0.0, 4.6)));
                 spawn_more_smokes(&mut commands);
             }
             // Freeze the smoke once fully grown (or at the age asked for), so
@@ -2850,7 +2991,7 @@ fn budget_run(
     let fresh = run.timings.fresh(&diagnostics);
     let smoke_centre = Vec3::new(0.0, 1.2, 4.6);
     if f == 40 {
-        commands.spawn((Smoke::default().with_seed(7), Transform::from_xyz(0.0, 0.0, 4.6)));
+        commands.spawn((scripted_smoke().with_seed(7), Transform::from_xyz(0.0, 0.0, 4.6)));
         smoke_cam.budget_ms = Some(budget.0);
     }
     if f > 40 && grown(&world, &clock, 3.5) {
@@ -2986,7 +3127,7 @@ fn agreement_run(
         run.stage_frame = 0;
     };
     let volumetric = style.0 == SmokeStyle::Volumetric;
-    let smoke = Smoke::default().with_seed(7);
+    let smoke = scripted_smoke().with_seed(7);
     match run.stage {
         0 => {
             smoke_cam.quality = quality::quality_of_tier(run.tier);
@@ -3222,6 +3363,8 @@ impl CameraPath {
     }
 }
 
+// A script has a few dozen of them, so never mind that a smoke is larger.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
 enum Event {
     /// A smoke pops here.
