@@ -31,6 +31,7 @@ The three looks (`Style` in the core, `SmokeStyle` in Bevy):
 ```sh
 cargo test -p smokescreen --release         # core tests, ~10 s
 cargo test -p smokescreen --release --features serde  # with the serde feature's tests (tests/serde.rs)
+cargo test -p smokescreen --test random -- --ignored  # 1,000 random scenes, about a minute
 cargo test -p bevy_smokescreen              # builds every example, runs the README's and llms.txt's examples as doc tests
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --workspace --all-targets --features serde -- -D warnings  # both crates' serde feature
@@ -213,7 +214,7 @@ cargo run --example presets                 # every preset and look; also basic,
 | `smokescreen/src/wind.rs` | How wind goes through a level (`Wind`), worked out once: what `Level::air` answers with after `VoxelObstacles::with_wind` or with `SmokePlugin::wind_round_obstacles` |
 | `smokescreen/src/downwind.rs` | Clouds that grow with the wind (`WindGrowth`): where their points go, a fill a second from there, and what's between two fills (`Between`). `fill.rs` has the steps that are cheaper downwind (`Drawn`), `world.rs` the winds |
 | `smokescreen/src/light.rs` | Sun and sky visibility per voxel, for renderers |
-| `smokescreen/tests/` | `fill`, `queries` (late joiners too), `styles`, `walls`, `wind_growth`, `determinism`, `serde` (only with the feature) |
+| `smokescreen/tests/` | `fill`, `queries` (late joiners too), `styles`, `walls`, `wind_growth`, `determinism`, `random`, `serde` (only with the feature) |
 | `src/lib.rs` | Plugin, `Smoke` and presets, `SmokePopped` and `SmokeEnded`, `SmokeVision`, `SmokeClock`, systems |
 | `src/render.rs` | Atlas, uploads, bake, raymarch, faceted passes, composite |
 | `src/fire.rs`, `src/shockwave.rs` | `Fireball` and `Shockwave`, and what a frame's picture needs of each. Looks: nothing of them is in the core or in any rule |
@@ -282,15 +283,24 @@ cargo run --example presets                 # every preset and look; also basic,
   over open ground: an event with a tick, and a rule. `Level::air` is where that
   gets to in the level.
 - Smoke that grows with the wind is never moved, but filled again. Moved, it
-  looked like something solid being pushed. Six things hold its look up. It
+  looked like something solid being pushed. Seven things hold its look up. It
   spreads from where its points are and have been, never from where they will
   be, which gave fingers: steps downwind are cheaper instead. Some of it stays
   longer than the rest (`UNEVEN`), or what's left ends in a stem. Steps get
   dearer near the sides of its grid (`crowded`), or it ends flat there. Each
   fill has to fit into the grid of the one before it (`Drawn::within`), or the
   front jumps in a strong wind (`its_front_comes_on_evenly`). Between two fills
-  it's each voxel's distance that goes over, not its density, or both show. And
-  its billows hardly go along (`BILLOWS_CARRIED`): it grows over them.
+  it's each voxel's distance that goes over, not its density, or both show. Its
+  billows hardly go along (`BILLOWS_CARRIED`): it grows over them. And a smoke
+  wall has points along its line, a box out to its sides (`points`), or they
+  get gaps and lose their ends (`walls_and_boxes_stay_in_one_piece`). A
+  grenade's points are chosen as they always were: a change for the others
+  needn't touch its clouds.
+- Random scenes find what nobody thinks of (`tests/random.rs`): fills that hold
+  nothing, one after another or past each other's grids, smoke walls longer than
+  their grid, smoke that never ends. The long run found two bugs in its first
+  ten minutes. So run it after any change to the core, in a debug build: in a
+  release build a number that wraps round often goes unnoticed.
 - Fill n of such a cloud goes by the winds up to the tick of fill n − 2, so
   there's a second to work on it. `Downwind::wind_changed` forgets what was
   worked out without knowing a wind, and `Smokes::wind` whether explosions
@@ -320,8 +330,9 @@ cargo run --example presets                 # every preset and look; also basic,
   for phones, and a setting (V and `SMOKE_DEMO_WIND` for the wind, N and
   `SMOKE_DEMO_GROWTH` for smoke that grows with it). Whoever plays it has them
   on from the start. Scripted captures have them off unless the setting asks, so
-  that the README's clips and figures stay comparable. The `agreement` captures
-  draw no streaks of air: over a smoke they look like holes in it.
+  that the README's clips and figures stay comparable. Where the
+  `agreement` captures measure what shows through a smoke, no streaks of air are
+  drawn: over a smoke they'd count as holes in it.
 - The smoke composite runs in Bevy's `Core3d` schedule between
   `main_opaque_pass_3d` (and the transmissive pass) and
   `main_transparent_pass_3d`. With MSAA, the overlay passes draw into
