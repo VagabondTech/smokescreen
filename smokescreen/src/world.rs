@@ -881,9 +881,15 @@ impl<L: Level> Smokes<L> {
     }
 
     /// First tick from `pop` at which `pred(age)` holds, near `seconds` after
-    /// it (`pred` must be monotonic in age).
+    /// it (`pred` must be monotonic in age). The last tick there is, if that's
+    /// centuries off.
     fn first_tick(&self, pop: u64, seconds: f32, pred: impl Fn(f32) -> bool) -> u64 {
         let rate = self.rate();
+        // The longer, the more coarsely an age is rounded, and the more ticks
+        // there'd be to go through below.
+        if seconds * rate >= (1u64 << 40) as f32 {
+            return u64::MAX;
+        }
         let age = |k: u64| k as f32 / rate;
         // The estimate is off by at most a tick or two of rounding.
         let mut k = (seconds.max(0.0) * rate).ceil() as u64;

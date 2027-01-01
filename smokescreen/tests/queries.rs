@@ -47,6 +47,28 @@ fn one_cloud(style: Style) -> (Smokes<FlatGround>, u64) {
     (smokes, 5 * 128)
 }
 
+/// Any lifetime will do, `f32::MAX` too for a cloud that never ends.
+#[test]
+fn a_cloud_may_last_for_ever() {
+    for lifetime in [1e7, 1e10, 1e16, f32::MAX, f32::INFINITY] {
+        let mut smokes = Smokes::new(config(), FlatGround::default());
+        let timeline = Timeline {
+            lifetime,
+            ..Timeline::default()
+        };
+        let id = smokes.pop(CloudSpec {
+            timeline: Some(timeline),
+            ..CloudSpec::new(Vec3::ZERO, 10, 4, Style::Volumetric)
+        });
+        let later = 1 << 20;
+        smokes.advance(later);
+        let end = smokes.cloud(id).map(|cloud| cloud.end_tick());
+        assert!(end.is_some_and(|end| end > 1 << 30), "{lifetime}: {end:?}");
+        let (a, b) = (Vec3::new(-10.0, 1.2, 0.0), Vec3::new(10.0, 1.2, 0.0));
+        assert!(smokes.blocks_sight(a, b, later), "{lifetime}");
+    }
+}
+
 #[test]
 fn line_of_sight_through_smoke() {
     for style in [Style::Volumetric, Style::Faceted] {
