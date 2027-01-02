@@ -328,9 +328,9 @@ cargo run --example presets                 # every preset and look; also basic,
   both (`new_voxels_dont_wait_for_their_wind`).
 - The demo's parts that come with the wind each get a switch: a key, a button
   for phones, and a setting (V and `SMOKE_DEMO_WIND` for the wind, N and
-  `SMOKE_DEMO_GROWTH` for smoke that grows with it). Whoever plays it has them
-  on from the start. Scripted captures have them off unless the setting asks, so
-  that the README's clips and figures stay comparable. Where the
+  `SMOKE_DEMO_GROWTH` for smoke that grows with it). All are off at the start:
+  the owner wants them so until they cost less. In scripted captures that also
+  keeps the README's clips and figures comparable. Where the
   `agreement` captures measure what shows through a smoke, no streaks of air are
   drawn: over a smoke they'd count as holes in it.
 - The smoke composite runs in Bevy's `Core3d` schedule between
