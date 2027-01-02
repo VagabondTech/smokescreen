@@ -17,11 +17,12 @@
 //!   In a browser it skips the experimental faceted look, which costs 20–40
 //!   times what a volumetric smoke does to draw; `?style=faceted` still
 //!   starts in it.
-//! - V: switch the wind off and on. R: turn it. Streaks show how it goes round
-//!   the walls and in at the door
-//! - N: volumetric smoke grows with the wind, or stays as it first fills. The
-//!   smokes there are swapped for the same ones, as old as they were, so the
-//!   two can be compared
+//! - V: switch the wind on and off. R: turn it. Streaks show how it goes round
+//!   the walls and in at the door. There's none at the start
+//! - N: volumetric smoke grows with the wind, or stays as it first fills, which
+//!   it does at the start. The smokes there are swapped for the same ones, as
+//!   old as they were, so the two can be compared. The wind comes up if there
+//!   was none
 //! - 1-6: the quality dial, cheapest to best; it starts at 3, low
 //! - B: budget mode (the dial turns itself to fit a GPU budget), [ and ]: budget -/+
 //! - M: toggle MSAA, T: toggle TAA (enables temporal jitter on the smoke)
@@ -40,12 +41,11 @@
 //! - `SMOKE_DEMO_STYLE=faceted` or `crystal` starts in that style.
 //! - `SMOKE_DEMO_LDR=1` draws without HDR; `SMOKE_DEMO_MSAA=0` without MSAA.
 //! - `SMOKE_DEMO_SMOKE=0` leaves out the smoke that pops at the start.
-//! - `SMOKE_DEMO_WIND=0` starts without wind, `2` to `4` with it turned. A
-//!   scripted capture has none unless it's given, `1` for the wind as it is.
-//! - `SMOKE_DEMO_GROWTH=0` starts with smoke that doesn't grow with the wind.
-//!   In a scripted capture it doesn't unless this is `1`. Three numbers say how
-//!   it grows: `0.1,4,10` are `WindGrowth`'s `share`, `ahead` and `stays` for
-//!   smoke that hides less than by default (`0.15,8,14`).
+//! - `SMOKE_DEMO_WIND=1` starts with the wind, `2` to `4` with it turned.
+//! - `SMOKE_DEMO_GROWTH=1` starts with smoke that grows with the wind, if
+//!   `SMOKE_DEMO_WIND` brings one. Three numbers say how it grows: `0.1,4,10`
+//!   are `WindGrowth`'s `share`, `ahead` and `stays` for smoke that hides less
+//!   than by default (`0.15,8,14`).
 //! - `SMOKE_DEMO_NOISE=0` draws volumetric smoke without its noise: only the
 //!   coarse density, which is what the rule integrates.
 //! - `SMOKE_DEMO_NOISE_WITHIN_RULE=capped` or `filled` sets
@@ -1602,11 +1602,10 @@ struct Breeze {
 }
 
 impl Breeze {
-    /// What `SMOKE_DEMO_WIND` asks for: 0 is none, 1 to 4 one of [`WINDS`],
-    /// and `?wind` alone the first. Without it, the first too, but none in a
-    /// scripted capture.
+    /// What `SMOKE_DEMO_WIND` asks for: 1 to 4 is one of [`WINDS`], and `?wind`
+    /// alone the first. 0 is none, and so is no setting at all.
     fn at_start() -> Self {
-        let asked: usize = setting("wind").map_or(!scripted() as usize, |s| s.parse().unwrap_or(1));
+        let asked: usize = setting("wind").map_or(0, |s| s.parse().unwrap_or(1));
         Self {
             on: asked > 0,
             way: asked.saturating_sub(1) % WINDS.len(),
@@ -1631,14 +1630,13 @@ struct Growth {
 }
 
 impl Growth {
-    /// They do unless `SMOKE_DEMO_GROWTH` is 0. In a scripted capture, only if
-    /// it's given and isn't.
+    /// They do if `SMOKE_DEMO_GROWTH` is given and isn't 0.
     fn at_start() -> Self {
         let asked = setting("growth");
         let numbers = asked.iter().flat_map(|s| s.split(','));
         let numbers: Vec<f32> = numbers.filter_map(|n| n.parse().ok()).collect();
         Self {
-            on: asked.map_or(!scripted(), |s| s != "0"),
+            on: asked.is_some_and(|s| s != "0"),
             how: match numbers[..] {
                 [share, ahead, stays] => WindGrowth { share, ahead, stays },
                 _ => WindGrowth::default(),
@@ -1658,11 +1656,6 @@ impl Growth {
     fn of(&self, style: SmokeStyle) -> Option<WindGrowth> {
         (self.on && style == SmokeStyle::Volumetric).then_some(self.how)
     }
-}
-
-/// A script runs the demo, and saves what it shows.
-fn scripted() -> bool {
-    setting("capture").is_some() && !cfg!(target_arch = "wasm32")
 }
 
 /// V (or the toolbar): the wind comes up or dies down. R: it turns a quarter.
@@ -1699,12 +1692,14 @@ fn tell_wind(
 
 /// N (or the toolbar): smoke grows with the wind, or stays. Every smoke there
 /// is makes room for the same one popped on the same tick, as it would be by
-/// now if it had grown, or hadn't.
+/// now if it had grown, or hadn't. If there was no wind for it, it comes up.
+#[allow(clippy::too_many_arguments)]
 fn growth_key(
     mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
     mut actions: ResMut<Actions>,
     mut growth: ResMut<Growth>,
+    mut breeze: ResMut<Breeze>,
     style: Res<DefaultSmokeStyle>,
     world: Res<SmokeWorld>,
     smokes: Query<(Entity, &Smoke, &Transform)>,
@@ -1713,6 +1708,7 @@ fn growth_key(
         return;
     }
     growth.on = !growth.on;
+    breeze.on |= growth.on;
     for (entity, smoke, transform) in &smokes {
         let mut same = smoke.clone();
         same.wind_growth = growth.of(style.0);

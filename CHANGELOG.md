@@ -32,8 +32,8 @@ versions) are marked **results**.
     `wind_growth: None`, or `CloudSpec::new` and its builders. And a `CloudSpec`
     sent or stored in a binary format can't be read by an earlier version, nor
     the other way round.
-  - In the demo smoke grows with the wind from the start. N has it stay or grow,
-    V switches the wind and R turns it.
+  - In the demo V switches the wind on, R turns it, and N has smoke grow with
+    it. Both are off at the start.
 - A level can tell how wind goes round it: round buildings, over walls, in at
   one door and out at another. `VoxelObstacles::with_wind` works that out once,
   as the level loads. From then on `Level::air(point, wind)` says which way the

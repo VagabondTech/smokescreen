@@ -17,11 +17,11 @@ Click the scene to look around with the mouse (Esc lets go of it), or hold
 the right mouse button. WASD moves, Space and C go up and down. G throws a
 smoke grenade, H an HE grenade and E a bomb, which ticks for two seconds
 where it lands: try it in the building. The left mouse button shoots, X
-clears the smokes and F changes the style. The wind is on from the start:
-streaks of air show how it goes round the walls, and volumetric smoke grows
-with it. V switches the wind off and on, R turns it, and N has smoke stay
-where it popped or grow. The buttons at the top right do the same. The help
-at the bottom left lists the rest.
+clears the smokes and F changes the style. V switches the wind on, and
+streaks of air show how it goes round the walls. R turns it, and N has
+volumetric smoke grow with it instead of staying where it popped. Both are
+off at the start. The buttons at the top right do the same. The help at the
+bottom left lists the rest.
 
 F and the Style button switch between volumetric and crystal smoke. The
 experimental faceted look is left out here: it costs 20–40 times what a
@@ -49,8 +49,8 @@ phone:
 | `?ldr` | No HDR |
 | `?msaa=0` | No MSAA |
 | `?style=crystal`, `?style=faceted` | Start in that style (faceted only this way) |
-| `?wind=0` | Start without wind (`?wind=2` to `4`: turned) |
-| `?growth=0` | Start with smoke that stays where it popped. `?growth=0.1,4,10` has it grow less than by default (`0.15,8,14`): `WindGrowth`'s `share`, `ahead` and `stays` |
+| `?wind` | Start with the wind (`?wind=2` to `4`: turned) |
+| `?wind&growth` | Start with smoke that grows with the wind. `?wind&growth=0.1,4,10` has it grow less than by default (`0.15,8,14`): `WindGrowth`'s `share`, `ahead` and `stays` |
 
 Combine them with `&`: `?log&smoke=0&msaa=0`. They are the demo's
 `SMOKE_DEMO_*` environment variables (see the top of `examples/demo.rs`),
